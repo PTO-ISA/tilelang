@@ -259,8 +259,8 @@ def test_fill_verify_rejects_nonuniform_statement_position(wrapper):
 
 
 @pytest.mark.pto
-@pytest.mark.parametrize("dtype", ["float64", "int64"])
-def test_fill_verify_rejects_unsupported_storage_dtype(dtype):
+@pytest.mark.parametrize("dtype,diagnostic", [("float64", "element dtype"), ("int64", "unsupported destination dtype")])
+def test_fill_verify_rejects_unsupported_storage_dtype(dtype, diagnostic):
     func = _region_kernel((128,), 128, (1,), dtype=dtype)
-    with pytest.raises(tvm.error.InternalError, match="element dtype"):
+    with pytest.raises(tvm.error.InternalError, match=diagnostic):
         _verify(func)

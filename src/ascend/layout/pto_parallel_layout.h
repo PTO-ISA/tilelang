@@ -12,7 +12,6 @@
 #ifndef TVM_TL_ASCEND_LAYOUT_PTO_PARALLEL_LAYOUT_H_
 #define TVM_TL_ASCEND_LAYOUT_PTO_PARALLEL_LAYOUT_H_
 
-#include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt.h>
 
 #include "layout/layout.h"
@@ -29,12 +28,15 @@ constexpr const char *kPtoParallelLoopLayout = "pto_parallel_loop_layout";
 
 namespace pto {
 
+struct ParallelUnitChecks;
+
 /*!
  * \brief Build the PTO lane Fragment for one T.Parallel unit.
  *
  * \param root       Outermost For of the unit (1D T.Parallel or a two-layer
  *                   Parallel nest).
  * \param lane_bounds Lane range [0, L) of the enclosing SIMD_VF block.
+ * \param checks     Lexical facts for checking candidate vector axes.
  * \return Fragment mapping the unit's input coordinates to lanes and per-lane
  *         chunk positions.
  *
@@ -42,8 +44,8 @@ namespace pto {
  * modified; only the Fragment input extent of the vectorized dimension is
  * padded when the logical extent is not a multiple of L.
  */
-Fragment InferPtoParallelLayout(const tirx::For &root,
-                                const Range &lane_bounds);
+Fragment InferPtoParallelLayout(const tirx::For &root, const Range &lane_bounds,
+                                const ParallelUnitChecks &checks);
 
 } // namespace pto
 } // namespace tl

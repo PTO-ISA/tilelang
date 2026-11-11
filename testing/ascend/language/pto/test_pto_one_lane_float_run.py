@@ -184,6 +184,7 @@ def test_cross_unit_cast_on_device(lanes, n):
         ("float32", "int8", False, 128, 127),
         ("float16", "int8", True, 32, 287),
         ("float16", "uint8", False, 32, 287),
+        ("float16", "int32", False, 32, 287),
     ],
 )
 def test_point_view_store(payload, index_dtype, as_unsigned, origin, target):

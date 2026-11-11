@@ -1,7 +1,6 @@
 /*!
  * \file parallel_to_pto_utils.cc
- * \brief Shared read-only analysis for VerifyParallelToPTO and
- * VectorizeParallelToPTO.
+ * \brief Shared analysis for PTO lane layout, verification and vectorization.
  */
 
 #include "parallel_to_pto_utils.h"
@@ -13,8 +12,13 @@
 
 #include "../../layout/utils.h"
 #include "../../op/utils.h"
+#include "buffer_version.h"
+#include "span_utils.h"
 
+#include <algorithm>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -29,6 +33,23 @@ using namespace tirx;
 using ffi::Array;
 using ffi::GetRef;
 using ffi::Map;
+
+ScopedPtoLoopBounds::ScopedPtoLoopBounds(arith::Analyzer *&analyzer,
+                                         const For &loop)
+    : active_(analyzer), outer_(analyzer), inner_(analyzer->Clone()),
+      constraints_(inner_.get(),
+                   loop->loop_var >= loop->min &&
+                       loop->loop_var < loop->min + loop->extent) {
+  // ConstraintContext alone cannot give the constant-bound analyzer facts
+  // from a symbolic loop minimum or extent. Bind only in that sub-analyzer
+  // so a single-iteration range cannot substitute the loop minimum into
+  // emitted code.
+  inner_->const_int_bound.Bind(loop->loop_var,
+                               Range::FromMinExtent(loop->min, loop->extent));
+  active_ = inner_.get();
+}
+
+ScopedPtoLoopBounds::~ScopedPtoLoopBounds() { active_ = outer_; }
 
 bool IsPtoDirectReduce(const Call &call) {
   return call->op.same_as(Op::Get("tl.tileop.reduce"));
@@ -392,6 +413,8 @@ std::string AccessPatternToString(AccessPattern pattern) {
     return "continuous";
   case AccessPattern::kLaneUniform:
     return "lane-uniform";
+  case AccessPattern::kIndexed:
+    return "indexed";
   default:
     return "unknown";
   }
@@ -440,6 +463,14 @@ const char *VectorUnaryVmiOpName(const std::string &tirx_op_name) {
     }
   }
   return nullptr;
+}
+
+PrimExpr PtoInverseMapping::ActiveLanes(const PrimExpr &chunk) const {
+  PrimExpr width = make_const(chunk.dtype(), lanes);
+  if (tail_lanes == 0) {
+    return width;
+  }
+  return min(make_const(chunk.dtype(), logical_extent) - chunk * width, width);
 }
 
 PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
@@ -776,163 +807,1392 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
   return mapping;
 }
 
-MemoryAccess AnalyzeBufferAccess(
-    const Buffer &buffer, const Array<PrimExpr> &indices, bool is_write,
-    const Var &loop_var, const PtoInverseMapping &mapping,
-    arith::Analyzer *analyzer, const ValueScope &values,
-    const Map<Var, PrimExpr> &bind_env, const ParallelStorageQuery *storage) {
-  MemoryAccess access;
-  access.buffer = buffer;
-  access.elem_dtype = buffer->dtype;
-  access.is_write = is_write;
+namespace {
 
-  // Resolve Bind aliases in the indices first: a bound index var
-  // must follow its definition, not be treated as lane-independent. The
-  // resolver rejects chains that exceed the limit instead of silently
-  // stopping.
-  //
-  // Only *pure coordinate* aliases (loop vars, arithmetic over
-  // loop vars/consts) may be expanded. A Bind whose definition contains a
-  // BufferLoad holds an SSA value: re-expanding it into a memory read can
-  // cross a same-point store and wrongly cancel (the loaded value and the
-  // current buffer state differ). A point store can already have a
-  // verified scalar SSA index, which its caller keeps out of this map.
-  ScalarSlotPredicate is_scalar_slot = [&](const Buffer &slot) {
-    return storage && storage->IsOrdinary(slot) &&
-           !storage->IsPromoted(slot->data);
-  };
-  ScalarOffsetPredicate is_scalar_offset = [&](const Var &var,
-                                               const PrimExpr &) {
-    auto info = values.Lookup(var);
-    return info && info->IsScalar();
-  };
-  Array<PrimExpr> resolved;
-  for (const auto &idx : indices) {
-    auto opt =
-        ResolveIndexAliases(idx, bind_env, is_scalar_slot, is_scalar_offset);
-    if (!opt.has_value()) {
-      std::ostringstream oss;
-      oss << "buffer `" << buffer->name
-          << "`: bind alias chain in index is too deep, cyclic, or "
-             "depends on a loaded value (data-dependent addresses are "
-             "not yet supported)";
-      throw PtoAnalysisError(oss.str());
-    }
-    resolved.push_back(opt.value());
-  }
-  // Address expressions must only contain supported
-  // nodes; opaque calls in addresses have no lowering rule and would be
-  // silently collapsed to one evaluation per chunk.
-  for (const auto &idx : resolved) {
-    if (!IsSupportedAddressExpr(idx, is_scalar_slot)) {
-      std::ostringstream oss;
-      oss << "buffer `" << buffer->name
-          << "`: address expression contains a loaded value or an "
-             "unsupported call (loaded values and opaque/extern calls "
-             "cannot appear in addresses; they would be evaluated once per "
-             "chunk instead of per element)";
-      throw PtoAnalysisError(oss.str());
-    }
-  }
+[[noreturn]] void Fail(const std::string &message, const Span &span) {
+  throw PtoAnalysisError(message + SpanHintSuffix(span));
+}
 
-  // indices_after_inverse: substitute loop_var with the inverse mapping's
-  // own expression (mapping.index_expr — the single source of truth; do
-  // not rebuild chunk * L + lane here).
-  Array<PrimExpr> indices_after_inverse;
-  for (const auto &idx : resolved) {
-    indices_after_inverse.push_back(analyzer->Simplify(
-        SubstituteVar(idx, loop_var.get(), mapping.index_expr)));
-  }
-  access.indices_after_inverse = indices_after_inverse;
+} // namespace
 
-  // start_indices: bind lane = 0.
-  Array<PrimExpr> start_indices;
-  for (const auto &idx : indices_after_inverse) {
-    start_indices.push_back(analyzer->Simplify(
-        SubstituteVar(idx, mapping.lane_var.get(), make_zero(idx.dtype()))));
+// A value can be widened to signed 64-bit without changing its value for every
+// signed integer and for unsigned integers narrower than 64 bits.  An unsigned
+// 64-bit value is safe only when its range is proven finite; otherwise the
+// widening cast could reinterpret values above INT64_MAX.
+bool RepresentableInInt64(arith::Analyzer *analyzer, const PrimExpr &value) {
+  const DataType dtype = value.dtype();
+  if (!dtype.is_uint() || dtype.bits() < 64) {
+    return true;
   }
-  access.start_indices = start_indices;
+  return analyzer->const_int_bound(value)->max_value !=
+         arith::ConstIntBound::kPosInf;
+}
 
-  // data_offset via ElemOffset (handles strides / elem_offset / versions).
-  Array<PrimExpr> elem_offsets = buffer->ElemOffset(indices_after_inverse);
-  if (elem_offsets.size() != 1) {
-    std::ostringstream oss;
-    oss << "buffer `" << buffer->name
-        << "`: ElemOffset must return exactly one physical axis, got "
-        << elem_offsets.size();
-    throw PtoAnalysisError(oss.str());
+PrimExpr WidenToInt64(const PrimExpr &value) {
+  if (value.dtype().is_int() && value.dtype().bits() == 64) {
+    return value;
   }
-  access.data_offset = analyzer->Simplify(elem_offsets[0]);
+  return Cast(DataType::Int(64), value);
+}
 
-  Array<PrimExpr> start_elem_offsets = buffer->ElemOffset(start_indices);
-  ICHECK_EQ(start_elem_offsets.size(), 1u);
-  access.start_offset = analyzer->Simplify(start_elem_offsets[0]);
-
-  // Classify with a *complete* proof: continuous means
-  // data_offset == start_offset + lane over the whole [0, L) lane range,
-  // not a two-point difference. Bind the ranges and require the analyzer
-  // to prove the identity; anything it cannot prove is rejected.
-  // The lane-uniform check shares this range-bound proof
-  // analyzer — with an unbound analyzer a chunk-uniform address such as
-  // (i // L) * L cannot be proven equal to its lane=0 substitution (the
-  // proof needs 0 <= lane < L), so legal inputs were mis-rejected.
-  arith::Analyzer proof;
-  proof.Bind(
-      mapping.lane_var,
-      Range::FromMinExtent(make_zero(mapping.lane_var->dtype),
-                           IntImm(mapping.lane_var->dtype, mapping.lanes)));
-  // The chunk proof domain is the per-row padded chunk range
-  // [0, Q) with Q = P / L on the vectorized dimension — for a 2D unit the
-  // *in-row* chunk count, never the global position K*Q (the global
-  // flattened position only appears in the Fragment forward/inverse
-  // layout checks, not in address proofs).
-  proof.Bind(mapping.chunk_var,
-             Range::FromMinExtent(
-                 make_zero(mapping.chunk_var->dtype),
-                 IntImm(mapping.chunk_var->dtype, mapping.chunk_count)));
-  // In a 2D unit the kept coordinate is bounded by its own loop
-  // extent — a fact the layout candidate already uses when it accepts
-  // the unit. Binding it here keeps the final proof domain
-  // identical to the candidate's, so range-dependent but legal addresses
-  // (e.g. a term multiplied by i // 4 with i in [0, 4)) prove continuous.
-  // This adds no facts beyond the loop definitions; it proves nothing
-  // about buffer bounds or cross-point dependencies.
-  if (mapping.is_2d && mapping.serial_var() != nullptr) {
-    const VarNode *serial = mapping.serial_var();
-    const int64_t kept_extent =
-        mapping.select_inner ? mapping.outer_extent : mapping.inner_extent;
-    proof.Bind(GetRef<Var>(serial),
-               Range::FromMinExtent(make_zero(serial->dtype),
-                                    IntImm(serial->dtype, kept_extent)));
+void ValidateUbBuffer(const Buffer &buffer, const std::string &op_name,
+                      const Span &span) {
+  String scope = buffer.scope();
+  if (!IsOrdinaryUbScope(scope)) {
+    Fail(op_name + " requires a UB pointer, got buffer scope '" +
+             std::string(scope.c_str(), scope.size()) + "'",
+         span);
   }
-  {
-    PrimExpr identity =
-        access.data_offset - (access.start_offset + mapping.lane_var);
-    if (proof.CanProveEqual(identity, make_zero(identity.dtype()))) {
-      access.pattern = AccessPattern::kContinuous;
-      return access;
-    }
+  if (!buffer->axis_separators.empty()) {
+    Fail(op_name +
+             " requires a single scalar linear buffer address, but buffer '" +
+             std::string(buffer->name.c_str(), buffer->name.size()) +
+             "' declares axis separators",
+         span);
   }
+}
 
-  // Lane-uniform: the offset does not depend on lane at the current
-  // program point (version/outer-coordinate indices may stay). Proven
-  // over the full lane range with the same bound analyzer.
-  {
-    PrimExpr at_zero =
-        proof.Simplify(SubstituteVar(access.data_offset, mapping.lane_var.get(),
-                                     make_zero(access.data_offset.dtype())));
-    if (proof.CanProveEqual(access.data_offset, at_zero)) {
-      access.pattern = AccessPattern::kLaneUniform;
-      return access;
-    }
+Array<PrimExpr> BufferZeros(const Buffer &buffer) {
+  DataType dtype =
+      buffer->shape.empty() ? DataType::Int(32) : buffer->shape[0].dtype();
+  Array<PrimExpr> starts;
+  for (size_t i = 0; i < buffer->shape.size(); ++i) {
+    starts.push_back(IntImm(dtype, 0));
   }
+  return starts;
+}
 
+std::string BufferContext(const Buffer &buffer) {
   std::ostringstream oss;
-  oss << "buffer `" << buffer->name
-      << "`: cannot prove the address is continuous "
-         "(data_offset == start + lane over the full lane range) or "
-         "lane-uniform; only these two patterns are supported";
-  throw PtoAnalysisError(oss.str());
+  oss << "buffer '" << buffer->name << "': shape=[";
+  for (size_t i = 0; i < buffer->shape.size(); ++i) {
+    if (i != 0) {
+      oss << ", ";
+    }
+    oss << buffer->shape[i];
+  }
+  oss << "]";
+  if (!buffer->strides.empty()) {
+    oss << ", strides=[";
+    for (size_t i = 0; i < buffer->strides.size(); ++i) {
+      if (i != 0) {
+        oss << ", ";
+      }
+      oss << buffer->strides[i];
+    }
+    oss << "]";
+  }
+  oss << ", elem_offset=" << buffer->elem_offset;
+  return oss.str();
+}
+
+PrimExpr MakeDescriptor(const Buffer &buffer, const Array<PrimExpr> &starts,
+                        const PrimExpr &extent, int rw_mask) {
+  return Call(
+      DataType::Handle(), tl::access_ptr(),
+      {BufferLoad(buffer, starts), extent, IntImm(DataType::Int(32), rw_mask)});
+}
+
+Buffer FindAllocationOwner(const std::vector<Buffer> &active_allocations,
+                           const Buffer &source, const std::string &op_name,
+                           const Span &span) {
+  std::optional<Buffer> owner;
+  for (const Buffer &buffer : active_allocations) {
+    if (!buffer->data.same_as(source->data)) {
+      continue;
+    }
+    if (!owner.has_value()) {
+      owner = buffer;
+    } else if (!owner->same_as(buffer)) {
+      Fail(op_name +
+               " found multiple active allocations sharing the source data; "
+               "the owner is ambiguous, and different allocation objects are "
+               "never merged by data pointer",
+           span);
+    }
+  }
+  if (!owner.has_value()) {
+    Fail(op_name +
+             " requires a unique local allocation that is active at this "
+             "position and owns the source data; no active allocation was "
+             "found (a parameter, view, or full-function collection table is "
+             "not an owner)",
+         span);
+  }
+  return owner.value();
+}
+
+bool StableIndexedAddressNode(const ObjectRef &node) {
+  return node.as<VarNode>() || node.as<IntImmNode>() || node.as<CastNode>() ||
+         node.as<AddNode>() || node.as<SubNode>() || node.as<MulNode>() ||
+         node.as<FloorDivNode>() || node.as<FloorModNode>() ||
+         node.as<MinNode>() || node.as<MaxNode>();
+}
+
+// One traversal for the checks shared by address and capacity snapshots.
+// Each caller supplies its own admission set and keeps its own diagnostics;
+// sharing the walk must not merge those sets.  Post-order reaches a read or a
+// call only after its arguments, so collect the whole expression and let the
+// caller give reads and calls priority over an incidental leaf type from
+// inside them.  This pass conservatively rejects every direct Call in these
+// snapshots, including a pure call; it does not classify whether a particular
+// pure call would be evaluable at the use point.
+ExpressionStabilityScan
+ScanExpressionStability(const PrimExpr &expr,
+                        bool (*is_stable)(const ObjectRef &)) {
+  ExpressionStabilityScan scan;
+  PostOrderVisit(expr, [&](const ObjectRef &node) {
+    scan.has_load = scan.has_load || node.as<BufferLoadNode>() != nullptr;
+    scan.has_call = scan.has_call || node.as<CallNode>() != nullptr;
+    if (scan.first_unstable_type.empty() && !is_stable(node)) {
+      scan.first_unstable_type = node->GetTypeKey();
+    }
+  });
+  return scan;
+}
+
+namespace {
+
+// The address snapshot whitelist above is deliberately narrow because it
+// feeds bound-pointer reconstruction.  An owner capacity only needs a stable
+// scalar expression that can be evaluated at the use point, so it also admits
+// truncating div/mod, comparisons, boolean combinations, and Select.  Keep
+// this classification local: extending it must not relax address admission.
+bool StableOwnerCapacityNode(const ObjectRef &node) {
+  return StableIndexedAddressNode(node) || node.as<DivNode>() ||
+         node.as<ModNode>() || node.as<SelectNode>() || node.as<EQNode>() ||
+         node.as<NENode>() || node.as<LTNode>() || node.as<LENode>() ||
+         node.as<GTNode>() || node.as<GENode>() || node.as<AndNode>() ||
+         node.as<OrNode>() || node.as<NotNode>();
+}
+
+// Inspect the allocation shape nodes before Analyzer simplification.
+// A shape such as `read * 0 + 64` folds
+// to a constant, but the physical capacity was still fixed by a mutable read
+// at allocation time; the use-point extent must not re-evaluate that read.
+// A Var is a snapshot leaf: its definition is deliberately not followed, so a
+// scalar saved before the allocation remains a stable capacity even when the
+// memory behind it changes later.
+std::optional<std::string> OwnerCapacityStabilityReason(const Buffer &owner) {
+  for (size_t dim = 0; dim < owner->shape.size(); ++dim) {
+    const PrimExpr &shape = owner->shape[dim];
+    ExpressionStabilityScan scan =
+        ScanExpressionStability(shape, StableOwnerCapacityNode);
+    std::string reason;
+    if (scan.has_load) {
+      reason = "the shape re-reads a buffer at the use point; save the shape "
+               "value in a scalar Var before allocating the owner";
+    } else if (scan.has_call) {
+      reason =
+          "the shape executes a call at the use point; save the shape value "
+          "in a scalar Var before allocating the owner";
+    } else if (!scan.first_unstable_type.empty()) {
+      std::ostringstream oss;
+      oss << "the shape contains a non-stable node of type "
+          << scan.first_unstable_type
+          << "; save the shape value in a scalar Var before allocating the "
+             "owner";
+      reason = oss.str();
+    }
+    if (!reason.empty()) {
+      std::ostringstream oss;
+      oss << "owner capacity is not a stable snapshot: shape dimension " << dim
+          << " (length " << shape << ", " << BufferContext(owner)
+          << ") cannot be rebuilt at the use point: " << reason;
+      return oss.str();
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> OwnerTightReason(arith::Analyzer *analyzer,
+                                            const Buffer &owner) {
+  size_t ndim = owner->shape.size();
+  if (ndim == 0) {
+    return std::string("the owner has no dimensions");
+  }
+  if (owner->strides.empty()) {
+    return std::nullopt;
+  }
+  if (owner->strides.size() != ndim) {
+    return std::string("the owner stride rank ") +
+           std::to_string(owner->strides.size()) + " does not match its rank " +
+           std::to_string(ndim);
+  }
+  // Compute the expected tight strides from the inner shape dimensions in a
+  // value-preserving int64 domain.  Multiplying in the shape dtype wraps: for
+  // shape (2, 67108865, 64) the int32 product 67108865 * 64 becomes 64, which
+  // would accept an overlapping stride[0]=64 and reject the mathematically
+  // tight stride[0]=4294967360.  The layout contract itself is unchanged.
+  PrimExpr expected = IntImm(DataType::Int(64), 1);
+  for (size_t dim = ndim; dim-- > 0;) {
+    const PrimExpr &stride = owner->strides[dim];
+    if (!RepresentableInInt64(analyzer, stride)) {
+      std::ostringstream oss;
+      oss << "the owner layout is not provably tight row-major: stride[" << dim
+          << "]=" << stride
+          << " has an unsigned 64-bit range that cannot be compared without "
+             "losing integer precision";
+      return oss.str();
+    }
+    if (!analyzer->CanProveEqual(WidenToInt64(stride), expected)) {
+      std::ostringstream oss;
+      oss << "the owner layout is not provably tight row-major: stride[" << dim
+          << "]=" << stride << " does not equal the expected " << expected;
+      return oss.str();
+    }
+    if (dim > 0) {
+      const PrimExpr &factor = owner->shape[dim];
+      if (!RepresentableInInt64(analyzer, factor)) {
+        std::ostringstream oss;
+        oss << "the owner layout is not provably tight row-major: dimension "
+            << dim << " has an unsigned 64-bit length that cannot be widened "
+            << "without losing integer precision";
+        return oss.str();
+      }
+      __int128 product_bound =
+          static_cast<__int128>(
+              analyzer->const_int_bound(expected)->max_value) *
+          static_cast<__int128>(analyzer->const_int_bound(factor)->max_value);
+      if (product_bound > std::numeric_limits<int64_t>::max()) {
+        std::ostringstream oss;
+        oss << "the owner layout is not provably tight row-major within the "
+               "signed 64-bit range: the expected stride outside dimension "
+            << dim - 1 << " is the product of dimensions " << dim << ".."
+            << ndim - 1 << ", whose upper bound exceeds int64";
+        return oss.str();
+      }
+      expected = analyzer->Simplify(expected * WidenToInt64(factor));
+    }
+  }
+  return std::nullopt;
+}
+
+PrimExpr DescribeOwnerExtent(const Buffer &owner) {
+  // Multiply in int64 without changing the dtype of arithmetic inside each
+  // shape expression. Keep allocation-time Vars in the descriptor.
+  PrimExpr extent = IntImm(DataType::Int(64), 1);
+  for (const PrimExpr &shape : owner->shape) {
+    extent = extent * WidenToInt64(shape);
+  }
+  arith::Analyzer expression_analyzer;
+  return expression_analyzer.Simplify(extent);
+}
+
+PrimExpr CheckOwnerCapacity(arith::Analyzer *analyzer, const Buffer &owner,
+                            const std::string &op_name, const Span &span) {
+  // Upper bound of the mathematical shape product, computed without ever
+  // evaluating the product in the shape dtype.  `unbounded` counts symbolic
+  // factors whose ConstIntBound has no finite maximum.
+  int64_t max_extent = 1;
+  int unbounded = 0;
+  bool unbounded_uint = false;
+
+  auto capacity_failure = [&](const std::string &detail) {
+    Fail(op_name +
+             " cannot represent the whole-owner element capacity as a stable "
+             "descriptor extent: " +
+             detail,
+         span);
+  };
+
+  for (size_t dim = 0; dim < owner->shape.size(); ++dim) {
+    const PrimExpr &shape = owner->shape[dim];
+    const int64_t *length = as_const_int(shape);
+    int64_t factor_bound = 1;
+    if (length && !shape.dtype().is_bool()) {
+      if (*length <= 0) {
+        Fail(op_name + " owner dimension " + std::to_string(dim) +
+                 " has non-positive length " + std::to_string(*length),
+             span);
+      }
+      factor_bound = *length;
+    } else {
+      if (!analyzer->CanProve(shape > 0)) {
+        Fail(op_name + " cannot prove owner dimension " + std::to_string(dim) +
+                 " is positive",
+             span);
+      }
+      if (!analyzer->CanProveEqual(shape, make_const(shape.dtype(), 1))) {
+        arith::ConstIntBound bound = analyzer->const_int_bound(shape);
+        if (bound->max_value == arith::ConstIntBound::kPosInf) {
+          ++unbounded;
+          unbounded_uint = unbounded_uint || shape.dtype().is_uint();
+        } else {
+          if (bound->max_value <= 0) {
+            capacity_failure("dimension " + std::to_string(dim) +
+                             " has no positive upper bound");
+          }
+          factor_bound = bound->max_value;
+        }
+      }
+    }
+    if (factor_bound > 1) {
+      __int128 next = static_cast<__int128>(max_extent) * factor_bound;
+      if (next > std::numeric_limits<int64_t>::max()) {
+        capacity_failure("the shape product overflows int64");
+      }
+      max_extent = static_cast<int64_t>(next);
+    }
+  }
+  if (unbounded > 0) {
+    // A single unbounded factor is representable only when every other factor
+    // is one: the capacity then is that factor itself, not a wider product.
+    if (unbounded > 1 || max_extent > 1 || unbounded_uint) {
+      capacity_failure(
+          "a symbolic owner dimension has no finite upper bound, so the shape "
+          "product cannot be proven representable in int64");
+    }
+  }
+
+  // Check the mathematical product before simplifying in finite-width TIR.
+  PrimExpr extent = DescribeOwnerExtent(owner);
+  if (!analyzer->CanProve(extent > 0)) {
+    Fail(op_name +
+             " cannot prove the whole-owner element capacity is positive; the "
+             "owner shape product is not a stable capacity proof",
+         span);
+  }
+  return extent;
+}
+
+} // namespace
+
+IndexedMemoryOwner CheckIndexedAllocationStorage(arith::Analyzer *analyzer,
+                                                 const Buffer &owner,
+                                                 const std::string &op_name,
+                                                 const Span &span) {
+  // Capacity stability is an owner property and must be checked before any
+  // Analyzer folding, coverage, or extent construction can rewrite the shape.
+  if (std::optional<std::string> stability =
+          OwnerCapacityStabilityReason(owner)) {
+    Fail(op_name + " " + stability.value(), span);
+  }
+  ValidateUbBuffer(owner, op_name + " owner", span);
+  if (std::optional<std::string> tight = OwnerTightReason(analyzer, owner)) {
+    Fail(op_name + " owner is not usable: " + tight.value(), span);
+  }
+  PrimExpr origin = owner.OffsetOf(BufferZeros(owner))[0];
+  if (!analyzer->CanProveEqual(origin, make_zero(origin.dtype()))) {
+    std::ostringstream oss;
+    oss << op_name << " owner origin must be provably zero, but elem_offset "
+        << origin << " (" << BufferContext(owner) << ") is not provably zero";
+    Fail(oss.str(), span);
+  }
+  return {owner, origin, CheckOwnerCapacity(analyzer, owner, op_name, span)};
+}
+
+namespace {
+
+bool IsByteAddressableIndexedType(DataType dtype) {
+  return dtype.is_scalar() && !dtype.is_bool() && !dtype.is_float4_e2m1fn() &&
+         (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32);
+}
+
+void CheckInt64ProductBound(arith::Analyzer *analyzer, const PrimExpr &value,
+                            int64_t factor, const std::string &op_name,
+                            const Span &span) {
+  int64_t bound = analyzer->const_int_bound(value)->max_value;
+  if (bound == arith::ConstIntBound::kPosInf ||
+      bound > std::numeric_limits<int64_t>::max() / factor) {
+    Fail(op_name + " cannot represent the owner bit capacity within int64 when "
+                   "changing the descriptor element type",
+         span);
+  }
+}
+
+PrimExpr ExtentInAccessUnits(const PrimExpr &extent, int owner_bits,
+                             int access_bits) {
+  arith::Analyzer simplify;
+  return simplify.Simplify(floordiv(extent * owner_bits, access_bits));
+}
+
+} // namespace
+
+PrimExpr ConvertIndexedCapacity(arith::Analyzer *analyzer,
+                                const PrimExpr &owner_extent,
+                                DataType owner_dtype, DataType access_dtype,
+                                const std::string &op_name, const Span &span) {
+  if (!IsByteAddressableIndexedType(owner_dtype) &&
+      !(owner_dtype.is_scalar() && owner_dtype.is_float4_e2m1fn())) {
+    Fail(op_name + " requires scalar 8/16/32-bit or packed FP4 allocation "
+                   "storage for a dtype-changing indexed view",
+         span);
+  }
+  if (!IsByteAddressableIndexedType(access_dtype)) {
+    Fail(op_name + " requires a scalar byte-addressable 8/16/32-bit access "
+                   "type for a dtype-changing indexed view",
+         span);
+  }
+  const int owner_bits = owner_dtype.bits();
+  const int access_bits = access_dtype.bits();
+  CheckInt64ProductBound(analyzer, owner_extent, owner_bits, op_name, span);
+  // A trailing partial element is outside the typed descriptor.
+  PrimExpr extent = ExtentInAccessUnits(owner_extent, owner_bits, access_bits);
+  if (!analyzer->CanProve(extent > 0)) {
+    Fail(op_name +
+             " cannot prove a positive whole-owner capacity in the access "
+             "element type",
+         span);
+  }
+  return extent;
+}
+
+void CheckIndexedTypedView(arith::Analyzer *analyzer, const Buffer &view,
+                           const Buffer &owner, const PrimExpr &typed_extent,
+                           const std::string &op_name, const Span &span,
+                           bool allow_strided) {
+  DataType owner_dtype = owner->dtype;
+  DataType access_dtype = view->dtype;
+  if (!owner_dtype.is_scalar() || !access_dtype.is_scalar() ||
+      access_dtype.bits() < 8 || access_dtype.bits() % 8 != 0) {
+    Fail(op_name + " requires a scalar, byte-addressable indexed view", span);
+  }
+  int64_t access_bytes = access_dtype.bits() / 8;
+  if (owner->data_alignment % access_bytes != 0) {
+    Fail(op_name +
+             " cannot prove the allocation owner is aligned for the access "
+             "element type",
+         span);
+  }
+  if (std::optional<std::string> stability =
+          OwnerCapacityStabilityReason(view)) {
+    Fail(op_name + " dtype-changing view " + stability.value(), span);
+  }
+  Array<PrimExpr> view_origin = view.OffsetOf(BufferZeros(view));
+  if (view_origin.size() != 1 ||
+      !RepresentableInInt64(analyzer, view_origin[0])) {
+    Fail(op_name + " requires a single, value-preserving scalar origin for a "
+                   "dtype-changing view",
+         span);
+  }
+  PrimExpr origin64 = WidenToInt64(view_origin[0]);
+  auto tight = OwnerTightReason(analyzer, view);
+  if (tight && (allow_strided || owner_dtype.bits() == access_dtype.bits()) &&
+      !view->strides.empty()) {
+    // Prove the physical footprint in access elements. Debit each axis from
+    // the remaining capacity only after proving the product fits.
+    auto range_error = [&]() {
+      Fail(op_name + " dtype-changing view range is not provably contained in "
+                     "the allocation owner",
+           span);
+    };
+    if (view->strides.size() != view->shape.size() ||
+        !analyzer->CanProve(origin64 >= 0) ||
+        !analyzer->CanProve(origin64 < typed_extent)) {
+      range_error();
+    }
+    PrimExpr remaining = analyzer->Simplify(typed_extent - 1 - origin64);
+    for (size_t dim = 0; dim < view->shape.size(); ++dim) {
+      const PrimExpr &length = view->shape[dim];
+      const PrimExpr &stride = view->strides[dim];
+      if (!RepresentableInInt64(analyzer, length) ||
+          !RepresentableInInt64(analyzer, stride) ||
+          !analyzer->CanProve(length > 0) || !analyzer->CanProve(stride >= 0) ||
+          !ScanExpressionStability(stride, StableOwnerCapacityNode)
+               .first_unstable_type.empty()) {
+        range_error();
+      }
+      PrimExpr steps = analyzer->Simplify(WidenToInt64(length) - 1);
+      if (analyzer->CanProveEqual(steps, 0) ||
+          analyzer->CanProveEqual(stride, 0)) {
+        continue;
+      }
+      PrimExpr pitch = WidenToInt64(stride);
+      if (!analyzer->CanProve(steps > 0) ||
+          !analyzer->CanProve(pitch <= FloorDiv(remaining, steps))) {
+        range_error();
+      }
+      remaining = analyzer->Simplify(remaining - steps * pitch);
+    }
+    return;
+  }
+  if (tight) {
+    Fail(op_name + " dtype-changing view is not usable: " + tight.value(),
+         span);
+  }
+
+  PrimExpr view_extent = CheckOwnerCapacity(analyzer, view, op_name, span);
+  if (!analyzer->CanProve(origin64 >= 0) ||
+      !analyzer->CanProve(origin64 <= typed_extent) ||
+      !analyzer->CanProve(view_extent <= typed_extent - origin64)) {
+    Fail(op_name +
+             " dtype-changing view range is not provably contained in the "
+             "allocation owner",
+         span);
+  }
+}
+
+IndexedMemoryOwner CheckIndexedMemoryOwner(const Buffer &source,
+                                           const Buffer &owner,
+                                           arith::Analyzer *analyzer,
+                                           const std::string &context,
+                                           const Span &span) {
+  ValidateUbBuffer(source, context + " source", span);
+  IndexedMemoryOwner storage =
+      CheckIndexedAllocationStorage(analyzer, owner, context, span);
+  if (source->dtype == owner->dtype) {
+    return storage;
+  }
+  if (source->dtype.bits() != owner->dtype.bits()) {
+    storage.extent = ConvertIndexedCapacity(
+        analyzer, storage.extent, owner->dtype, source->dtype, context, span);
+  }
+  CheckIndexedTypedView(analyzer, source, owner, storage.extent, context, span,
+                        /*allow_strided=*/true);
+  return storage;
+}
+
+IndexedMemoryOwner DescribeIndexedMemoryOwner(const Buffer &source,
+                                              const Buffer &owner) {
+  PrimExpr extent = DescribeOwnerExtent(owner);
+  if (source->dtype.bits() != owner->dtype.bits()) {
+    extent =
+        ExtentInAccessUnits(extent, owner->dtype.bits(), source->dtype.bits());
+  }
+  return {owner, owner.OffsetOf(BufferZeros(owner))[0], extent};
+}
+
+PrimExpr MakeIndexedMemoryDescriptor(const IndexedMemoryOwner &owner,
+                                     DataType access_dtype, bool is_write,
+                                     const Optional<PrimExpr> &version,
+                                     const Optional<PrimExpr> &extent) {
+  Buffer descriptor = owner.buffer;
+  PrimExpr length = extent.value_or(owner.extent);
+  if (access_dtype.bits() != descriptor->dtype.bits()) {
+    // Slot padding is applied later using the bit offset of this pointer.
+    // Express both the compact slot origin and its extent in access elements.
+    descriptor = Buffer(descriptor->data, access_dtype, {owner.extent}, {},
+                        make_zero(owner.origin.dtype()), descriptor->name,
+                        descriptor->data_alignment, descriptor->offset_factor,
+                        descriptor->buffer_type, {}, descriptor->span);
+    PrimExpr start = version ? cast(length.dtype(), version.value()) * length
+                             : make_zero(length.dtype());
+    return MakeDescriptor(descriptor, {start}, length, is_write ? 2 : 1);
+  }
+  if (access_dtype != descriptor->dtype) {
+    descriptor.CopyOnWrite()->dtype = access_dtype;
+  }
+  Array<PrimExpr> starts = BufferZeros(descriptor);
+  if (version) {
+    starts.Set(0, version.value());
+  }
+  return MakeDescriptor(descriptor, starts, length, is_write ? 2 : 1);
+}
+
+void PtoInverseMapping::CollectAddressUses(
+    const Stmt &body, const ParallelStorageQuery &storage) {
+  std::vector<Bind> binds;
+  auto collect_vars = [&](const PrimExpr &expr) {
+    PostOrderVisit(expr, [&](const ObjectRef &node) {
+      if (auto var = node.as<Var>())
+        address_vars.insert(*var);
+    });
+  };
+  auto collect = [&](const Buffer &buffer, const Array<PrimExpr> &indices) {
+    for (const PrimExpr &index : indices)
+      collect_vars(index);
+    for (const PrimExpr &field : PtoAddressMetadata(buffer, indices))
+      collect_vars(field);
+  };
+  PostOrderVisit(body, [&](const ObjectRef &node) {
+    if (auto bind = node.as<Bind>()) {
+      binds.push_back(*bind);
+    } else if (const auto *load = node.as<BufferLoadNode>()) {
+      collect(load->buffer, load->indices);
+    } else if (const auto *store = node.as<BufferStoreNode>()) {
+      collect(store->buffer, store->indices);
+      if (storage.Kind(store->buffer->data) == ValueKind::kVectorVmi)
+        private_indices.insert(store->buffer->data.get());
+    }
+  });
+  for (auto it = binds.rbegin(); it != binds.rend(); ++it) {
+    if (address_vars.count((*it)->var))
+      collect_vars((*it)->value);
+  }
+}
+
+MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
+                                 const Array<PrimExpr> &indices, bool is_write,
+                                 const Var &loop_var,
+                                 const PtoInverseMapping &mapping,
+                                 const Map<Var, PrimExpr> &bind_env) {
+  return AnalyzePtoAddress(buffer, indices, is_write, loop_var, mapping,
+                           bind_env);
+}
+
+bool IsSafelyReevaluableValue(const PrimExpr &value) {
+  class Checker : public tirx::ExprVisitor {
+  public:
+    bool safe = true;
+
+    // A load observes memory; re-expanding the bind would re-read it at a later
+    // program point. A call may read hidden state or have an effect. Neither is
+    // substitutable, so the bind var stays an opaque SSA snapshot.
+    void VisitExpr_(const tirx::BufferLoadNode *) final { safe = false; }
+    void VisitExpr_(const tirx::CallNode *) final { safe = false; }
+  };
+  Checker checker;
+  checker(value);
+  return checker.safe;
+}
+
+void EnterPtoBranchCondition(WithGroup<arith::ConstraintContext> *scope,
+                             arith::Analyzer *analyzer,
+                             const PrimExpr &condition, bool then_branch,
+                             const Map<Var, PrimExpr> &bind_env) {
+  Optional<PrimExpr> resolved_condition;
+  try {
+    resolved_condition = ResolveIndexAliases(condition, bind_env);
+  } catch (const PtoAnalysisError &) {
+    return;
+  }
+  if (!resolved_condition ||
+      resolved_condition.value().dtype() != DataType::Bool())
+    return;
+
+  // A true conjunction or a false disjunction establishes each constituent.
+  // Discard only unsafe terms, never transfer a fact from a speculative arm.
+  std::function<void(const PrimExpr &, bool)> enter = [&](const PrimExpr &expr,
+                                                          bool positive) {
+    if (const auto *neg = expr.as<NotNode>())
+      return enter(neg->a, !positive);
+    if (const auto *both = expr.as<AndNode>(); positive && both) {
+      enter(both->a, true);
+      return enter(both->b, true);
+    }
+    if (const auto *either = expr.as<OrNode>(); !positive && either) {
+      enter(either->a, false);
+      return enter(either->b, false);
+    }
+    if (!IsSafelyReevaluableValue(expr))
+      return;
+    PrimExpr fact = positive ? expr : analyzer->rewrite_simplify(Not(expr));
+    scope->Emplace(analyzer, fact, /*is_assume=*/true);
+  };
+  enter(*resolved_condition, then_branch);
+}
+
+ScopedPtoBranch::ScopedPtoBranch(Array<PrimExpr> &active_conditions,
+                                 const PrimExpr &condition, bool then_branch,
+                                 arith::Analyzer *scalar_analyzer,
+                                 const Map<Var, PrimExpr> &bind_env)
+    : masked_(scalar_analyzer ? nullptr : &active_conditions) {
+  if (masked_) {
+    masked_->push_back(then_branch ? condition : Not(condition));
+  } else {
+    EnterPtoBranchCondition(&facts_, scalar_analyzer, condition, then_branch,
+                            bind_env);
+  }
+}
+
+ScopedPtoBranch::~ScopedPtoBranch() {
+  if (masked_)
+    masked_->pop_back();
+}
+
+namespace {
+void BindPtoExtent(arith::Analyzer *proof, const Var &var, int64_t extent) {
+  proof->Bind(var, Range::FromMinExtent(make_zero(var.dtype()),
+                                        IntImm(var.dtype(), extent)));
+}
+
+class PtoProofAnalyzer {
+public:
+  PtoProofAnalyzer(arith::Analyzer *analyzer, const PtoInverseMapping &mapping,
+                   const Optional<Var> &loop_var = {}, bool bind_chunk = true,
+                   bool bind_lane = false)
+      : proof_(analyzer->Clone()) {
+    if (loop_var.defined()) {
+      BindPtoExtent(proof_.get(), loop_var.value(), mapping.logical_extent);
+    }
+    if (bind_chunk) {
+      BindPtoExtent(proof_.get(), mapping.chunk_var, mapping.chunk_count);
+    }
+    if (bind_lane) {
+      BindPtoExtent(proof_.get(), mapping.lane_var, mapping.lanes);
+    }
+    if (auto serial = mapping.SerialVar()) {
+      BindPtoExtent(proof_.get(), *serial, mapping.SerialExtent());
+    }
+    BindPtoSerialLoops(proof_.get(), mapping, &serial_bounds_);
+  }
+
+  arith::Analyzer *get() { return proof_.get(); }
+  arith::Analyzer *operator->() { return proof_.get(); }
+
+private:
+  std::unique_ptr<arith::Analyzer> proof_;
+  WithGroup<arith::ConstraintContext> serial_bounds_;
+};
+
+} // namespace
+
+void BindPtoSerialLoops(arith::Analyzer *proof,
+                        const PtoInverseMapping &mapping,
+                        WithGroup<arith::ConstraintContext> *constraints) {
+  for (const For &loop : mapping.serial_loops) {
+    // Mirror ScopedPtoLoopBounds: keep single-iteration loops from replacing
+    // loop_var in emitted expressions while giving const_int_bound and provers
+    // the loop range.
+    proof->const_int_bound.Bind(loop->loop_var,
+                                Range::FromMinExtent(loop->min, loop->extent),
+                                /*allow_override=*/true);
+    constraints->Emplace(proof, loop->loop_var >= loop->min &&
+                                    loop->loop_var < loop->min + loop->extent);
+  }
+}
+
+namespace {
+
+Optional<PrimExpr> IntegerWideningInput(const PrimExpr &expr) {
+  const auto *conversion = expr.as<CastNode>();
+  if (conversion && conversion->annotations.empty() &&
+      IsPtoIndexDType(expr.dtype()) &&
+      IsPtoIndexDType(conversion->value.dtype()) &&
+      conversion->value.dtype().bits() < expr.dtype().bits()) {
+    return conversion->value;
+  }
+  return {};
+}
+
+// For a complete offset, only remove the promotion introduced by ElemOffset.
+// The source's explicit width determines how the final offset is interpreted.
+PrimExpr StripIndexWidening(const Array<PrimExpr> &source_indices,
+                            const PrimExpr &offset) {
+  PrimExpr native = offset;
+  while (true) {
+    for (const PrimExpr &index : source_indices) {
+      if (ExprDeepEqual()(native, index)) {
+        return native;
+      }
+    }
+    auto input = IntegerWideningInput(native);
+    if (!input) {
+      return offset;
+    }
+    native = *input;
+  }
+}
+
+// Inactive tail lanes may produce arbitrary offsets. Try the rectangular
+// domain first, then check the full chunks and the tail separately if needed.
+bool CheckActivePtoLanes(arith::Analyzer *proof,
+                         const PtoInverseMapping &mapping,
+                         const std::function<bool()> &check) {
+  if (check()) {
+    return true;
+  }
+  if (mapping.tail_lanes == 0) {
+    return false;
+  }
+  const Var &chunk = mapping.chunk_var;
+  PrimExpr last_chunk = IntImm(chunk.dtype(), mapping.chunk_count - 1);
+  if (mapping.chunk_count > 1) {
+    With<arith::ConstraintContext> full(proof, chunk < last_chunk);
+    if (!check()) {
+      return false;
+    }
+  }
+  const Var &lane = mapping.lane_var;
+  With<arith::ConstraintContext> tail(proof, chunk == last_chunk);
+  With<arith::ConstraintContext> active(
+      proof, lane < IntImm(lane.dtype(), mapping.tail_lanes));
+  return check();
+}
+
+// The bound analyzer intersects a Cast's input interval with its destination
+// range and treats integer arithmetic as unbounded. In proofs, model values
+// that may wrap with their full result type. A load's coordinates do not
+// constrain the loaded value.
+class PtoAddressRangeExpr : public ExprMutator {
+public:
+  explicit PtoAddressRangeExpr(arith::Analyzer *proof,
+                               const Map<Var, PrimExpr> &bind_env = {})
+      : proof_(proof), bind_env_(bind_env) {}
+
+private:
+  PrimExpr VisitExpr(const PrimExpr &expr) final {
+    if (expr.as<BufferLoadNode>()) {
+      return expr;
+    }
+    if (auto var = expr.as<Var>()) {
+      return VisitExpr_(var->get());
+    }
+    PrimExpr result = ExprMutator::VisitExpr(expr);
+    DataType dtype = result.dtype();
+    if (!IsPtoIndexDType(dtype)) {
+      return result;
+    }
+    const auto *conversion = result.as<CastNode>();
+    if (CanProvePtoIndexFits(conversion ? conversion->value : result, dtype,
+                             proof_)) {
+      return result;
+    }
+    return Var("offset_range", dtype);
+  }
+
+  PrimExpr VisitExpr_(const VarNode *op) final {
+    Var var = GetRef<Var>(op);
+    if (auto mapped = values_.Get(var)) {
+      return *mapped;
+    }
+    if (!bind_env_.count(var) || visiting_.size() >= 64 ||
+        !visiting_.insert(var).second) {
+      return var;
+    }
+    // Branch facts constrain the saved SSA value. A fresh load has only
+    // its dtype range and may observe a different value after a store.
+    PrimExpr definition = bind_env_[var];
+    PrimExpr value =
+        definition.as<BufferLoadNode>() ? var : VisitExpr(definition);
+    visiting_.erase(var);
+    if (!value.same_as(var) && IsPtoIndexDType(var.dtype())) {
+      auto saved = proof_->const_int_bound(var);
+      auto expanded = proof_->const_int_bound(value);
+      if (saved->min_value >= expanded->min_value &&
+          saved->max_value <= expanded->max_value)
+        value = var;
+    }
+    values_.Set(var, value);
+    return value;
+  }
+
+  arith::Analyzer *proof_;
+  Map<Var, PrimExpr> bind_env_;
+  Map<Var, PrimExpr> values_;
+  std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> visiting_;
+};
+
+// Keep loads and saved scalar/vector values opaque while splitting the
+// address. Restore them at their original coordinates before lowering.
+class SplitAddressExpr : public ExprMutator {
+public:
+  SplitAddressExpr(const Var &loop_var, const PtoInverseMapping &mapping,
+                   const Map<Var, PrimExpr> &bind_env,
+                   arith::Analyzer *cast_proof)
+      : loop_var_(loop_var), mapping_(mapping), bind_env_(bind_env),
+        cast_proof_(cast_proof) {}
+
+  PrimExpr Restore(const PrimExpr &expr) const {
+    return Substitute(expr, values_);
+  }
+
+  PrimExpr AtLane(const PrimExpr &expr, const PrimExpr &lane,
+                  bool keep_uniform_values) const {
+    Map<Var, PrimExpr> substitutions{{mapping_.lane_var, lane}};
+    for (const auto &[symbol, value] : values_) {
+      if (!keep_uniform_values ||
+          !IsPtoLaneUniform(value, loop_var_, mapping_, bind_env_)) {
+        substitutions.Set(symbol, make_zero(value.dtype()));
+      }
+    }
+    return Substitute(expr, substitutions);
+  }
+
+  bool HasCast() const { return has_cast_; }
+
+private:
+  PrimExpr VisitExpr(const PrimExpr &expr) final {
+    if (auto var = expr.as<Var>()) {
+      if (var->same_as(loop_var_)) {
+        return mapping_.index_expr;
+      }
+      return bind_env_.count(*var) ? Save_(expr) : expr;
+    }
+    if (expr.as<IntImmNode>()) {
+      return expr;
+    }
+    if (expr.as<AddNode>() || expr.as<SubNode>() || expr.as<MulNode>() ||
+        expr.as<CastNode>()) {
+      return ExprMutator::VisitExpr(expr);
+    }
+    return Save_(expr);
+  }
+
+  PrimExpr VisitExpr_(const CastNode *op) final {
+    has_cast_ = true;
+    // Use signed coordinates for decomposition only when the source Cast
+    // preserves the value on every active lane.
+    if (cast_proof_ && op->annotations.empty() && IsPtoIndexDType(op->dtype) &&
+        IsPtoIndexDType(op->value.dtype()) && FitsType_(op->value, op->dtype)) {
+      PrimExpr value = VisitExpr(op->value);
+      if (value.dtype() == DataType::Int(32)) {
+        return value;
+      }
+    }
+    return Save_(GetRef<PrimExpr>(op));
+  }
+
+  PrimExpr VisitExpr_(const AddNode *op) final { return SplitBinary_<Add>(op); }
+  PrimExpr VisitExpr_(const SubNode *op) final { return SplitBinary_<Sub>(op); }
+  PrimExpr VisitExpr_(const MulNode *op) final { return SplitBinary_<Mul>(op); }
+
+  template <typename Expr, typename Node>
+  PrimExpr SplitBinary_(const Node *op) {
+    PrimExpr a = VisitExpr(op->a);
+    PrimExpr b = VisitExpr(op->b);
+    DataType dtype = op->dtype;
+    const DataType signed_index = DataType::Int(32);
+    if (cast_proof_ && dtype == DataType::UInt(32) &&
+        (a.dtype() == signed_index || b.dtype() == signed_index) &&
+        FitsType_(op->a, signed_index) && FitsType_(op->b, signed_index) &&
+        FitsType_(GetRef<PrimExpr>(op), signed_index)) {
+      dtype = signed_index;
+    }
+    return Expr(cast(dtype, a), cast(dtype, b), op->span);
+  }
+
+  bool FitsType_(const PrimExpr &expr, DataType dtype) const {
+    return CheckActivePtoLanes(cast_proof_, mapping_, [&] {
+      PrimExpr value = PtoAddressRangeExpr(cast_proof_)(expr);
+      return CanProvePtoIndexFits(value, dtype, cast_proof_);
+    });
+  }
+
+  PrimExpr Save_(const PrimExpr &expr) {
+    Var symbol("offset_value", expr.dtype());
+    values_.Set(symbol, expr);
+    return symbol;
+  }
+
+  const Var &loop_var_;
+  const PtoInverseMapping &mapping_;
+  const Map<Var, PrimExpr> &bind_env_;
+  arith::Analyzer *cast_proof_;
+  bool has_cast_ = false;
+  Map<Var, PrimExpr> values_;
+};
+
+// Only coordinates and their integer arithmetic can be generated at a narrower
+// width without converting an already loaded vector. Check every intermediate
+// on active iterations. The indexed memory operation masks off inactive lanes,
+// so integer wrap in their offsets cannot affect an access.
+bool CanGenerateUint16Offsets(const PrimExpr &offset,
+                              const PtoInverseMapping &mapping,
+                              arith::Analyzer *proof,
+                              const Map<Var, PrimExpr> &bind_env) {
+  std::function<bool(const PrimExpr &)> check = [&](const PrimExpr &expr) {
+    if (expr.dtype() != DataType::Int(32) &&
+        expr.dtype() != DataType::UInt(32)) {
+      return false;
+    }
+    if (const auto *add = expr.as<AddNode>()) {
+      if (!check(add->a) || !check(add->b)) {
+        return false;
+      }
+    } else if (const auto *sub = expr.as<SubNode>()) {
+      if (!check(sub->a) || !check(sub->b)) {
+        return false;
+      }
+    } else if (const auto *mul = expr.as<MulNode>()) {
+      if (!check(mul->a) || !check(mul->b)) {
+        return false;
+      }
+    } else if (auto var = expr.as<Var>()) {
+      if (bind_env.count(*var)) {
+        return false;
+      }
+    } else if (const auto *select = expr.as<SelectNode>()) {
+      // Only the generated last-lane Select uses the private chunk variable
+      // here. It is computed as a scalar before converting its result.
+      const auto *cond = select->condition.as<LTNode>();
+      if (!cond || !cond->a.same_as(mapping.chunk_var) ||
+          !cond->b.as<IntImmNode>()) {
+        return false;
+      }
+    } else if (!expr.as<IntImmNode>()) {
+      return false;
+    }
+    auto bound = proof->const_int_bound(proof->rewrite_simplify(expr));
+    return bound->min_value >= 0 && bound->max_value <= 65535;
+  };
+  return CheckActivePtoLanes(proof, mapping, [&] { return check(offset); });
+}
+
+using PtoOffsetPlanResult = std::variant<PtoIndexedAccessPlan, std::string>;
+
+PtoOffsetPlanResult
+TryPlanPtoOffsets(const MemoryAccess &access, const PrimExpr &offset,
+                  const Var &loop_var, const PtoInverseMapping &mapping,
+                  arith::Analyzer *analyzer, const Map<Var, PrimExpr> &bind_env,
+                  const PrimExpr &descriptor_extent,
+                  const Optional<PrimExpr> &version = {}) {
+  const int offset_bits = access.buffer->dtype.bits() == 32 ? 32 : 16;
+  std::optional<PtoProofAnalyzer> proof;
+  WithGroup<arith::ConstraintContext> active;
+  auto offset_proof = [&] {
+    if (!proof) {
+      proof.emplace(analyzer, mapping, loop_var, /*bind_chunk=*/true,
+                    /*bind_lane=*/true);
+      for (const PrimExpr &condition : mapping.active_conditions) {
+        EnterPtoBranchCondition(&active, proof->get(), condition, true,
+                                bind_env);
+      }
+    }
+    return proof->get();
+  };
+  auto carrier = [&](const PrimExpr &relative, bool rebased) {
+    PrimExpr native = rebased
+                          ? IntegerWideningInput(relative).value_or(relative)
+                          : StripIndexWidening(access.source_indices, relative);
+    // A version selects a descriptor, leaving the complete source offset
+    // with its native bit pattern. Only splitting arithmetic out of that
+    // offset requires the remainder to preserve its signed numeric value.
+    if (rebased && !native.same_as(relative) && native.dtype().is_int()) {
+      auto *proof = offset_proof();
+      if (!CheckActivePtoLanes(proof, mapping, [&] {
+            PrimExpr value = PtoAddressRangeExpr(proof)(native);
+            return proof->const_int_bound(value)->min_value >= 0;
+          })) {
+        return relative;
+      }
+    }
+    return native;
+  };
+  const Var &lane = mapping.lane_var;
+  std::string base_error;
+  auto valid_rebase = [&](const PrimExpr &base,
+                          const PrimExpr &relative_offsets) {
+    auto *range_proof = offset_proof();
+    // D and the relative offsets add without the source integer's wrapping
+    // semantics. Prove their sum in a wider type.
+    PrimExpr sum = WidenToInt64(base) + WidenToInt64(relative_offsets);
+    const int64_t max_offset = *as_const_int(max_value(offset.dtype()));
+    if (!CheckActivePtoLanes(range_proof, mapping, [&] {
+          PrimExpr value = PtoAddressRangeExpr(range_proof, bind_env)(sum);
+          auto bound = range_proof->const_int_bound(
+              range_proof->rewrite_simplify(value));
+          return bound->min_value >= 0 && bound->max_value <= max_offset;
+        })) {
+      return false;
+    }
+    PrimExpr mapped_base =
+        SubstituteVar(base, loop_var.get(), mapping.index_expr);
+    mapped_base =
+        SubstituteVar(mapped_base, lane.get(), make_zero(lane.dtype()));
+    if (CheckActivePtoLanes(range_proof, mapping, [&] {
+          PrimExpr d = range_proof->rewrite_simplify(
+              PtoAddressRangeExpr(range_proof)(mapped_base));
+          return range_proof->CanProve(d >= 0) &&
+                 range_proof->CanProve(d < descriptor_extent);
+        })) {
+      return true;
+    }
+    std::ostringstream oss;
+    oss << "B16 indexed access requires the scalar instruction base D to be "
+           "provably inside the owner (0 <= D < "
+        << descriptor_extent << "), but the rebased access produces base "
+        << range_proof->rewrite_simplify(mapped_base);
+    base_error = oss.str();
+    return false;
+  };
+
+  // Retain the first source-width conversion as a fallback while looking for
+  // a native carrier or directly generated uint16 coordinates.
+  std::optional<PtoIndexedAccessPlan> narrowed_plan;
+  std::string encoding_error;
+  auto try_candidate =
+      [&](const PrimExpr &base,
+          const PrimExpr &offsets) -> std::optional<PtoIndexedAccessPlan> {
+    if (!IsPtoIndexDType(offsets.dtype())) {
+      encoding_error = "indexed element offsets require scalar 8-bit, "
+                       "16-bit or 32-bit integer expressions";
+      return std::nullopt;
+    }
+    PtoIndexedAccessPlan plan{base, offsets, version, descriptor_extent};
+    const bool needs_narrowing = offsets.dtype().bits() > offset_bits;
+    plan.generate_uint16_coordinates =
+        needs_narrowing &&
+        CanGenerateUint16Offsets(offsets, mapping, offset_proof(), bind_env);
+    const bool needs_cast =
+        needs_narrowing && !plan.generate_uint16_coordinates;
+    if (needs_cast && narrowed_plan) {
+      return std::nullopt;
+    }
+    if (!plan.generate_uint16_coordinates) {
+      try {
+        CheckPtoIndexedOffsetExpr(offsets, loop_var, mapping, bind_env);
+      } catch (const PtoAnalysisError &err) {
+        encoding_error = err.what();
+        return std::nullopt;
+      }
+    }
+    if (needs_cast) {
+      auto *range_proof = offset_proof();
+      if (!CheckActivePtoLanes(range_proof, mapping, [&] {
+            PrimExpr value =
+                PtoAddressRangeExpr(range_proof, bind_env)(offsets);
+            auto bound = range_proof->const_int_bound(value);
+            return bound->min_value >= 0 && bound->max_value <= 65535;
+          })) {
+        return std::nullopt;
+      }
+    }
+    if (!is_zero(base) && (HasPtoPointPredicate(base, bind_env) ||
+                           !valid_rebase(base, offsets))) {
+      return std::nullopt;
+    }
+    if (needs_cast) {
+      plan.offsets = Cast(DataType::UInt(16), offsets);
+      narrowed_plan = std::move(plan);
+      return std::nullopt;
+    }
+    return plan;
+  };
+
+  PrimExpr offsets = carrier(offset, /*rebased=*/false);
+  if (auto plan = try_candidate(make_zero(DataType::Int(32)), offsets)) {
+    return *plan;
+  }
+
+  auto try_split =
+      [&](SplitAddressExpr &split) -> std::optional<PtoIndexedAccessPlan> {
+    arith::Analyzer expressions;
+    const Var &chunk = mapping.chunk_var;
+    BindPtoExtent(&expressions, lane, mapping.lanes);
+    BindPtoExtent(&expressions, chunk, mapping.chunk_count);
+    PrimExpr mapped = expressions.Simplify(split(offset));
+
+    PrimExpr base_lane = make_zero(lane.dtype());
+    auto affine = arith::DetectLinearEquation(mapped, {lane});
+    if (!affine.empty() && expressions.CanProve(affine[0] < 0)) {
+      base_lane = IntImm(lane.dtype(), mapping.lanes - 1);
+      if (mapping.tail_lanes != 0) {
+        base_lane = expressions.Simplify(
+            Select(chunk < IntImm(chunk.dtype(), mapping.chunk_count - 1),
+                   base_lane, IntImm(lane.dtype(), mapping.tail_lanes - 1)));
+      }
+    }
+
+    PrimExpr previous_base = make_zero(mapped.dtype());
+    for (bool keep_uniform_values : {false, true}) {
+      PrimExpr split_base = expressions.Simplify(
+          split.AtLane(mapped, base_lane, keep_uniform_values));
+      if (is_zero(split_base) || ExprDeepEqual()(split_base, previous_base)) {
+        continue;
+      }
+      previous_base = split_base;
+      PrimExpr relative =
+          split.Restore(expressions.Simplify(mapped - split_base));
+      PrimExpr relative_offsets = carrier(relative, /*rebased=*/true);
+      PrimExpr base = split.Restore(split_base);
+      if (auto plan = try_candidate(base, relative_offsets)) {
+        return plan;
+      }
+    }
+    return std::nullopt;
+  };
+  if (offset_bits == 16 && offset.dtype().bits() == 32) {
+    SplitAddressExpr split(loop_var, mapping, bind_env, nullptr);
+    if (auto plan = try_split(split)) {
+      return *plan;
+    }
+    if (split.HasCast()) {
+      SplitAddressExpr proved_split(loop_var, mapping, bind_env,
+                                    offset_proof());
+      if (auto plan = try_split(proved_split)) {
+        return *plan;
+      }
+    }
+  }
+  if (narrowed_plan) {
+    return *narrowed_plan;
+  }
+  if (!base_error.empty()) {
+    return base_error;
+  }
+  if (!encoding_error.empty()) {
+    return encoding_error;
+  }
+  std::ostringstream oss;
+  if (offset_bits == 16 && !analyzer->CanProve(descriptor_extent <= 65536)) {
+    oss << "B16 indexed access requires a ui16 relative window: ";
+  }
+  oss << "indexed " << offsets.dtype().bits()
+      << "-bit offsets require implicit narrowing to " << offset_bits
+      << " bits; use a native 16-bit index or an explicit source Cast only "
+         "after ensuring the complete element offset is representable";
+  return oss.str();
+}
+
+bool HasLeadingVersionAxis(const Buffer &buffer, int versions,
+                           arith::Analyzer *analyzer) {
+  return buffer->shape.size() > 1 &&
+         analyzer->CanProveEqual(buffer->shape[0], versions);
+}
+
+bool FitsPtoVersionSlot(const Buffer &view, const Array<PrimExpr> &strides,
+                        const PrimExpr &origin, const PrimExpr &slot_extent,
+                        arith::Analyzer *analyzer) {
+  // Bound the whole trailing view because an active offset can come from a
+  // loaded index. Check each product against the remaining space before
+  // forming it, so a large extent or stride cannot wrap the proof.
+  PrimExpr one = make_const(slot_extent.dtype(), 1);
+  PrimExpr remaining = slot_extent - origin - one;
+  for (size_t axis = 1; axis < view->shape.size(); ++axis) {
+    PrimExpr extent = cast(slot_extent.dtype(), view->shape[axis]);
+    PrimExpr stride = cast(slot_extent.dtype(), strides[axis]);
+    if (analyzer->CanProveEqual(stride, 0)) {
+      continue;
+    }
+    if (!analyzer->CanProve(extent > 0) || !analyzer->CanProve(stride >= 0) ||
+        !analyzer->CanProve(extent - one <=
+                            floordiv(remaining, Max(stride, one)))) {
+      return false;
+    }
+    remaining = analyzer->Simplify(remaining - (extent - one) * stride);
+  }
+  return true;
+}
+
+PtoOffsetPlanResult TryPlanPtoVersionSlot(
+    const MemoryAccess &access, const Var &loop_var,
+    const PtoInverseMapping &mapping, arith::Analyzer *analyzer,
+    const Map<Var, PrimExpr> &bind_env, int versions,
+    const PrimExpr &slot_extent, arith::Analyzer &expr_analyzer) {
+  Array<PrimExpr> strides = PtoBufferStrides(access.buffer, analyzer);
+  if (!HasLeadingVersionAxis(access.buffer, versions, analyzer) ||
+      !analyzer->CanProveEqual(cast(slot_extent.dtype(), strides[0]),
+                               slot_extent)) {
+    return "indexed access to padded versioned storage requires a leading "
+           "version axis";
+  }
+  const PrimExpr &version = access.source_indices[0];
+  if (HasPtoPointPredicate(version, bind_env) ||
+      !IsPtoLaneUniform(version, loop_var, mapping, bind_env)) {
+    return "indexed access to padded versioned storage requires a "
+           "lane-uniform version selector";
+  }
+
+  // A static view origin can move the first logical row to a later slot.
+  // Apply that shift to the descriptor, where version alignment is handled.
+  const PrimExpr &view_origin = access.buffer->elem_offset;
+  const int64_t *origin = as_const_int(view_origin);
+  if (origin == nullptr || *origin < 0) {
+    return "indexed access to padded versioned storage requires a constant "
+           "non-negative view origin";
+  }
+  PrimExpr wide_origin = make_const(slot_extent.dtype(), *origin);
+  PrimExpr slot_shift =
+      expr_analyzer.Simplify(floordiv(wide_origin, slot_extent));
+  PrimExpr within_slot =
+      expr_analyzer.Simplify(floormod(wide_origin, slot_extent));
+  if (!FitsPtoVersionSlot(access.buffer, strides, within_slot, slot_extent,
+                          analyzer)) {
+    return "indexed access to padded versioned storage requires the view to "
+           "fit in a single version slot";
+  }
+
+  PrimExpr selected_version = version;
+  Buffer slot_view = access.buffer;
+  if (!is_zero(slot_shift)) {
+    selected_version =
+        expr_analyzer.Simplify(cast(slot_extent.dtype(), version) + slot_shift);
+    PtoProofAnalyzer proof(analyzer, mapping, loop_var, /*bind_chunk=*/false,
+                           /*bind_lane=*/false);
+    if (!proof->CanProve(selected_version >= 0) ||
+        !proof->CanProve(selected_version < versions)) {
+      return "indexed view selects a version outside the padded allocation";
+    }
+    slot_view.CopyOnWrite()->elem_offset =
+        cast(view_origin.dtype(), within_slot);
+  }
+  Array<PrimExpr> slot_indices = access.source_indices;
+  slot_indices.Set(0, make_zero(version.dtype()));
+  PrimExpr slot_offset = slot_view->ElemOffset(slot_indices)[0];
+  return TryPlanPtoOffsets(access, slot_offset, loop_var, mapping, analyzer,
+                           bind_env, slot_extent, selected_version);
+}
+
+} // namespace
+
+Array<PrimExpr> NormalizePtoScalarIndices(const Buffer &buffer,
+                                          const Array<PrimExpr> &indices,
+                                          const Map<Var, int> &buffer_versions,
+                                          arith::Analyzer *analyzer) {
+  auto narrow_signed = [](const PrimExpr &expr) {
+    return expr.dtype() == DataType::Int(8) ||
+           expr.dtype() == DataType::Int(16);
+  };
+  if (!IsOrdinaryUbScope(buffer.scope()) ||
+      std::none_of(indices.begin(), indices.end(), narrow_signed))
+    return indices;
+
+  // Match the gather carrier before scalar address flattening sign-extends it.
+  // A physical version selects the base and is not part of the element offset.
+  Array<PrimExpr> relative = indices;
+  auto versions = buffer_versions.Get(buffer->data);
+  if (versions && *versions > 1 &&
+      HasLeadingVersionAxis(buffer, *versions, analyzer))
+    relative.Set(0, make_zero(indices[0].dtype()));
+  PrimExpr native =
+      StripIndexWidening(relative, buffer->ElemOffset(relative)[0]);
+  if (!narrow_signed(native))
+    return indices;
+  Array<PrimExpr> result = indices;
+  for (size_t axis = 0; axis < relative.size(); ++axis) {
+    if (ExprDeepEqual()(native, relative[axis])) {
+      result.Set(axis,
+                 cast(DataType::UInt(native.dtype().bits()), indices[axis]));
+      break;
+    }
+  }
+  return result;
+}
+
+PtoIndexedAccessPlan PlanPtoIndexedAccess(const MemoryAccess &access,
+                                          const IndexedMemoryOwner &owner,
+                                          const Var &loop_var,
+                                          const PtoInverseMapping &mapping,
+                                          arith::Analyzer *analyzer,
+                                          const Map<Var, int> &buffer_versions,
+                                          const Map<Var, PrimExpr> &bind_env) {
+  if (!IsSupportedAddressExpr(access.original_offset)) {
+    throw PtoAnalysisError(
+        "complete indexed offset contains an unsupported call or index load");
+  }
+  auto versions = buffer_versions.Get(owner.buffer->data);
+  if (versions && *versions > 1 &&
+      HasLeadingVersionAxis(owner.buffer, *versions, analyzer)) {
+    arith::Analyzer expr_analyzer;
+    PrimExpr slot_extent =
+        expr_analyzer.Simplify(floordiv(owner.extent, *versions));
+    if (access.buffer->dtype.bits() != owner.buffer->dtype.bits()) {
+      // Slot origins must be exact even when the whole-owner capacity rounds
+      // down.
+      PrimExpr slot_bits =
+          floordiv(DescribeOwnerExtent(owner.buffer), *versions) *
+          owner.buffer->dtype.bits();
+      if (!analyzer->CanProveEqual(
+              floormod(slot_bits, access.buffer->dtype.bits()), 0)) {
+        throw PtoAnalysisError(
+            "indexed view cannot represent a whole element at "
+            "a version slot boundary");
+      }
+    }
+    int elements_per_alignment = 256 / access.buffer->dtype.bits();
+    const bool padded = !analyzer->CanProveEqual(
+        floormod(slot_extent, elements_per_alignment), 0);
+    // Keep the version out of vector arithmetic for all payload widths.
+    // Adding the slot pitch would sign-extend a native narrow index before
+    // the DSL can interpret its bits as an unsigned position.
+    auto result =
+        TryPlanPtoVersionSlot(access, loop_var, mapping, analyzer, bind_env,
+                              *versions, slot_extent, expr_analyzer);
+    if (auto *plan = std::get_if<PtoIndexedAccessPlan>(&result)) {
+      return std::move(*plan);
+    }
+    if (padded) {
+      throw PtoAnalysisError(std::get<std::string>(result));
+    }
+  }
+  auto result = TryPlanPtoOffsets(access, access.original_offset, loop_var,
+                                  mapping, analyzer, bind_env, owner.extent);
+  if (auto *plan = std::get_if<PtoIndexedAccessPlan>(&result)) {
+    return std::move(*plan);
+  }
+  throw PtoAnalysisError(std::get<std::string>(result));
 }
 
 void CheckBroadcastDType(DataType dtype, const std::string &context) {
@@ -969,6 +2229,11 @@ bool IsSupportedElementDType(DataType dtype) {
   }
   return dtype.is_float() || dtype.is_bfloat16() || dtype.is_int() ||
          dtype.is_uint() || dtype.is_bool() || IsSupportedFloat8(dtype);
+}
+
+bool IsSupportedScalarDType(DataType dtype) {
+  return IsSupportedElementDType(dtype) || dtype == DataType::Int(64) ||
+         dtype == DataType::UInt(64);
 }
 
 bool IsSupportedFloat8(DataType dtype) {
@@ -1281,6 +2546,26 @@ bool RequiresPointValue(const PrimExpr &expr) {
          expr.as<SelectNode>();
 }
 
+// A lane-uniform coordinate can still need a one-lane instruction, e.g.
+// a Select with a floating-point comparison. Check inline operations as
+// well as already materialized registers before remapping it as a scalar.
+bool UsesPointAddressValue(const PrimExpr &expr, const ValueScope &values,
+                           const ParallelStorageQuery *storage) {
+  bool uses_point = false;
+  PostOrderVisit(expr, [&](const ObjectRef &node) {
+    if (auto var = node.as<Var>()) {
+      auto info = values.Lookup(*var);
+      uses_point |= info && info->IsPoint();
+    } else if (const auto *load = node.as<BufferLoadNode>()) {
+      uses_point |= storage &&
+                    storage->Kind(load->buffer->data) == ValueKind::kOneLaneVmi;
+    } else if (auto value = node.as<PrimExpr>()) {
+      uses_point |= RequiresPointValue(*value);
+    }
+  });
+  return uses_point;
+}
+
 PtoRegionScan ScanPtoRegion(const Stmt &region) {
   PtoRegionScan scan;
   DiscoverUnitsShared(region, &scan);
@@ -1436,6 +2721,126 @@ bool ValueScope::Enter(const Stmt &stmt) {
   return stmt.as<BindNode>() != nullptr;
 }
 
+ParallelContext::ParallelContext(const PrimFunc &func) : values(func) {
+  storage.Build(func->body);
+}
+
+arith::Analyzer *ParallelContext::Scope::LocalAnalyzer_() {
+  // Numeric updates have no pop operation. Clone on the first update in
+  // this scope and share that clone across the rest of the sequence.
+  if (!local_) {
+    local_ = context_.analyzer->Clone();
+    context_.analyzer = local_.get();
+  }
+  return local_.get();
+}
+
+ParallelContext::Scope::Scope(ParallelContext &context, const Stmt &stmt)
+    : context_(context), parent_(context.scope_), saved_values_(context.values),
+      saved_binds_(context.binds_), saved_versions_(context.buffer_versions),
+      allocation_mark_(context.allocations.size()), outer_(context.analyzer) {
+  // A flat definition is inherited only by later statements in this sequence.
+  // In particular a bare Bind or Assert in one arm never reaches its sibling.
+  bool definition = context.values.Enter(stmt);
+  flat_ = parent_ && parent_->sequence_ &&
+          (definition || stmt.as<AssertStmtNode>());
+  sequence_ = stmt.as<SeqStmtNode>() != nullptr;
+
+  // All three passes visit the source arms of the same If. Only scalar
+  // control flow guards evaluation of an instruction's scalar operands.
+  if (parent_ && parent_->branch_) {
+    const IfThenElse &branch = parent_->branch_.value();
+    bool yes = stmt.same_as(branch->then_case);
+    bool no = branch->else_case && stmt.same_as(*branch->else_case);
+    if (yes != no)
+      EnterPtoBranchCondition(&facts_, context.analyzer, branch->condition, yes,
+                              context.binds_);
+  }
+
+  if (const auto *ite = stmt.as<IfThenElseNode>()) {
+    if (!UsesPointAddressValue(ite->condition, context.values,
+                               &context.storage))
+      branch_ = GetRef<IfThenElse>(ite);
+  } else if (const auto *loop = stmt.as<ForNode>()) {
+    if (loop->kind == ForKind::kSerial || loop->kind == ForKind::kThreadBinding)
+      loop_.emplace(context.analyzer, GetRef<For>(loop));
+  } else if (const auto *attr = stmt.as<AttrStmtNode>()) {
+    if (attr->attr_key == tirx::attr::thread_extent) {
+      if (const auto *iv = attr->node.as<IterVarNode>())
+        LocalAnalyzer_()->Bind(
+            iv->var,
+            Range::FromMinExtent(make_zero(iv->var.dtype()), attr->value));
+    } else if (attr->attr_key == tirx::attr::tilelang_assume) {
+      EnterPtoBranchCondition(&facts_, context.analyzer,
+                              Downcast<PrimExpr>(attr->node), true,
+                              context.binds_);
+    } else if (attr->attr_key == tl::attr::kBufferVersion) {
+      for (const auto &[data, count] : attr->node.cast<BufferVersionMap>())
+        context.buffer_versions.Set(data, count);
+    }
+  } else if (const auto *block = stmt.as<SBlockNode>()) {
+    for (const auto &iv : block->iter_vars)
+      LocalAnalyzer_()->Bind(iv->var, iv->dom);
+    for (const auto &buffer : block->alloc_buffers)
+      context.allocations.push_back(buffer);
+    if (auto versions = block->annotations.Get(kManualMultiBuffer))
+      for (const auto &[data, count] :
+           versions.value().cast<BufferVersionMap>())
+        context.buffer_versions.Set(data, count);
+  } else if (const auto *alloc = stmt.as<AllocBufferNode>()) {
+    context.allocations.push_back(alloc->buffer);
+  } else if (const auto *assertion = stmt.as<AssertStmtNode>();
+             assertion && flat_) {
+    EnterPtoBranchCondition(&parent_->facts_, context.analyzer,
+                            assertion->condition, true, context.binds_);
+  }
+  if (!flat_)
+    context.scope_ = this;
+}
+
+ParallelContext::Scope::~Scope() {
+  if (flat_)
+    return;
+  context_.scope_ = parent_;
+  context_.analyzer = outer_;
+  context_.values = std::move(saved_values_);
+  context_.binds_ = std::move(saved_binds_);
+  context_.buffer_versions = std::move(saved_versions_);
+  context_.allocations.resize(allocation_mark_);
+}
+
+void ParallelContext::Define(const BindNode *bind, ValueKind kind) {
+  values.Define(bind->var, kind);
+  if (kind != ValueKind::kScalar)
+    return;
+  if (IsSafelyReevaluableValue(bind->value))
+    binds_.Set(bind->var, bind->value);
+  if (!IsPtoIndexDType(bind->var.dtype()))
+    return;
+  // Record only numeric facts for a snapshot. Analyzer::Bind would substitute
+  // a mutable load into the generated address after the source may have
+  // changed. Guard casts and arithmetic that can wrap before deriving any
+  // bounds.
+  PrimExpr value = PtoAddressRangeExpr(analyzer)(bind->value);
+  auto bound = analyzer->const_int_bound(value);
+  auto *local = scope_->LocalAnalyzer_();
+  local->const_int_bound.Update(bind->var, bound);
+  local->modular_set.Update(bind->var, local->modular_set(value));
+}
+
+ValueKind ParallelContext::RegionKind(const PrimExpr &value,
+                                      int64_t lanes) const {
+  PtoInverseMapping region;
+  region.lanes = lanes;
+  return InferValueKind(value,
+                        {values, Var(), region, analyzer, {}, false, &storage});
+}
+
+ParallelUnitChecks ParallelContext::Checks(bool relaxed_minmax) const {
+  return {values,          storage,  allocations,
+          buffer_versions, analyzer, relaxed_minmax};
+}
+
 std::optional<CastPlan> CheckValueCast(const CastNode *op,
                                        const CastContext &context) {
   if (op->dtype.is_bool() && !op->value.dtype().is_bool())
@@ -1582,6 +2987,16 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
   DataType dtype = expr.dtype();
   if (expr.as<IntImmNode>() || expr.as<FloatImmNode>())
     return plan;
+  if (ctx.indexed_offset && IsPtoIndexDType(dtype) &&
+      (IsPtoScalarCoordinate(expr, ctx.loop_var, ctx.bind_env,
+                             ctx.mapping.lane_var) ||
+       ((expr.as<SelectNode>() || expr.as<ModNode>() || expr.as<MinNode>() ||
+         expr.as<MaxNode>()) &&
+        IsPtoLaneUniform(expr, ctx.loop_var, ctx.mapping, ctx.bind_env))) &&
+      !UsesPointAddressValue(expr, ctx.values, ctx.storage)) {
+    plan.detail = ValuePlan::ScalarCoordinate{};
+    return plan;
+  }
   if (expr.as<StringImmNode>()) {
     if (compute)
       throw ValueError("expression", "string constants are metadata-only; they "
@@ -1591,7 +3006,10 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
   if (const auto *var = expr.as<VarNode>()) {
     if (ctx.mapping.logical_extent && var == ctx.loop_var.get()) {
       result.kind = ValueKind::kVectorVmi;
-    } else if (var != ctx.mapping.serial_var()) {
+    } else if (ctx.mapping.logical_extent && var == ctx.mapping.lane_var.get()) {
+      result.kind = ValueKind::kVectorVmi;
+    } else if (var != ctx.mapping.serial_var() &&
+               (var != ctx.mapping.chunk_var.get() || !ctx.mapping.chunk_var.defined())) {
       auto saved = ctx.values.Lookup(GetRef<Var>(var));
       if (!saved)
         throw PtoAnalysisError(
@@ -1621,9 +3039,11 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
       result.kind = ValueKind::kOneLaneVmi;
     if (ctx.mapping.logical_extent) {
       auto access = AnalyzeBufferAccess(load->buffer, load->indices, false,
-                                        ctx.loop_var, ctx.mapping, ctx.analyzer,
-                                        ctx.values, ctx.bind_env, ctx.storage);
-      if (!UsePointLoad(load->buffer, ctx.mapping.logical_extent)) {
+                                        ctx.loop_var, ctx.mapping, ctx.bind_env);
+      if (access.pattern == AccessPattern::kIndexed) {
+        result.kind = ValueKind::kVectorVmi;
+        plan.op = "vgather";
+      } else if (!UsePointLoad(load->buffer, ctx.mapping.logical_extent)) {
         if (access.pattern == AccessPattern::kContinuous)
           result.kind = ValueKind::kVectorVmi;
         plan.op = result.IsScalar() ? "sload" : "vload";
@@ -1702,7 +3122,8 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
       const auto condition = plan.args.front().result;
       if (mode != AnalysisMode::kInfer && !condition.IsScalar())
         throw PtoAnalysisError(
-            std::string("lazy tirx.if_then_else requires Scalar Bool, got ") +
+            std::string("unsupported Call: lazy tirx.if_then_else requires "
+                        "Scalar Bool, got ") +
             (condition.IsPoint() ? "Mask1" : "MaskVL") +
             ". Use T.Select only when both arms are safe to evaluate and free "
             "of side effects");
@@ -1723,8 +3144,7 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
       if (!dtype.is_bool())
         throw ValueError(
             "type", "bitwise mask combine requires bool (lane-mask) operands");
-      if (call->args.size() != (std::string_view(mask) == "vnot" ? 1U : 2U))
-        throw ValueError("expression", "wrong number of mask-logic operands");
+      CheckPtoMaskCall(GetRef<Call>(call), mask);
       for (const auto &arg : call->args)
         operand(arg);
       plan.op = mask;
@@ -1787,8 +3207,21 @@ ValueKind InferValueKind(const PrimExpr &expr, const ValueContext &ctx) {
   return AnalyzeValueImpl(expr, ctx, AnalysisMode::kInfer).result.kind;
 }
 
-ValuePlan AnalyzeValue(const PrimExpr &expr, const ValueContext &ctx) {
-  return AnalyzeValueImpl(expr, ctx, AnalysisMode::kCompute);
+ValuePlan AnalyzeValue(const PrimExpr &expr, const ValueContext &ctx,
+                       const Var &binding) {
+  auto plan = AnalyzeValueImpl(expr, ctx, AnalysisMode::kCompute);
+  // A chunk-uniform Select may use a saved predicate. Materialize that
+  // predicate at its definition as a scalar, just like an integer coordinate.
+  // A one-lane VMI value must keep its register representation.
+  if (binding.defined() && ctx.mapping.address_vars.count(binding) &&
+      (IsPtoIndexDType(expr.dtype()) || expr.dtype().is_bool()) &&
+      !plan.result.IsPoint() &&
+      IsPtoLaneUniform(expr, ctx.loop_var, ctx.mapping, ctx.bind_env) &&
+      !UsesPointAddressValue(expr, ctx.values, ctx.storage)) {
+    plan.result.kind = ValueKind::kScalar;
+    plan.detail = ValuePlan::ScalarCoordinate{};
+  }
+  return plan;
 }
 
 bool IsScalarMetadata(const PrimExpr &expr, const ValueContext &ctx,
@@ -1800,6 +3233,55 @@ bool IsScalarMetadata(const PrimExpr &expr, const ValueContext &ctx,
     *reason = e.what();
     return false;
   }
+}
+
+const char *GetPtoMaskLogicOp(const Call &call) {
+  auto op = call->op.as<Op>();
+  return op && call->dtype.is_bool() ? MaskLogicVmiOpName((*op)->name)
+                                     : nullptr;
+}
+
+void CheckPtoMaskCall(const Call &call, std::string_view mask_op) {
+  const std::string name = Downcast<Op>(call->op)->name;
+  const size_t arity = mask_op == "vnot" ? 1U : 2U;
+  if (call->args.size() != arity) {
+    throw ValueError("expression", name + " has the wrong operand count");
+  }
+  for (const PrimExpr &arg : call->args) {
+    if (arg.dtype() != call->dtype || !arg.dtype().is_scalar()) {
+      throw ValueError(
+          "expression",
+          name + " requires matching bool scalar operands and result");
+    }
+  }
+}
+
+static const char *GetPtoUnaryOp(const Call &call) {
+  const auto *op = call->op.as<OpNode>();
+  return op ? VectorUnaryVmiOpName(op->name) : nullptr;
+}
+
+bool CheckPtoValueCall(const Call &call) {
+  PtoBitOp bit_op = GetPtoBitOp(call);
+  if (bit_op != PtoBitOp::kNone) {
+    CheckPtoBitOp(call, bit_op);
+    return true;
+  }
+  if (!GetPtoUnaryOp(call)) {
+    return false;
+  }
+  const std::string name = Downcast<Op>(call->op)->name;
+  if (call->args.size() != 1) {
+    throw PtoAnalysisError(name + " expects exactly one operand");
+  }
+  DataType dtype = call->args[0].dtype();
+  if (call->dtype != dtype || !IsSupportedVectorUnaryOp(name, dtype)) {
+    std::ostringstream oss;
+    oss << name << " vectorization does not support " << dtype << " -> "
+        << call->dtype << " (per the VMI operation matrix)";
+    throw PtoAnalysisError(oss.str());
+  }
+  return true;
 }
 
 bool IsSupportedVectorUnaryOp(const std::string &tirx_op, DataType dtype) {
@@ -2283,7 +3765,10 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
   if (from.lanes() != 1 || to.lanes() != 1) {
     return reject(pair + ": value casts require lane-1 element operands");
   }
-  if (!IsSupportedElementDType(from) || !IsSupportedElementDType(to)) {
+  if (context.value_kind == CastValueKind::kScalar) {
+    if (!IsSupportedScalarDType(from) || !IsSupportedScalarDType(to))
+      return reject(pair + " is outside the supported scalar dtype set");
+  } else if (!IsSupportedElementDType(from) || !IsSupportedElementDType(to)) {
     return reject(pair + " is outside the supported element dtype set");
   }
 
@@ -2368,6 +3853,760 @@ const RelationalKind *RelationalByName(const char *cmp) {
     }
   }
   return nullptr;
+}
+
+void CheckAccessPredicate(const Buffer &buffer,
+                          const Optional<PrimExpr> &predicate,
+                          const ValueScope &values, const VarNode *axis,
+                          const VarNode *serial) {
+  if (predicate.defined()) {
+    // Check references before simplification can erase them. Use only
+    // the expression itself, without Bind substitution or loop ranges.
+    PostOrderVisit(predicate.value(), [&](const ObjectRef &node) {
+      const auto *v = node.as<VarNode>();
+      if (v == nullptr || v == axis || v == serial ||
+          values.Lookup(GetRef<Var>(v))) {
+        return;
+      }
+      throw ValueError("expression",
+                       "variable `" + v->name_hint +
+                           "` is used but never defined in this kernel");
+    });
+    arith::Analyzer probe;
+    if (!is_one(probe.Simplify(predicate.value()))) {
+      throw ValueError(
+          "memory access",
+          "buffer `" + buffer->name +
+              "` carries an access predicate that is not provably true "
+              "(non-trivial access predicate); predicated load/store is "
+              "not yet supported");
+    }
+  }
+}
+
+// A one-element register has a scalar TIR dtype, but cannot feed a scalar
+// instruction. Check the complete expression, including aliases and casts.
+void ParallelUnitChecks::RequireScalar(
+    const PrimExpr &expr, const std::string &what, const ValueScope &values,
+    bool shell, const ValueContext *index_context) const {
+  PostOrderVisit(expr, [&](const ObjectRef &node) {
+    // PostOrderVisit already checks the subscript expressions. A load
+    // in a condition, loop bound or another view can hide further casts
+    // in its own address metadata.
+    if (const auto *load = node.as<BufferLoadNode>()) {
+      if (storage.IsOrdinary(load->buffer))
+        CheckAccessPredicate(load->buffer, load->predicate, values);
+      if (storage.IsPromoted(load->buffer->data) &&
+          (!index_context ||
+           storage.Kind(load->buffer->data) == ValueKind::kOneLaneVmi))
+        throw ValueError(
+            "expression",
+            what + " requires a scalar, got " +
+                (storage.Kind(load->buffer->data) == ValueKind::kOneLaneVmi
+                     ? "OneLaneVmi: "
+                     : "a lane-private value (VectorVmi): ") +
+                load->buffer->name);
+      if (IsSupportedFloat8(load->dtype))
+        throw ValueError("expression",
+                         what +
+                             " requires a scalar, got a one-lane FP8 register");
+      for (const auto &field : PtoAddressMetadata(load->buffer, load->indices))
+        RequireScalar(field, "region-level buffer address", values, shell,
+                      index_context);
+      return;
+    }
+    if (const auto *v = node.as<VarNode>()) {
+      auto info = values.Lookup(GetRef<Var>(v));
+      if (!info || info->IsScalar())
+        return;
+      if (index_context && info->IsPoint() &&
+          HasPtoPointPredicate(GetRef<Var>(v), index_context->bind_env))
+        return;
+      if (info->kind == ValueKind::kVectorVmi) {
+        // Coordinate aliases inside a unit are expanded by the address
+        // analyzer. Outer vector bindings are never scalar offsets.
+        if (entry.Lookup(GetRef<Var>(v)))
+          throw ValueError(
+              "expression",
+              what + " requires a scalar, got VectorVmi: " + v->name_hint);
+        if (!shell)
+          return;
+      }
+    } else if (const auto *cast = node.as<CastNode>()) {
+      if (const auto *load = cast->value.as<BufferLoadNode>();
+          load && load->predicate.defined())
+        return; // Preserve the existing predicate diagnostic in codegen.
+      if (index_context && IsPointCast(cast) &&
+          InferValueKind(GetRef<PrimExpr>(cast), *index_context) ==
+              ValueKind::kVectorVmi) {
+        // A lane-varying numeric conversion is emitted by the offset plan.
+        // Its conversion matrix and attributes are checked at vector width.
+        CheckValueCast(
+            cast, {CastValueKind::kVectorVmi, index_context->mapping.lanes});
+        return;
+      }
+      if (!IsPointCast(cast) && !IsSupportedFloat8(cast->value.dtype())) {
+        // Plain address arithmetic may include compiler-generated int64
+        // casts outside the compute type matrix. Validate explicit options
+        // and Boolean semantics without restricting these conversions.
+        if (!cast->annotations.empty() || cast->dtype.is_bool()) {
+          CheckValueCast(cast, {CastValueKind::kScalar, 1});
+        }
+        return;
+      }
+    } else if (const auto *e = node.as<PrimExprNode>()) {
+      PrimExpr value = GetRef<PrimExpr>(e);
+      const bool needs_point = RequiresPointValue(value);
+      const auto *call = value.as<CallNode>();
+      // A mask guards the eventual store, never evaluation of its address
+      // or loop bounds. A scalar result type proves nothing about effects.
+      if (call && !IsSupportedScalarCall(call) && !needs_point &&
+          !(index_context && IsSupportedAddressExpr(value))) {
+        const auto *op = call->op.as<OpNode>();
+        const std::string name = op ? std::string(op->name) : "indirect call";
+        if (name != "tl.infinity" && name != "tir.infinity")
+          throw ValueError(
+              shell ? "loop structure" : "expression",
+              what + " requires a supported lane-uniform scalar call, got `" +
+                  name + "`");
+      }
+      if (!needs_point ||
+          (index_context &&
+           (value.dtype().is_bool() ||
+            InferValueKind(value, *index_context) == ValueKind::kVectorVmi)))
+        return;
+    } else {
+      return;
+    }
+    const std::string reason =
+        shell ? ": shell bounds must not reference vector values"
+              : " requires a scalar";
+    PrimExpr source = Downcast<PrimExpr>(node);
+    std::ostringstream msg;
+    msg << what << reason << ". `" << source << "` is "
+        << (source.dtype().is_bool() ? "Mask1" : "a VMI value (OneLaneVmi)")
+        << ". Store it to UB and reload it as a scalar of the same type";
+    throw ValueError(shell ? "loop structure" : "expression", msg.str());
+  });
+}
+
+[[noreturn]] void RejectBoolAccess(const Buffer &buffer, bool write) {
+  throw ValueError("memory access",
+                   std::string("bool UB ") + (write ? "write" : "read") +
+                       " of " + std::string(buffer->name) +
+                       " requires a single scalar address and value "
+                       "outside masked writes. "
+                       "Use T.bind for a predicate or store 0/1 in an "
+                       "int32 UB and compare with zero");
+}
+
+namespace {
+
+void CheckContinuousStore(const MemoryAccess &access, const Var &loop_var,
+                          const PtoInverseMapping &mapping,
+                          const Map<Var, PrimExpr> &bind_env,
+                          const std::vector<Buffer> &allocations,
+                          const Map<Var, int> &buffer_versions,
+                          arith::Analyzer *analyzer) {
+  const int bits = access.buffer->dtype.bits();
+  // The visitor has entered scalar guards and serial loops. A masked
+  // branch cannot constrain a pointer evaluated even with no active lanes.
+  auto proof = analyzer->Clone();
+  const Var &chunk = mapping.chunk_var;
+  BindPtoExtent(proof.get(), chunk, mapping.chunk_count);
+  if (auto kept = mapping.SerialVar())
+    BindPtoExtent(proof.get(), *kept, mapping.SerialExtent());
+  auto offset = ResolveIndexAliases(access.original_offset, bind_env);
+  if (!offset) {
+    throw PtoAnalysisError(
+        "continuous store start is not provably 32-byte aligned");
+  }
+  PrimExpr lane_zero = SubstituteVar(mapping.index_expr, mapping.lane_var.get(),
+                                     make_zero(mapping.lane_var.dtype()));
+  PrimExpr start = SubstituteVar(*offset, loop_var.get(), lane_zero);
+  const DataType wide = DataType::Int(64);
+  PrimExpr bit_offset = cast(wide, start) * bits;
+
+  // Buffer-version layout may pad each slot to 32 bytes. Account for the
+  // slot-local address before deciding whether the continuous store is safe.
+  constexpr int kAlignmentBits = 256;
+  auto versions = buffer_versions.Get(access.buffer->data);
+  if (versions && *versions > 1) {
+    for (const Buffer &owner : allocations) {
+      if (!owner->data.same_as(access.buffer->data) || owner->shape.empty() ||
+          !proof->CanProveEqual(owner->shape[0], *versions)) {
+        continue;
+      }
+      PrimExpr slot_bits =
+          make_const(wide, owner->dtype.bits() * owner->dtype.lanes());
+      for (size_t axis = 1; axis < owner->shape.size(); ++axis) {
+        slot_bits = slot_bits * cast(wide, owner->shape[axis]);
+      }
+      if (!proof->CanProveEqual(floormod(slot_bits, kAlignmentBits), 0)) {
+        PrimExpr origin = cast(wide, owner->elem_offset) *
+                          (owner->dtype.bits() * owner->dtype.lanes());
+        PrimExpr within_slot = indexmod(bit_offset - origin, slot_bits);
+        // Vectorize describes only active lanes in a tail descriptor.
+        PrimExpr span_bits = mapping.ActiveLanes(cast(wide, chunk)) * bits;
+        bit_offset = origin + within_slot;
+        if (!proof->CanProve(within_slot <= slot_bits - span_bits)) {
+          throw PtoAnalysisError("continuous store descriptor does not "
+                                 "provably fit within one padded version slot");
+        }
+      }
+      break;
+    }
+  }
+  if (!proof->CanProveEqual(floormod(bit_offset, kAlignmentBits), 0)) {
+    throw PtoAnalysisError(
+        "continuous store start is not provably 32-byte aligned");
+  }
+}
+
+class UnitVisitor : public StmtExprVisitor {
+public:
+  UnitVisitor(const ParallelUnitChecks &checks, const Var &loop_var,
+              const PtoInverseMapping &mapping)
+      : checks_(checks), loop_var_(loop_var), mapping_(mapping),
+        analyzer_storage_(checks.analyzer->Clone()),
+        analyzer_(analyzer_storage_.get()), values_(checks.entry) {}
+
+  ParallelUnitCost Check(const Stmt &body) {
+    mapping_.buffer_versions = checks_.buffer_versions;
+    mapping_.CollectAddressUses(body, checks_.storage);
+    VisitStmt(body);
+    return cost_;
+  }
+
+  void VisitStmt_(const AttrStmtNode *op) final {
+    // Analyze the *whole* metadata expression with the shared
+    // lane-use analysis — composite expressions (Add/Cast over loads)
+    // classify correctly, bind identity is preserved, and unknown forms
+    // produce a diagnostic instead of a crash. Containers are still
+    // rejected.
+    auto check_meta_expr = [&](const PrimExpr &meta) {
+      checks_.RequireScalar(meta, "AttrStmt metadata", values_);
+      std::string why;
+      if (!IsScalarMetadata(meta, Context(), &why)) {
+        if (!why.empty())
+          throw ValueError("expression",
+                           "AttrStmt metadata cannot be analyzed: " + why);
+        throw ValueError("expression",
+                         "AttrStmt metadata depends on lane-varying values; "
+                         "metadata cannot yet be given lane semantics");
+      }
+    };
+    // op->node may be an Any holding a PrimExpr; containers and other
+    // object kinds are rejected.
+    if (auto ne = op->node.try_cast<ObjectRef>()) {
+      if (const auto *pe = ne.value().as<PrimExprNode>()) {
+        check_meta_expr(GetRef<PrimExpr>(pe));
+        VisitExpr(GetRef<PrimExpr>(pe));
+      } else {
+        throw ValueError("expression",
+                         "AttrStmt metadata must be a PrimExpr (containers "
+                         "cannot be given lane semantics)");
+      }
+    }
+    // Non-object metadata (int/str atoms) carries no Var references.
+    check_meta_expr(op->value);
+    // An AttrStmt body is a nested statement scope — a Bind
+    // defined inside it must not leak to later siblings, while outer
+    // binds stay visible inside.
+    Map<Var, PrimExpr> saved_env = bind_env_;
+    auto saved_values = values_;
+    StmtExprVisitor::VisitStmt_(op);
+    bind_env_ = std::move(saved_env);
+    values_ = std::move(saved_values);
+  }
+  // The StmtVisitor base class already dispatches several node
+  // kinds (AllocBuffer/DeclBuffer/...) so VisitStmtDefault_ alone is
+  // not a whitelist. Reject those kinds explicitly.
+
+  void VisitStmt_(const ForNode *op) final {
+    // Loop-shell admission: a T.serial loop inside T.Parallel is admitted
+    // as a preserved shell (Vectorize copies the loop through and converts
+    // only its body). The induction variable is lane-uniform by
+    // construction, so it is registered as a uniform definition while the
+    // body runs through the same unit-level checks. Neither the shell nor
+    // its body depends on the trip count being known at compile time: the
+    // bound is copied through verbatim, so a runtime extent is admitted as
+    // well. A constant extent must be non-negative; a runtime extent is
+    // the program's contract (the same assumption any `for` carries).
+    // Non-serial kinds stay rejected at this stage.
+    if (op->kind != ForKind::kSerial) {
+      throw ValueError("loop structure",
+                       "only T.serial loops inside T.Parallel are supported "
+                       "at this stage (pipelined and while loops are "
+                       "rejected)");
+    }
+    const auto check_bound = [&](const PrimExpr &bound, const char *name) {
+      checks_.RequireScalar(bound, std::string("T.serial shell ") + name,
+                            values_, true);
+    };
+    check_bound(op->min, "lower bound");
+    check_bound(op->extent, "extent");
+    if (op->step)
+      check_bound(op->step.value(), "step");
+    // A zero trip count is a legal empty shell, the same semantics a plain
+    // `for` has; only a negative constant is rejected.
+    const auto *extent_imm = op->extent.as<IntImmNode>();
+    if (extent_imm != nullptr && extent_imm->value < 0) {
+      throw ValueError("loop structure",
+                       "T.serial inside T.Parallel must not have a negative "
+                       "extent");
+    }
+    if (op->step.defined()) {
+      // A non-unit step only changes which values the induction variable
+      // takes; the shell stays lane-uniform, so Vectorize copies the step
+      // through. Only a constant positive step is admitted (a runtime step
+      // would need its own analysis).
+      const auto *step_imm = op->step.value().as<IntImmNode>();
+      if (step_imm == nullptr || step_imm->value <= 0) {
+        throw ValueError("loop structure",
+                         "T.serial inside T.Parallel must have a positive "
+                         "constant step at this stage");
+      }
+    }
+    // The shell is copied through verbatim, so a bound that references a
+    // lane-varying or unit-local variable would dangle after conversion.
+    {
+      bool uses_local_var = false;
+      const auto probe = [&uses_local_var, this](const PrimExpr &expr) {
+        PostOrderVisit(expr, [&uses_local_var, this](const ObjectRef &n) {
+          if (const auto *v = n.as<VarNode>()) {
+            // The lane variable disappears with the conversion, and a var
+            // bound inside the unit is re-bound by Vectorize; either way a
+            // copied bound would dangle.
+            if (v == loop_var_.get() || bind_env_.count(GetRef<Var>(v))) {
+              uses_local_var = true;
+            }
+          }
+          // A bound read from a buffer (such as `T.serial(n[0])`) is out of
+          // scope: the shell is copied through verbatim, so the read would be
+          // re-evaluated against a buffer the conversion may have rewritten.
+          if (n->IsInstance<BufferLoadNode>()) {
+            uses_local_var = true;
+          }
+        });
+      };
+      probe(op->min);
+      probe(op->extent);
+      if (op->step.defined()) {
+        probe(op->step.value());
+      }
+      if (uses_local_var) {
+        throw ValueError("loop structure",
+                         "T.serial shell bounds must not reference the "
+                         "parallel lane variable or a variable bound inside "
+                         "the unit (the shell is copied through after those "
+                         "variables are gone or re-bound)");
+      }
+    }
+    // A bound that mentions no lane variable is not automatically supported:
+    // the shell is copied into the vectorized loop header, so an opaque call
+    // would run once per chunk instead of once per source iteration and its
+    // result and side effects are unproven. Classify the bounds with the
+    // analysis the metadata positions use: supported uniform scalars (kernel
+    // parameters, outer serial variables, the 2D kept coordinate) stay
+    // admitted, anything varying or unknown is rejected here.
+    {
+      const auto admit_bound = [&](const PrimExpr &bound, const char *which) {
+        std::string why;
+        if (IsScalarMetadata(bound, Context(), &why)) {
+          return;
+        }
+        std::ostringstream oss;
+        oss << "T.serial shell " << which
+            << " must be a lane-uniform scalar expression";
+        if (!why.empty()) {
+          oss << " (" << why << ")";
+        }
+        throw ValueError("loop structure", oss.str());
+      };
+      admit_bound(op->min, "lower bound");
+      admit_bound(op->extent, "extent");
+    }
+    // Record the range as a fact for the lane/metadata analysis that runs
+    // inside the shell body.
+    ScopedPtoLoopBounds bounds(analyzer_, GetRef<For>(op));
+    Map<Var, PrimExpr> saved_env = bind_env_;
+    auto saved_values = values_;
+    values_.Define(op->loop_var);
+    mapping_.serial_loops.push_back(GetRef<For>(op));
+    StmtExprVisitor::VisitStmt_(op);
+    mapping_.serial_loops.pop_back();
+    bind_env_ = std::move(saved_env);
+    values_ = std::move(saved_values);
+  }
+  // A conditional is admitted when its condition and both arms are
+  // convertible. The condition is an ordinary compute value (whitelist,
+  // cast/operation-type rules and lane classification, which also classifies
+  // its buffer accesses); the region-wide access checks already cover scope,
+  // volatile, dtype and predicates. Both arms are checked from the parent
+  // analysis environment: a Bind defined inside one arm is scoped to that
+  // arm and cannot leak into the sibling arm or into the statements after the
+  // conditional.
+  void VisitStmt_(const IfThenElseNode *op) final {
+    if (!op->condition.dtype().is_bool()) {
+      std::ostringstream oss;
+      oss << "if condition must be bool, got " << op->condition.dtype();
+      throw ValueError("type", oss.str());
+    }
+    auto condition = CheckComputeValue(op->condition, "if condition");
+    VisitExpr(op->condition);
+    auto visit_arm = [&](const Stmt &body, bool then_branch) {
+      ScopedPtoBranch branch(
+          mapping_.active_conditions, op->condition, then_branch,
+          condition.IsScalar() ? analyzer_ : nullptr, bind_env_);
+      VisitArmScoped(body);
+    };
+    visit_arm(op->then_case, true);
+    if (op->else_case.defined())
+      visit_arm(op->else_case.value(), false);
+  }
+  void VisitExpr_(const SelectNode *op) final {
+    // Indexed loads in a Select operand execute under that operand's mask.
+    VisitExpr(op->condition);
+    {
+      ScopedPtoBranch branch(mapping_.active_conditions, op->condition, true);
+      VisitExpr(op->true_value);
+    }
+    {
+      ScopedPtoBranch branch(mapping_.active_conditions, op->condition, false);
+      VisitExpr(op->false_value);
+    }
+  }
+  void VisitExpr_(const CallNode *op) final {
+    if (!op->op.same_as(builtin::if_then_else()) || op->args.size() != 3) {
+      StmtExprVisitor::VisitExpr_(op);
+      return;
+    }
+    // Admission requires a scalar predicate for the lazy choice.
+    const PrimExpr &condition = op->args[0];
+    VisitExpr(condition);
+    auto visit_arm = [&](const PrimExpr &value, bool then_branch) {
+      WithGroup<arith::ConstraintContext> facts;
+      EnterPtoBranchCondition(&facts, analyzer_, condition, then_branch,
+                              bind_env_);
+      VisitExpr(value);
+    };
+    visit_arm(op->args[1], true);
+    visit_arm(op->args[2], false);
+  }
+  void VisitStmt_(const WhileNode *) final {
+    throw ValueError("loop structure",
+                     "while loops inside T.Parallel are not yet supported");
+  }
+  void VisitStmt_(const SBlockNode *) final {
+    throw ValueError("loop structure",
+                     "nested blocks inside T.Parallel are not yet "
+                     "supported");
+  }
+  void VisitStmt_(const SBlockRealizeNode *) final {
+    throw ValueError("loop structure",
+                     "nested blocks inside T.Parallel are not yet "
+                     "supported");
+  }
+  void VisitStmt_(const AllocBufferNode *op) final {
+    if (checks_.storage.IsPromoted(op->buffer->data))
+      return;
+    throw ValueError("loop structure",
+                     "buffer allocation inside T.Parallel is not yet "
+                     "supported");
+  }
+  void VisitStmt_(const DeclBufferNode *) final {
+    throw ValueError("loop structure",
+                     "buffer declaration inside T.Parallel is not yet "
+                     "supported");
+  }
+  void VisitStmtDefault_(const ffi::Object *op) final {
+    // Backstop for kinds the base does not dispatch.
+    std::ostringstream oss;
+    oss << "statement `" << op->GetTypeKey()
+        << "` inside T.Parallel is not yet supported";
+    throw ValueError("loop structure", oss.str());
+  }
+  void VisitStmt_(const AssertStmtNode *) final {
+    throw ValueError("loop structure",
+                     "assert statements inside T.Parallel are not yet "
+                     "supported");
+  }
+  void VisitStmt_(const BindNode *op) final {
+    // Bind right-hand sides run the shared compute-value admission
+    // (whitelist, cast plans, operation types, lane classification) — the
+    // same entry as Evaluate and store values. The classification is
+    // registered only after the analysis succeeded.
+    auto info = CheckComputeValue(
+        op->value, "bind `" + op->var->name_hint + "` value", op->var);
+    bind_env_.Set(op->var, op->value);
+    values_.Define(op->var, info.kind);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+  void VisitStmt_(const EvaluateNode *op) final {
+    // An Evaluate value is a compute value — same admission as a Bind RHS
+    // and a store value.
+    CheckComputeValue(op->value, "evaluate value");
+    StmtExprVisitor::VisitStmt_(op);
+  }
+  void VisitStmt_(const BufferStoreNode *op) final {
+    CheckAddress(op->buffer, op->indices, "store address");
+    auto info = CheckComputeValue(op->value, "store value");
+    CheckBroadcastValue(info, "Parallel store");
+    VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate);
+    VisitAddressMetadata(op->buffer, op->indices);
+    if (op->predicate.defined()) {
+      VisitExpr(op->predicate.value());
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+  void VisitExpr_(const BufferLoadNode *op) final {
+    VerifyAccess(op->buffer, op->indices, /*is_write=*/false, op->predicate);
+    VisitAddressMetadata(op->buffer, op->indices);
+    if (op->predicate.defined()) {
+      VisitExpr(op->predicate.value());
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+private:
+  void VisitAddressMetadata(const Buffer &buffer,
+                            const Array<PrimExpr> &indices) {
+    for (const PrimExpr &field : PtoAddressMetadata(buffer, indices))
+      VisitExpr(field);
+  }
+
+  ValueContext Context() {
+    return {values_,         loop_var_, mapping_,
+            analyzer_,       bind_env_, checks_.relaxed_minmax,
+            &checks_.storage};
+  }
+
+  // Visit one If arm from the parent analysis environment. The definitions
+  // of one arm are scoped to that arm: a Bind registered inside cannot make
+  // the sibling arm or a later sibling statement classify differently. Serial
+  // loop variables register/erase themselves, so no extra loop state is
+  // saved here.
+  void VisitArmScoped(const Stmt &arm) {
+    Map<Var, PrimExpr> saved_env = bind_env_;
+    auto saved_values = values_;
+    StmtExprVisitor::VisitStmt(arm);
+    bind_env_ = std::move(saved_env);
+    values_ = std::move(saved_values);
+  }
+
+  void CheckAddress(const Buffer &buffer, const Array<PrimExpr> &indices,
+                    const std::string &what) {
+    auto check = [&](const PrimExpr &expr) {
+      if (mapping_.logical_extent && !IsSupportedAddressExpr(expr))
+        throw ValueError("memory access",
+                         "buffer `" + buffer->name +
+                             "`: complete indexed offset contains an "
+                             "unsupported call or index load");
+      const auto context = Context();
+      const auto *index_context = mapping_.logical_extent ? &context : nullptr;
+      checks_.RequireScalar(expr, what, values_, false, index_context);
+      PostOrderVisit(expr, [&](const ObjectRef &n) {
+        if (const auto *load = n.as<BufferLoadNode>()) {
+          VerifyAccessPredicate(load->buffer, load->predicate);
+          if (checks_.storage.IsPromoted(load->buffer->data) &&
+              !mapping_.private_indices.count(load->buffer->data.get()))
+            throw ValueError(
+                "expression",
+                what + " requires a scalar, got a lane-private value: " +
+                    load->buffer->name);
+        }
+        if (const auto *call = n.as<CallNode>();
+            call && call->op.same_as(builtin::if_then_else())) {
+          // Only the offset may be lazy. Its predicate and both arms
+          // must be scalar, even if the rest of the index uses a lane.
+          std::string why;
+          if (!IsScalarMetadata(GetRef<PrimExpr>(call), Context(), &why))
+            throw ValueError(
+                "expression",
+                what + " requires a lane-uniform scalar if_then_else offset" +
+                    (why.empty() ? "" : ": " + why));
+        }
+        if (const auto *select = n.as<SelectNode>())
+          CheckComputeValue(select->condition, "address Select condition");
+        if (auto var = n.as<Var>()) {
+          if (auto rhs = bind_env_.Get(*var)) {
+            checks_.RequireScalar(*rhs, what, values_, false, index_context);
+            PostOrderVisit(*rhs, [&](const ObjectRef &source) {
+              if (const auto *load = source.as<BufferLoadNode>();
+                  load && checks_.storage.IsPromoted(load->buffer->data) &&
+                  !mapping_.private_indices.count(load->buffer->data.get()))
+                throw ValueError(
+                    "expression",
+                    what + " requires a scalar, got a lane-private value: " +
+                        load->buffer->name);
+            });
+          }
+          if (var->get() != loop_var_.get() &&
+              var->get() != mapping_.serial_var() && !values_.Lookup(*var))
+            throw ValueError("expression",
+                             "variable `" + (*var)->name_hint +
+                                 "` is used but never defined in this kernel");
+        }
+      });
+    };
+    try {
+      for (const auto &index : indices)
+        check(index);
+      for (const auto &field : PtoAddressMetadata(buffer, indices))
+        check(field);
+    } catch (const ValueError &) {
+      throw;
+    } catch (const PtoAnalysisError &err) {
+      throw ValueError("expression", what + ": " + err.what());
+    }
+  }
+
+public:
+  // Addresses have separate scalar and predicate constraints. The shared
+  // planner checks every computation node, stopping at the load itself.
+  ValueInfo CheckComputeValue(const PrimExpr &value, const std::string &what,
+                              const Var &binding = Var()) {
+    PostOrderVisit(value, [&](const ObjectRef &node) {
+      if (const auto *load = node.as<BufferLoadNode>()) {
+        // Local reads and one-lane FP8 loads drop proven-true predicates.
+        // Other scalar UB loads keep their predicates for codegen.
+        if (mapping_.logical_extent == 0 &&
+            (IsSupportedFloat8(load->dtype) ||
+             checks_.storage.IsOrdinary(load->buffer)))
+          VerifyAccessPredicate(load->buffer, load->predicate);
+        CheckAddress(load->buffer, load->indices,
+                     mapping_.logical_extent == 0
+                         ? "region-level buffer address"
+                         : "load address");
+        if (mapping_.logical_extent == 0)
+          VisitAddressMetadata(load->buffer, load->indices);
+      }
+    });
+    try {
+      auto plan = AnalyzeValue(value, Context(), binding);
+      if (mapping_.is_2d)
+        CountPointOperations(plan);
+      return plan.result;
+    } catch (const ValueError &err) {
+      throw ValueError(err.category,
+                       std::string_view(err.category) == "expression"
+                           ? what + ": " + err.what()
+                           : err.what());
+    } catch (const PtoAnalysisError &err) {
+      throw ValueError("expression",
+                       what + " cannot be classified: " + err.what());
+    }
+  }
+
+private:
+  void CountPointOperations(const ValuePlan &plan) {
+    if (plan.result.IsPoint() && !plan.args.empty())
+      ++cost_.one_lane_ops;
+    for (const auto &arg : plan.args)
+      CountPointOperations(arg);
+  }
+
+  void VerifyAccessPredicate(const Buffer &buffer,
+                             const Optional<PrimExpr> &predicate) {
+    CheckAccessPredicate(buffer, predicate, values_, loop_var_.get(),
+                         mapping_.serial_var());
+  }
+
+  void VerifyAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
+                    bool is_write, const Optional<PrimExpr> &predicate) {
+    VerifyAccessPredicate(buffer, predicate);
+    if (checks_.storage.IsOrdinary(buffer)) {
+      checks_.storage.CheckSlot(buffer, indices, analyzer_, bind_env_);
+      if (is_write && !checks_.storage.IsPromoted(buffer->data))
+        throw ValueError(
+            "memory access",
+            "external ordinary storage write outside the owning SIMD_VF: " +
+                buffer->name);
+      return;
+    }
+    try {
+      auto access = AnalyzeBufferAccess(buffer, indices, is_write, loop_var_,
+                                        mapping_, bind_env_);
+      if (buffer->dtype.is_bool() &&
+          (is_write || access.pattern != AccessPattern::kLaneUniform))
+        RejectBoolAccess(buffer, is_write);
+      if ((is_write || access.pattern != AccessPattern::kLaneUniform) &&
+          !IsSupportedElementDType(buffer->dtype)) {
+        std::ostringstream reason;
+        reason << "buffer `" << buffer->name << "` element dtype "
+               << buffer->dtype << " is not supported for vector "
+               << (is_write ? "stores" : "loads");
+        if (!is_write)
+          reason << " (unsupported dtype in a loaded index expression)";
+        throw ValueError("dtype", reason.str());
+      }
+      if (mapping_.is_2d && is_write &&
+          access.pattern == AccessPattern::kContinuous &&
+          IsOrdinaryUbScope(buffer.scope())) {
+        CheckContinuousStore(access, loop_var_, mapping_, bind_env_,
+                             checks_.allocations, checks_.buffer_versions,
+                             analyzer_);
+      }
+      if (access.RequiresIndexedInstruction(mapping_.logical_extent)) {
+        if (is_write)
+          ++cost_.indexed_stores;
+        else
+          ++cost_.indexed_loads;
+        Buffer allocation =
+            FindAllocationOwner(checks_.allocations, buffer, "PTO Parallel");
+        auto owner = CheckIndexedMemoryOwner(buffer, allocation, analyzer_,
+                                             "PTO Parallel");
+        auto plan =
+            PlanPtoIndexedAccess(access, owner, loop_var_, mapping_, analyzer_,
+                                 checks_.buffer_versions, bind_env_);
+        if (plan.version_index)
+          checks_.RequireScalar(*plan.version_index, "indexed version",
+                                values_);
+        if (!plan.generate_uint16_coordinates) {
+          auto context = Context();
+          context.indexed_offset = true;
+          // Validate the actual expression consumed by LowerIndexed, including
+          // the rebase and any conversion chosen by the range proof.
+          auto offsets = AnalyzeValue(plan.offsets, context);
+          CheckBroadcastValue(offsets.result, "indexed offset");
+        }
+      }
+    } catch (const ValueError &) {
+      throw;
+    } catch (const PtoAnalysisError &err) {
+      throw ValueError("memory access", "buffer `" + buffer->name + "` (" +
+                                            (is_write ? "store" : "load") +
+                                            "): " + err.what());
+    }
+  }
+
+  const ParallelUnitChecks &checks_;
+  ParallelUnitCost cost_;
+  const Var &loop_var_;
+  PtoInverseMapping mapping_;
+  std::unique_ptr<arith::Analyzer> analyzer_storage_;
+  arith::Analyzer *analyzer_;
+  Map<Var, PrimExpr> bind_env_;
+  ValueScope values_;
+};
+
+} // namespace
+
+ParallelUnitCost
+ParallelUnitChecks::Check(const Stmt &body, const Var &loop_var,
+                          const PtoInverseMapping &mapping) const {
+  UnitVisitor visitor(*this, loop_var, mapping);
+  return visitor.Check(body);
+}
+
+ValueInfo ParallelUnitChecks::CheckRegionValue(const PrimExpr &expr,
+                                               int64_t lanes) const {
+  PtoInverseMapping mapping;
+  mapping.lanes = lanes;
+  Var no_axis;
+  UnitVisitor visitor(*this, no_axis, mapping);
+  return visitor.CheckComputeValue(expr, "region expression");
 }
 
 // Handle-valued Binds: `Bind(q, A.data)` makes q a pointer the lane analysis

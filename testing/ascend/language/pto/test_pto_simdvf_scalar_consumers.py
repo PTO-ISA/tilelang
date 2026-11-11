@@ -133,9 +133,19 @@ def test_parallel_view_stride(use):
 
     if use == "integer":
         _lower_capture(main)
+    elif use == "lane":
+        mod, _ = _lower_capture(main)
+        ops = _vmi_calls(mod)
+        (scatter,) = ops["tl.vmi.vscatter"]
+        (offset,) = _collect(mod, lambda node: isinstance(node, tvm.tirx.Bind) and node.var.same_as(scatter.args[3]))
+        (multiply,) = ops["tl.vmi.vmul"]
+        assert offset.value.same_as(multiply)
+        operands = _collect(mod, lambda node: isinstance(node, tvm.tirx.Bind) and any(node.var.same_as(arg) for arg in multiply.args[:2]))
+        assert sorted(bind.value.op.name for bind in operands) == ["tl.vmi.vbrc", "tl.vmi.vci"]
+        (doubled,) = [bind.value for bind in operands if bind.value.op.name == "tl.vmi.vbrc"]
+        assert int(doubled.args[0]) == 2
     else:
-        message = "Parallel-local value" if use == "lane" else "reload it as a scalar of the same type"
-        with pytest.raises(tvm.error.InternalError, match=f"VerifyParallelToPTO.*address.*{message}"):
+        with pytest.raises(tvm.error.InternalError, match="VerifyParallelToPTO.*address.*reload it as a scalar of the same type"):
             _lower_capture(main)
 
 
@@ -161,8 +171,8 @@ def point_view_store(payload, index_dtype, as_unsigned, origin):
     return main
 
 
-@pytest.mark.parametrize("index_dtype", ["uint8", "int8"])
-def test_point_store_uses_saved_byte_index(index_dtype):
+@pytest.mark.parametrize("index_dtype", ["uint8", "int8", "int32"])
+def test_point_store_uses_saved_index(index_dtype):
     mod, _ = _lower_capture(point_view_store("float16", index_dtype, index_dtype == "int8", 32))
     ops = _vmi_calls(mod)
     (store,) = ops["tl.vmi.vstore"]
@@ -170,7 +180,28 @@ def test_point_store_uses_saved_byte_index(index_dtype):
     start, extent, _ = ptr.args
     assert str(value.dtype) == "float16" and int(extent) == 1
     assert int(start.buffer.elem_offset) == 32 and int(offset) == 0
-    assert isinstance(start.indices[0], tvm.tirx.Var) and str(start.indices[0].dtype) == "uint8"
+    expected_dtype = "uint8" if index_dtype == "int8" else index_dtype
+    assert isinstance(start.indices[0], tvm.tirx.Var) and str(start.indices[0].dtype) == expected_dtype
+    assert "tl.vmi.vscatter" not in ops
+
+
+def test_fp8_point_store_at_constant_address():
+    @T.prim_func
+    def main(X: T.Tensor((128,), "float8_e4m3fn"), Y: T.Tensor((128,), "float8_e4m3fn")):
+        with T.Kernel(1):
+            x = T.alloc_shared((128,), "float8_e4m3fn")
+            y = T.alloc_shared((128,), "float8_e4m3fn")
+            T.copy(X, x)
+            T.copy(Y, y)
+            with T.SimdVF(lanes=128):
+                for _i in T.Parallel(1):
+                    y[0] = x[0]
+            T.copy(y, Y)
+
+    mod, _ = _lower_capture(main)
+    ops = _vmi_calls(mod)
+    (store,) = ops["tl.vmi.vstore"]
+    assert len(store.args) == 3 and int(store.args[1].args[1]) == 1
     assert "tl.vmi.vscatter" not in ops
 
 
@@ -254,7 +285,7 @@ def test_mask_cannot_guard_scalar_effects(site, nested):
         ("div", None),
         ("write", None),
         ("varying", "lane-uniform scalar"),
-        ("load", "loaded value"),
+        ("load", None),
         ("bad_write", "alignment"),
     ],
 )
@@ -303,5 +334,12 @@ def test_lazy_scalar_offset(mode, reason):
     if mode == "div":
         division = choice.args[1]
         assert isinstance(division, tvm.tirx.FloorDiv) and division.dtype == "int32"
+    elif mode == "load":
+        scalar_load = choice.args[1]
+        assert isinstance(scalar_load, tvm.tirx.BufferLoad)
+        assert scalar_load.buffer.same_as(load.args[0].args[0].buffer)
+        condition = choice.args[0]
+        assert isinstance(condition, tvm.tirx.LT) and int(condition.a) == 0
+        assert tvm.arith.Analyzer().can_prove_equal(scalar_load.indices[0] + 1, condition.b)
     else:
         assert int(choice.args[1]) == 1
