@@ -14,13 +14,16 @@ Expected contract after this stage:
   span fidelity is not asserted here;
 * the shell keeps its UB round-trip: a value read and written inside the loop
   stays in its shared buffer and every iteration loads and stores it. The
-  per-lane register promotion an earlier draft assumed is not implemented -- the
-  current PTOAS inserts no automatic mem_bar, so that form is not order-safe;
+  per-lane register promotion an earlier draft assumed is not implemented.
+  Ordering of the remaining UB accesses is handled by PTOAS barriers;
 * a shell without a memory-carried value (no buffer both read and written
   inside the loop) is preserved as-is;
 * a shell whose bounds reference the lane variable, a variable bound inside the
-  unit, a buffer load, or a variable that is never defined is rejected by
-  Verify with a ``[VerifyParallelToPTO] loop structure`` diagnostic.
+  unit or a buffer load is rejected by Verify with a
+  ``[VerifyParallelToPTO] loop structure`` diagnostic; a bound that is not a
+  lane-uniform scalar expression (for example an opaque call) is rejected too.
+  Generic undefined-reference checks belong to the frontend/TIR and are not
+  repeated here.
 """
 
 from __future__ import annotations
@@ -39,18 +42,7 @@ import tvm
 @contextmanager
 def _stage_capture():
     captured = {}
-    original_legalize = ascend_transform.LegalizeParallelToPTO
     original_vectorize = ascend_transform.VectorizeParallelToPTO
-
-    def capturing_legalize_factory():
-        legalize_pass = original_legalize()
-
-        def run(mod):
-            result = legalize_pass(mod)
-            captured["legalize"] = result
-            return result
-
-        return run
 
     def capturing_vectorize_factory():
         vectorize_pass = original_vectorize()
@@ -62,12 +54,10 @@ def _stage_capture():
 
         return run
 
-    ascend_transform.LegalizeParallelToPTO = capturing_legalize_factory
     ascend_transform.VectorizeParallelToPTO = capturing_vectorize_factory
     try:
         yield captured
     finally:
-        ascend_transform.LegalizeParallelToPTO = original_legalize
         ascend_transform.VectorizeParallelToPTO = original_vectorize
 
 
@@ -203,9 +193,6 @@ def test_inside_serial_shell_is_preserved(E, lanes, tail):
     else:
         assert "y_ub" in vec, "the carrier must still be accessed by name"
         assert vec.count("vstore") >= 2, "the seed and the in-shell update both stay UB stores"
-        # Legalize is identity for loops: still scalar, no VMI.
-        legal = str(stages["legalize"])
-        assert "vload" not in legal and "vstore" not in legal
 
 
 @pytest.mark.pto
@@ -225,64 +212,6 @@ def test_runtime_bound_shell_is_admitted_and_preserved(builder, carried):
     assert not isinstance(shells[0].extent, tvm.tirx.IntImm), f"the trip count must stay a runtime expression, got {shells[0].extent}"
     vec = str(stages["vectorize"])
     assert "_carry" not in vec, "no carry pattern here: nothing to promote"
-
-
-@contextmanager
-def _ghost_extent_hook():
-    """Rewrite the admitted serial shell's extent into a never-defined Var.
-
-    The frontend cannot express an undefined variable, so the hook wraps
-    ``VerifyParallelToPTO`` and rewrites the module right before the real pass
-    runs. Only the shell bound changes; everything else stays as lowered.
-    """
-    ghost = tvm.tirx.Var("ghost_extent", "int32")
-    original = ascend_transform.VerifyParallelToPTO
-
-    def factory():
-        real = original()
-
-        def run(mod):
-            def post(node):
-                if isinstance(node, tvm.tirx.For) and node.kind == tvm.tirx.ForKind.SERIAL:
-                    return tvm.tirx.For(
-                        node.loop_var,
-                        node.min,
-                        ghost,
-                        node.kind,
-                        node.body,
-                        node.thread_binding,
-                        node.annotations,
-                    )
-                return None
-
-            functions = {
-                name: func.with_body(tvm.tirx.stmt_functor.ir_transform(func.body, None, post)) for name, func in mod.functions.items()
-            }
-            return real(tvm.IRModule(functions, mod.attrs))
-
-        return run
-
-    ascend_transform.VerifyParallelToPTO = factory
-    try:
-        yield
-    finally:
-        ascend_transform.VerifyParallelToPTO = original
-
-
-@pytest.mark.pto
-def test_undefined_variable_in_shell_bounds_is_rejected():
-    """A shell bound that references a never-defined Var must not be admitted.
-
-    The shell is copied through verbatim, so such a variable would survive into
-    the output TIR; Verify runs the same reference check here as it does at every
-    other expression position.
-    """
-
-    E, lanes = 256, 64
-    with _ghost_extent_hook():
-        _, error = _lower_capture(_k_shell_no_carry(E, lanes), expect_error=True)
-    assert error is not None, "an undefined shell bound must be rejected"
-    assert "never defined" in str(error), f"expected the undefined-variable diagnostic, got: {error}"
 
 
 @contextmanager

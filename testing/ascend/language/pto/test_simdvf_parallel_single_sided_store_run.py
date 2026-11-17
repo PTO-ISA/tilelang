@@ -1,19 +1,19 @@
 """Device numeric tests for conditional writes in a converting region.
 
-A conditional write (``if cond: B[i] = v``) is lowered into an unpredicated
-store whose value is ``Select(cond, v, B[i])``: the missing side reads the
-destination back. A vecscope has no ordering point, so that read observes
-whatever UB held at that point, including a value written by an earlier unit
-of the same region. These tests pin the numeric result of that contract,
-including behind a UB polluter, which makes the read value deterministic
-instead of incidental.
+A conditional write (``if cond: B[i] = v``) is lowered into a masked store:
+the branch mask selects exactly the lanes whose source condition holds, so an
+inactive lane is never written. There is no destination read-back and no
+missing-arm padding. These tests pin the numeric result of that contract,
+including behind a UB polluter: the values the polluter leaves in the
+destination window are irrelevant to the inactive lanes because the store
+never touches them.
 
 All shapes run in one kernel so a single device compile pins the whole set:
 
 ======================  ====================================================
 row                     case
 ======================  ====================================================
-0                       one-sided write (read-back keeps the old value)
+0                       one-sided write (masked store keeps the old value)
 1                       nested one-sided (``x > 0 and z > 0``)
 2                       ``or`` condition
 3                       nested one-sided inside a then/else pair
@@ -281,8 +281,9 @@ def test_branch_shapes_numeric():
 @pytest.mark.pto
 @requires_npu
 def test_conditional_writes_behind_a_ub_polluter():
-    """Behind a 777.0 UB polluter: a read of the destination would surface the
-    polluting value on the lanes the condition does not select."""
+    """Behind a 777.0 UB polluter the branch masks still write only active
+    lanes; a destination read-back (or an unmasked store) would surface the
+    polluting value on the inactive lanes."""
     x, z, a, b, thr = _inputs()
     kernel = _kernel(_build_branch_shapes)
     polluter = _kernel(_build_polluter)

@@ -18,8 +18,9 @@ Covered contract:
   vectorization: addresses keep the original buffers and stride expressions;
 * the region emits ``vload`` / ``vstore`` / ``create_mask`` VMI calls with the
   chunk mask on the store;
-* explicit padding (``T.Parallel(P)`` with an ``if`` guard) is currently
-  rejected: guard legalization is left to a later change.
+* an unconditional store uses the unit root (chunk/tail) mask directly;
+  explicit padding (``T.Parallel(P)`` with an ``if`` guard) narrows that mask
+  into a branch mask instead of being rejected.
 """
 
 from __future__ import annotations

@@ -1,10 +1,10 @@
 """Device numeric test for a conditional destination with a *runtime* offset.
 
-A conditional write folds into a value choice: the side that does not write reads
-the destination back, so the destination must stay per-lane. That requirement is
-the continuity proof (``start + lane`` over the whole chunk), not a constant
-offset: ``i + 8 * K`` with a runtime ``K`` keeps the lane coefficient at 1 and the
-read-back per-lane, so it is admitted.
+A conditional write becomes a masked store: the branch mask selects the lanes
+whose condition holds, and the destination must stay per-lane. That requirement
+is the continuity proof (``start + lane`` over the whole chunk), not a constant
+offset: ``i + 8 * K`` with a runtime ``K`` keeps the lane coefficient at 1, so it
+is admitted.
 
 This test pins the numeric result of that shape on the device: only lanes whose
 condition holds are written, at the shifted window, and every other lane keeps

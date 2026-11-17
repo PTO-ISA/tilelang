@@ -1,32 +1,35 @@
-"""PTO Parallel control-flow tests.
+"""PTO Parallel control-flow tests: host structure and diagnostics.
 
 Hardware independent: each case lowers TileLang IR for the PTO target with
-:func:`tilelang.engine.lower.lower` and inspects the module produced by
-``LegalizeParallelToPTO`` / the final lowering (no PTOAS/Bisheng device
-compile, no device execution unless the case is explicitly a numeric one).
+:func:`tilelang.engine.lower.lower` (TileLang IR only, no PTOAS/Bisheng device
+compile and no device execution) and inspects the module produced by
+``VectorizeParallelToPTO`` through a capture wrapper.
 
-Expected contract:
+Expected contract after this change:
 
-* a lane-varying ``if`` / ``if``-``else`` under ``T.Parallel`` is rewritten by
-  Legalize into the safe scalar ``Select`` form: stores are paired by written
-  address, and a store without a counterpart in the other arm keeps the old
-  value (``Select(cond, new, old_value)`` 闁?the same form a single-sided
-  ``if`` produces);
-* comparisons, ``T.min``/``T.max`` and boolean operators follow the same
-  admission rules and end as ``vcmp``/``vsel`` (or are rejected with a
-  diagnostic when the source semantics cannot be preserved);
-* the frontend ``-T.infinity()`` sentinel is rewritten to a ``FloatImm``
-  constant, so no frontend op name survives Legalize;
-* explicit padding (``T.Parallel(P)`` with ``if i < E ... else ...``) keeps its
-  ``else`` branch and legalizes to the Select form;
-* Legalize itself never emits VMI and never widens a conditional load: the
-  runtime address safety of full-width/masked loads stays the caller's
-  contract, and a lowering that cannot preserve the source condition is
-  rejected with a diagnostic.
+* Vectorize converts the source statement tree recursively. A lane-varying
+  ``if`` becomes two branch masks derived from the current active mask:
+  ``M_then = active & cond`` and, when an else arm exists,
+  ``M_else = active & ~M_then``. Branch stores use their own branch mask;
+  statements after the If use the restored parent mask. The root chunk/tail
+  mask is never modified.
+* No missing arm is padded: there is no destination read-back and no
+  unconditional full-mask store of a conditional destination.
+* The condition is converted once at the original If entry, so its loads are
+  emitted before any branch store (the entry snapshot).
+* A scalar bool condition keeps a scalar ``IfThenElse``; both arms run under
+  the enclosing active mask.
+* A ``T.serial`` shell inside a branch, an ``if`` inside a shell and nested
+  If/Serial combinations keep their shell and scope their Bind environments.
+* ``Min``/``Max`` lower to an ordered compare (``lt``/``gt``) plus a value
+  select over materialised operands; ``infinity`` becomes a FloatImm.
+* An explicit access predicate is rejected on field presence, wherever the
+  access sits inside the converting region.
 """
 
 from __future__ import annotations
 
+import math
 from contextlib import contextmanager
 
 import pytest
@@ -35,29 +38,28 @@ import tilelang.ascend.language as T
 from tilelang.ascend import transform as ascend_transform
 from tilelang.ascend.target import normalize_pto_target
 from tilelang.engine.lower import lower as _lower
-import tilelang
 import tvm
+
+
+# ---------------------------------------------------------------------------
+# Capture and lowering helpers
+# ---------------------------------------------------------------------------
 
 
 @contextmanager
 def _stage_capture():
-    """Capture the modules around Legalize and after Vectorize.
-
-    ``captured["legalize"]`` is the module LegalizeParallelToPTO returned
-    (still scalar parallel TIR: Select form, no VMI yet);
-    ``captured["vectorize"]`` is the module VectorizeParallelToPTO returned
-    (the VMI form).
-    """
+    """Capture the module handed to and returned by Verify/Vectorize."""
     captured = {}
-    original_legalize = ascend_transform.LegalizeParallelToPTO
+    original_verify = ascend_transform.VerifyParallelToPTO
     original_vectorize = ascend_transform.VectorizeParallelToPTO
 
-    def capturing_legalize_factory():
-        legalize_pass = original_legalize()
+    def capturing_verify_factory():
+        verify_pass = original_verify()
 
         def run(mod):
-            result = legalize_pass(mod)
-            captured["legalize"] = result
+            captured["verify_input"] = mod
+            result = verify_pass(mod)
+            captured["verify_output"] = result
             return result
 
         return run
@@ -66,23 +68,24 @@ def _stage_capture():
         vectorize_pass = original_vectorize()
 
         def run(mod):
+            captured["vectorize_input"] = mod
             result = vectorize_pass(mod)
             captured["vectorize"] = result
             return result
 
         return run
 
-    ascend_transform.LegalizeParallelToPTO = capturing_legalize_factory
+    ascend_transform.VerifyParallelToPTO = capturing_verify_factory
     ascend_transform.VectorizeParallelToPTO = capturing_vectorize_factory
     try:
         yield captured
     finally:
-        ascend_transform.LegalizeParallelToPTO = original_legalize
+        ascend_transform.VerifyParallelToPTO = original_verify
         ascend_transform.VectorizeParallelToPTO = original_vectorize
 
 
 def _lower_capture(func, *, expect_error=False):
-    """Lower *func* for PTO and return (captured_stages, error)."""
+    """Lower *func* for PTO and return (captured modules, error)."""
     target = normalize_pto_target("pto")
     error = None
     with _stage_capture() as captured:
@@ -94,14 +97,6 @@ def _lower_capture(func, *, expect_error=False):
     if error is not None and not expect_error:
         raise error
     return captured, error
-
-
-def _legalize_direct(func):
-    """Run Legalize directly so front-end Simplify cannot erase scalar Min/Max."""
-    target = normalize_pto_target("pto")
-    mod = tvm.IRModule.from_expr(func.with_attr("target", target))
-    with target:
-        return ascend_transform.LegalizeParallelToPTO()(mod)
 
 
 def _body_of(mod):
@@ -120,8 +115,109 @@ def _collect(mod, predicate):
     return found
 
 
-def _expr_loads(expr):
-    """Buffer names read by an expression (no module wrapper)."""
+def _call_name(node):
+    if not isinstance(node, tvm.tirx.Call):
+        return None
+    return getattr(node.op, "name", None)
+
+
+def _is_vmi_call(node, tail):
+    return _call_name(node) == f"tl.vmi.{tail}"
+
+
+def _vmi_calls(mod):
+    calls = {}
+
+    def visit(node):
+        name = _call_name(node)
+        if isinstance(name, str) and name.startswith("tl.vmi."):
+            calls.setdefault(name, []).append(node)
+
+    tvm.tirx.stmt_functor.post_order_visit(_body_of(mod), visit)
+    return calls
+
+
+def _vmi_call_names(mod):
+    return {name: len(calls) for name, calls in _vmi_calls(mod).items()}
+
+
+def _binds_in_order(mod):
+    ordered = []
+
+    def visit(stmt):
+        if isinstance(stmt, tvm.tirx.SeqStmt):
+            for child in stmt.seq:
+                visit(child)
+        elif isinstance(stmt, (tvm.tirx.For, tvm.tirx.SBlock)):
+            visit(stmt.body)
+        elif isinstance(stmt, tvm.tirx.SBlockRealize):
+            visit(stmt.block)
+        elif isinstance(stmt, tvm.tirx.AttrStmt):
+            visit(stmt.body)
+        elif isinstance(stmt, tvm.tirx.IfThenElse):
+            visit(stmt.then_case)
+            if stmt.else_case is not None:
+                visit(stmt.else_case)
+        elif isinstance(stmt, tvm.tirx.Bind):
+            ordered.append(stmt)
+
+    visit(_body_of(mod))
+    return ordered
+
+
+def _bind_value(var, binds=None, mod=None):
+    if binds is None:
+        binds = _binds_in_order(mod)
+    for bind in binds:
+        if bind.var.same_as(var):
+            return bind.value
+    return None
+
+
+def _ordered_statements(mod):
+    """All Bind/BufferStore/Evaluate/For nodes in emitted source order."""
+
+    ordered = []
+
+    def visit(stmt):
+        if isinstance(stmt, tvm.tirx.SeqStmt):
+            for child in stmt.seq:
+                visit(child)
+        elif isinstance(stmt, tvm.tirx.For):
+            ordered.append(stmt)
+            visit(stmt.body)
+        elif isinstance(stmt, tvm.tirx.SBlock):
+            visit(stmt.body)
+        elif isinstance(stmt, tvm.tirx.SBlockRealize):
+            visit(stmt.block)
+        elif isinstance(stmt, tvm.tirx.AttrStmt):
+            visit(stmt.body)
+        elif isinstance(stmt, tvm.tirx.IfThenElse):
+            ordered.append(stmt)
+            visit(stmt.then_case)
+            if stmt.else_case is not None:
+                visit(stmt.else_case)
+        elif isinstance(stmt, (tvm.tirx.Bind, tvm.tirx.BufferStore, tvm.tirx.Evaluate)):
+            ordered.append(stmt)
+
+    visit(_body_of(mod))
+    return ordered
+
+
+def _resolve_var(expr, mod, limit=8):
+    """Follow a chain of Bind-defined Vars to its defining expression."""
+    binds = _binds_in_order(mod)
+    for _ in range(limit):
+        if not isinstance(expr, tvm.tirx.Var):
+            break
+        value = _bind_value(expr, binds)
+        if value is None:
+            break
+        expr = value
+    return expr
+
+
+def _expr_buffer_loads(expr):
     found = []
 
     def visit(node):
@@ -129,215 +225,454 @@ def _expr_loads(expr):
             found.append(node.buffer.name)
 
     tvm.tirx.stmt_functor.post_order_visit(expr, visit)
-    return set(found)
+    return found
 
 
-def _vmi_call_names(mod):
-    names = {}
+def _access_ptr_buffer(expr):
+    """Buffer read by a tl.access_ptr(...) descriptor (its first argument)."""
+    found = []
 
     def visit(node):
-        if isinstance(node, tvm.tirx.Call):
-            op = getattr(node, "op", None)
-            name = getattr(op, "name", None)
-            if isinstance(name, str) and name.startswith("tl.vmi."):
-                names[name] = names.get(name, 0) + 1
+        if isinstance(node, tvm.tirx.BufferLoad):
+            found.append(node.buffer)
 
-    tvm.tirx.stmt_functor.post_order_visit(_body_of(mod), visit)
-    return names
+    tvm.tirx.stmt_functor.post_order_visit(expr, visit)
+    return found[0] if found else None
 
 
-def _selects(mod):
-    return _collect(mod, lambda n: isinstance(n, tvm.tirx.Select))
+def _vstores(mod):
+    return _collect(mod, lambda n: _is_vmi_call(n, "vstore"))
 
 
-def _if_then_elses(mod):
-    return _collect(mod, lambda n: isinstance(n, tvm.tirx.IfThenElse))
+def _vstore_destination(store):
+    return _access_ptr_buffer(store.args[1]).name
 
 
-def _max_min_nodes(mod):
-    return _collect(
-        mod,
-        lambda n: isinstance(n, (tvm.tirx.Max, tvm.tirx.Min)),
-    )
+def _vstore_value(store):
+    return store.args[0]
+
+
+def _vstore_mask(store):
+    return store.args[3]
+
+
+def _vload_buffers(mod, binds=None):
+    """Buffers read by vload (follows the access_ptr of every vload call)."""
+    if binds is None:
+        binds = _binds_in_order(mod)
+    result = []
+    for call in _vmi_calls(mod).get("tl.vmi.vload", []):
+        buffer = _access_ptr_buffer(call.args[0])
+        if buffer is not None:
+            result.append(buffer.name)
+    return result
+
+
+def _root_mask_vars(mod, lanes):
+    """Vars bound to the unit root create_mask (shared full or tail prefix)."""
+    roots = []
+    for bind in _binds_in_order(mod):
+        value = bind.value
+        if not _is_vmi_call(value, "create_mask"):
+            continue
+        arg = value.args[0]
+        is_shared = isinstance(arg, tvm.tirx.IntImm) and int(arg.value) == lanes
+        is_tail = isinstance(arg, tvm.tirx.BufferLoad) and arg.buffer.name.startswith("remaining")
+        if is_shared or is_tail:
+            roots.append(bind.var)
+    return roots
+
+
+def _single_root_mask(mod, lanes):
+    roots = _root_mask_vars(mod, lanes)
+    assert len(roots) == 1, f"expected exactly one root mask, got {roots}"
+    return roots[0]
+
+
+def _mask_and_parts(var, mod):
+    """(parent, condition) of a mask bound as ``vand(parent, condition)``."""
+    value = _bind_value(var, mod=mod)
+    assert _is_vmi_call(value, "vand"), f"mask {var} is not bound by vand: {value}"
+    assert len(value.args) == 2, value
+    return value.args[0], value.args[1]
+
+
+def _mask_complement_parts(var, mod):
+    """(parent, then_mask) of a mask bound as ``vand(parent, vnot(then))``."""
+    parent, complement = _mask_and_parts(var, mod)
+    resolved = _resolve_var(complement, mod)
+    assert _is_vmi_call(resolved, "vnot"), f"expected vnot in {resolved}"
+    return parent, resolved.args[0]
+
+
+def _assert_no_read_back(mod, destination):
+    buffers = _vload_buffers(mod)
+    assert destination not in buffers, f"a read-back vload of `{destination}` must not be emitted; got {buffers}"
+    for store in _vstores(mod):
+        if _vstore_destination(store) == destination:
+            loads = _expr_buffer_loads(_vstore_value(store))
+            assert destination not in loads, f"the value of a conditional store must not read `{destination}` back; got {loads}"
+
+
+def _first_index(nodes, predicate):
+    for index, node in enumerate(nodes):
+        if predicate(node):
+            return index
+    return None
 
 
 # ---------------------------------------------------------------------------
-# Kernels
+# Kernels: branch masks
 # ---------------------------------------------------------------------------
 
 
-def _k_if_else(E, lanes, dtype="float32"):
-    P = (E + lanes - 1) // lanes * lanes
-
+def _k_then_only(E=256, lanes=64, dtype="float32"):
     @T.prim_func
-    def main(
-        A: T.Tensor((P,), dtype),
-        B_init: T.Tensor((P,), dtype),
-        B: T.Tensor((P,), dtype),
-    ):
+    def main(A: T.Tensor((E,), dtype), Y: T.Tensor((E,), dtype)):
         with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            b = T.alloc_shared((P,), dtype)
+            a = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
             T.copy(A, a)
-            T.copy(B_init, b)
+            T.copy(A, y)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(E):
-                    if a[i] > 0:
-                        b[i] = a[i] * 2
-                    else:
-                        b[i] = a[i] + 1
-            T.copy(b, B)
+                    if a[i] > T.float32(0.0):
+                        y[i] = T.float32(1.0)
+            T.copy(y, Y)
 
     return main
 
 
-def _k_minmax(E, lanes, dtype="float32"):
-    P = (E + lanes - 1) // lanes * lanes
+def _k_if_else(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), B: T.Tensor((E,), dtype), Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            b = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(B, b)
+            T.copy(A, y)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if a[i] > T.float32(0.0):
+                        y[i] = T.float32(1.0)
+                    else:
+                        y[i] = T.float32(2.0)
+            T.copy(y, Y)
 
+    return main
+
+
+def _k_divergent_destinations(E=256, lanes=64, dtype="float32"):
     @T.prim_func
     def main(
-        A: T.Tensor((P,), dtype),
-        B: T.Tensor((P,), dtype),
-        C: T.Tensor((P,), dtype),
-        D: T.Tensor((P,), dtype),
+        A: T.Tensor((E,), dtype),
+        B: T.Tensor((E,), dtype),
+        Y: T.Tensor((E,), dtype),
+        Z: T.Tensor((E,), dtype),
     ):
         with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            b = T.alloc_shared((P,), dtype)
-            c = T.alloc_shared((P,), dtype)
-            d = T.alloc_shared((P,), dtype)
+            a = T.alloc_shared((E,), dtype)
+            b = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            z = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(B, b)
+            T.copy(A, y)
+            T.copy(A, z)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if a[i] > T.float32(0.0):
+                        y[i] = T.float32(1.0)
+                    else:
+                        z[i] = T.float32(2.0)
+            T.copy(y, Y)
+            T.copy(z, Z)
+
+    return main
+
+
+def _k_nested_then_else(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(
+        A: T.Tensor((E,), dtype),
+        B: T.Tensor((E,), dtype),
+        Y: T.Tensor((2, E), dtype),
+        Z: T.Tensor((E,), dtype),
+    ):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            b = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((2, E), dtype)
+            z = T.alloc_shared((E,), dtype)
             T.copy(A, a)
             T.copy(B, b)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(E):
-                    c[i] = T.max(a[i], b[i])
-                    d[i] = T.min(a[i], b[i])
-            T.copy(c, C)
-            T.copy(d, D)
+                    if a[i] > T.float32(0.0):
+                        if b[i] > T.float32(0.0):
+                            y[0, i] = T.float32(1.0)
+                        y[1, i] = T.float32(2.0)
+                    z[i] = T.float32(3.0)
+            T.copy(y, Y)
+            T.copy(z, Z)
 
     return main
 
 
-def _k_explicit_padding(E, lanes, dtype="float32"):
-    P = (E + lanes - 1) // lanes * lanes
-
+def _k_condition_source_overwritten(E=256, lanes=64, dtype="float32"):
     @T.prim_func
-    def main(
-        A: T.Tensor((P,), dtype),
-        B: T.Tensor((P,), dtype),
-    ):
+    def main(A: T.Tensor((E,), dtype), Y: T.Tensor((2, E), dtype)):
         with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            b = T.alloc_shared((P,), dtype)
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(P):
-                    if i < E:
-                        b[i] = a[i] + a[i]
-                    else:
-                        b[i] = a[i]
-            T.copy(b, B)
-
-    return main
-
-
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.pto
-def test_if_else_legalizes_to_select_without_residual_branch():
-    E, lanes = 150, 128
-    stages, _ = _lower_capture(_k_if_else(E, lanes))
-
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "Legalize must remove the lane-varying IfThenElse"
-    assert _selects(legalized), "the both-arms store must become a Select"
-
-    vectorized = stages["vectorize"]
-    names = _vmi_call_names(vectorized)
-    assert "tl.vmi.vcmp" in names or "tl.vmi.vcmps" in names, "the comparison must lower to vcmp/vcmps"
-    assert "tl.vmi.vsel" in names, "the Select must lower to vsel"
-    assert "tl.vmi.vand" not in names, "this case must not need the boolean combine"
-
-    # A conditional nested inside a branch recurses through the same rewrite
-    # and ends as nested Selects (no residual IfThenElse anywhere).
-    nested, _ = _lower_capture(_k_nested_three_way())
-    nested_legalized = nested["legalize"]
-    assert not _if_then_elses(nested_legalized), "nested conditionals must be legalized away"
-    assert len(_selects(nested_legalized)) >= 2, "the nested predicates must become nested Selects"
-    nested_names = _vmi_call_names(nested["vectorize"])
-    assert nested_names.get("tl.vmi.vcmp", 0) >= 2, f"both comparisons must lower to vcmp, got {nested_names}"
-    assert "tl.vmi.vsel" in nested_names, "the Selects must lower to vsel"
-
-
-def _predicated_stores(stmt):
-    return [n for n in _collect(stmt, lambda n: isinstance(n, tvm.tirx.BufferStore)) if n.predicate is not None]
-
-
-def _stores(stmt):
-    return _collect(stmt, lambda n: isinstance(n, tvm.tirx.BufferStore))
-
-
-@pytest.mark.pto
-def test_conditional_arm_that_reads_its_own_write_keeps_arm_order():
-    """A store may read what an earlier store of the same arm wrote.
-
-    Both arms write `y[0]` and `y[1]`, in opposite orders: the then arm writes
-    `y[0]` and then reads it for `y[1]`, the else arm writes `y[1]` and then reads
-    it for `y[0]`. The precedence mask keeps each arm's own order, so the arms
-    cannot share positions; every store is emitted in its own position and pads
-    the other side with a self-copy. The emitted order still keeps the then arm's
-    `y[0]` before its `y[1]`, and no store is predicated."""
-
-    E, lanes = 150, 128
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(A: T.Tensor((P,), "float32"), Y: T.Tensor((2, P), "float32")):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), "float32")
-            y = T.alloc_shared((2, P), "float32")
+            a = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((2, E), dtype)
             T.copy(A, a)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(E):
-                    if a[i] > 0:
-                        y[0, i] = a[i]
-                        y[1, i] = y[0, i] * 2
+                    if a[i] > T.float32(0.0):
+                        a[i] = T.float32(0.0)
+                        y[0, i] = T.float32(1.0)
                     else:
-                        y[1, i] = a[i]
-                        y[0, i] = y[1, i] * 3
+                        a[i] = T.float32(-1.0)
+                        y[1, i] = T.float32(2.0)
             T.copy(y, Y)
 
-    mod, error = _lower_capture(main, expect_error=True)
-    assert error is None, f"the ordered arm read-after-write must lower, got: {error}"
-
-    legalized = mod["legalize"]
-    assert not _if_then_elses(legalized), "the branch must be legalized away"
-    stores = _stores(legalized)
-    # The two arms order their stores oppositely, so no position can carry both:
-    # each store gets its own position, and what matters here is that the emitted
-    # order still respects the dependency.
-    assert len(stores) >= 2, f"expected at least one store per destination, got {len(stores)}"
-    assert all(st.predicate is None for st in stores), "no store may stay predicated"
-    order = [int(str(st.indices[0])) for st in stores]
-    assert order.index(1) > order.index(0), f"the destinations must keep their own order, got row indices {order}"
-    assert len(_selects(legalized)) >= 2, "every store needs its own value choice"
+    return main
 
 
-@pytest.mark.pto
-def test_minmax_legalizes_without_residual_max_min_nodes():
-    E, lanes = 150, 128
-    stages, _ = _lower_capture(_k_minmax(E, lanes))
+def _k_branch_bind(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), C: T.Tensor((E,), dtype), Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            c = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(C, c)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if c[i] > T.float32(0.0):
+                        t = a[i]
+                        a[i] = T.float32(0.0)
+                        y[i] = t
+                    else:
+                        t = a[i]
+                        a[i] = T.float32(-1.0)
+                        y[i] = t
+            T.copy(y, Y)
 
-    legalized = stages["legalize"]
-    assert not _max_min_nodes(legalized), "Legalize must rewrite Min/Max into the Select form"
-    assert _selects(legalized), "the rewritten Min/Max must be a Select before vectorization"
+    return main
 
-    vectorized = stages["vectorize"]
-    names = _vmi_call_names(vectorized)
-    assert "tl.vmi.vsel" in names, "the rewritten Min/Max must lower to vsel"
+
+def _k_serial_inside_if(E=256, lanes=64, dtype="float32", iters=3):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(A, y)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if a[i] > T.float32(0.0):
+                        for _k in T.serial(iters):
+                            y[i] = y[i] + T.float32(1.0)
+            T.copy(y, Y)
+
+    return main
+
+
+def _k_if_inside_serial(E=256, lanes=64, dtype="float32", iters=4):
+    @T.prim_func
+    def main(
+        A: T.Tensor((E,), dtype),
+        Thresh: T.Tensor((iters,), dtype),
+        Y: T.Tensor((E,), dtype),
+    ):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            thr = T.alloc_shared((iters,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(Thresh, thr)
+            T.copy(A, y)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    for k in T.serial(iters):
+                        if a[i] > thr[k]:
+                            y[i] = y[i] + T.float32(1.0)
+            T.copy(y, Y)
+
+    return main
+
+
+def _k_scalar_if(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), B: T.Tensor((E,), dtype), flag: T.bool, Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            b = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(B, b)
+            T.copy(A, y)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if flag:
+                        y[i] = T.float32(1.0)
+                    else:
+                        y[i] = T.float32(2.0)
+            T.copy(y, Y)
+
+    return main
+
+
+def _k_scalar_if_inside_varying(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), flag: T.bool, Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(A, y)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if a[i] > T.float32(0.0):  # noqa: SIM102 - the nesting is under test
+                        if flag:
+                            y[i] = T.float32(1.0)
+            T.copy(y, Y)
+
+    return main
+
+
+def _k_varying_if_inside_scalar(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), flag: T.bool, Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(A, y)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if flag:  # noqa: SIM102 - the nesting is under test
+                        if a[i] > T.float32(0.0):
+                            y[i] = T.float32(1.0)
+            T.copy(y, Y)
+
+    return main
+
+
+def _k_tail_else(E=150, lanes=128, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(A, y)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if a[i] > T.float32(0.0):
+                        y[i] = T.float32(1.0)
+                    else:
+                        y[i] = T.float32(2.0)
+            T.copy(y, Y)
+
+    return main
+
+
+def _k_multi_unit(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), B: T.Tensor((E,), dtype), Y: T.Tensor((2, E), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            b = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((2, E), dtype)
+            T.copy(A, a)
+            T.copy(B, b)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if a[i] > T.float32(0.0):
+                        y[0, i] = T.float32(1.0)
+                for i in T.Parallel(E):
+                    if b[i] > T.float32(0.0):
+                        y[1, i] = T.float32(2.0)
+            T.copy(y, Y)
+
+    return main
+
+
+def _k_2d_row_condition(E=128, F=4, lanes=64, dtype="int32"):
+    @T.prim_func
+    def main(A: T.Tensor((F, E), dtype), Y: T.Tensor((F, E), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((F, E), dtype)
+            y = T.alloc_shared((F, E), dtype)
+            T.copy(A, a)
+            T.copy(A, y)
+            with T.SimdVF(lanes=lanes):
+                for i, j in T.Parallel(F, E):
+                    if a[i, j] > 0:
+                        y[i, j] = 1
+            T.copy(y, Y)
+
+    return main
+
+
+def _k_unconditional(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    y[i] = a[i] + T.float32(1.0)
+            T.copy(y, Y)
+
+    return main
+
+
+# ---------------------------------------------------------------------------
+# Kernels: expression migration
+# ---------------------------------------------------------------------------
+
+
+def _k_min(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), B: T.Tensor((E,), dtype), Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            b = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(B, b)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    y[i] = T.min(a[i] + T.float32(1.0), b[i])
+            T.copy(y, Y)
+
+    return main
+
+
+def _k_max(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), B: T.Tensor((E,), dtype), Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            b = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(B, b)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    y[i] = T.max(a[i], b[i] + T.float32(1.0))
+            T.copy(y, Y)
+
+    return main
 
 
 def _k_uniform_minmax_scalar(E=256, lanes=64):
@@ -363,15 +698,456 @@ def _k_uniform_minmax_scalar(E=256, lanes=64):
     return main
 
 
-@pytest.mark.pto
-def test_uniform_minmax_select_stays_scalar_in_the_unit():
-    """Legalize rewrites Min/Max to Select even when both operands are
-    lane-uniform runtime scalars, so the converted value must stay scalar:
-    a fully lane-uniform Select is a valid PTODSL value (pto.select), and
-    keeping it scalar preserves the scalar-domain arithmetic Verify
-    admitted -- promoting it to a vreg would turn `c * c` into an int8
-    vector multiply the VMI element set does not carry."""
+def _k_infinity(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if a[i] > T.float32(0.0):
+                        y[i] = T.float32(1.0)
+                    else:
+                        y[i] = -T.infinity("float32")
+            T.copy(y, Y)
 
+    return main
+
+
+def _k_nested_select_mask(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), B: T.Tensor((E,), dtype), Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            b = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(B, b)
+            T.copy(A, y)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if b[i] > T.float32(0.0):
+                        y[i] = tvm.tirx.Select(
+                            a[i] > T.float32(0.0),
+                            T.float32(1.0),
+                            T.float32(0.0),
+                        )
+            T.copy(y, Y)
+
+    return main
+
+
+def _k_boolean_mask(E=256, lanes=64, dtype="float32"):
+    @T.prim_func
+    def main(A: T.Tensor((E,), dtype), B: T.Tensor((E,), dtype), Y: T.Tensor((E,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), dtype)
+            b = T.alloc_shared((E,), dtype)
+            y = T.alloc_shared((E,), dtype)
+            T.copy(A, a)
+            T.copy(B, b)
+            T.copy(A, y)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if (a[i] > T.float32(0.0)) & (b[i] > T.float32(0.0)):
+                        y[i] = T.float32(1.0)
+                    else:
+                        y[i] = T.float32(2.0)
+            T.copy(y, Y)
+
+    return main
+
+
+# ---------------------------------------------------------------------------
+# Branch-mask structure
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.pto
+def test_then_only_uses_a_branch_mask_and_no_read_back():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_then_only(E, lanes))
+    mod = stages["vectorize"]
+
+    stores = _vstores(mod)
+    assert len(stores) == 1, f"expected one masked store, got {[_vstore_destination(s) for s in stores]}"
+    assert _vstore_destination(stores[0]) == "y"
+
+    root = _single_root_mask(mod, lanes)
+    mask = _vstore_mask(stores[0])
+    parent, cond = _mask_and_parts(mask, mod)
+    assert parent.same_as(root), "the branch mask must intersect the unit's root mask"
+    assert _bind_value(cond, mod=mod) is not None and (
+        _is_vmi_call(_bind_value(cond, mod=mod), "vcmp") or _is_vmi_call(_bind_value(cond, mod=mod), "vcmps")
+    ), f"the branch condition must be a vector compare, got {_bind_value(cond, mod=mod)}"
+    _assert_no_read_back(mod, "y")
+
+    names = _vmi_call_names(mod)
+    assert names.get("tl.vmi.vand", 0) == 1, f"only the branch intersection is needed, got {names}"
+    assert "tl.vmi.vnot" not in names, f"a then-only branch must not build a complement, got {names}"
+
+    ordered = _ordered_statements(mod)
+    condition_load = _first_index(
+        ordered,
+        lambda n: isinstance(n, tvm.tirx.Bind) and _is_vmi_call(n.value, "vload") and "a" in _expr_buffer_loads(n.value),
+    )
+    first_store = _first_index(ordered, lambda n: isinstance(n, tvm.tirx.Evaluate) and _is_vmi_call(n.value, "vstore"))
+    assert condition_load is not None and first_store is not None
+    assert condition_load < first_store, "the condition load must be emitted at the If entry, before the branch store"
+
+
+@pytest.mark.pto
+def test_if_else_builds_the_complement_mask_before_any_branch_write():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_if_else(E, lanes))
+    mod = stages["vectorize"]
+
+    stores = _vstores(mod)
+    assert len(stores) == 2, f"each arm keeps its own store, got {len(stores)}"
+    root = _single_root_mask(mod, lanes)
+    then_mask = _vstore_mask(stores[0])
+    else_mask = _vstore_mask(stores[1])
+
+    parent, cond = _mask_and_parts(then_mask, mod)
+    assert parent.same_as(root)
+    else_parent, then_operand = _mask_complement_parts(else_mask, mod)
+    assert else_parent.same_as(root), "the else mask must also intersect the parent"
+    assert then_operand.same_as(then_mask), "the else mask must be the parent intersection of ~M_then"
+    assert not cond.same_as(then_mask)
+    _assert_no_read_back(mod, "y")
+
+    # Both mask definitions precede every branch store.
+    ordered = _ordered_statements(mod)
+    mask_indices = [
+        i
+        for i, node in enumerate(ordered)
+        if isinstance(node, tvm.tirx.Bind) and (node.var.same_as(then_mask) or node.var.same_as(else_mask))
+    ]
+    store_indices = [
+        i for i, node in enumerate(ordered) if isinstance(node, tvm.tirx.Evaluate) and any(node.value.same_as(store) for store in stores)
+    ]
+    assert len(mask_indices) == 2 and len(store_indices) == 2
+    assert max(mask_indices) < min(store_indices), "both branch masks must dominate every branch store"
+
+
+@pytest.mark.pto
+def test_divergent_destinations_use_their_own_branch_mask():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_divergent_destinations(E, lanes))
+    mod = stages["vectorize"]
+
+    stores = _vstores(mod)
+    assert len(stores) == 2, f"each destination keeps one store, got {len(stores)}"
+    by_destination = {_vstore_destination(store): store for store in stores}
+    assert set(by_destination) == {"y", "z"}
+    then_mask = _vstore_mask(by_destination["y"])
+    else_mask = _vstore_mask(by_destination["z"])
+    assert not then_mask.same_as(else_mask)
+    _assert_no_read_back(mod, "y")
+    _assert_no_read_back(mod, "z")
+
+
+@pytest.mark.pto
+def test_nested_if_intersects_parent_and_restores_it_afterwards():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_nested_then_else(E, lanes))
+    mod = stages["vectorize"]
+
+    stores = _vstores(mod)
+    assert len(stores) == 3, f"expected two inner writes and one after the If, got {len(stores)}"
+    root = _single_root_mask(mod, lanes)
+    by_destination = {}
+    for store in stores:
+        by_destination.setdefault(_vstore_destination(store), []).append(store)
+
+    outer_mask = _vstore_mask(by_destination["y"][1])
+    outer_parent, _ = _mask_and_parts(outer_mask, mod)
+    assert outer_parent.same_as(root)
+
+    inner_mask = _vstore_mask(by_destination["y"][0])
+    inner_parent, _ = _mask_and_parts(inner_mask, mod)
+    assert inner_parent.same_as(outer_mask), "the nested mask must intersect the outer branch mask"
+
+    after_mask = _vstore_mask(by_destination["z"][0])
+    assert after_mask.same_as(root), "a statement after the If must use the restored parent mask"
+    _assert_no_read_back(mod, "y")
+    _assert_no_read_back(mod, "z")
+
+
+@pytest.mark.pto
+def test_condition_entry_snapshot_precedes_both_branch_writes():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_condition_source_overwritten(E, lanes))
+    mod = stages["vectorize"]
+
+    stores = _vstores(mod)
+    assert len(stores) == 4, f"each arm has an a-update and a y-write, got {len(stores)}"
+    assert [s for s in stores if _vstore_destination(s) == "a"].__len__() == 2
+    assert len(_vmi_calls(mod).get("tl.vmi.vload", [])) == 1, "the condition must be read exactly once"
+
+    ordered = _ordered_statements(mod)
+    condition_load = _first_index(
+        ordered,
+        lambda n: isinstance(n, tvm.tirx.Bind) and _is_vmi_call(n.value, "vload") and "a" in _expr_buffer_loads(n.value),
+    )
+    first_store = _first_index(ordered, lambda n: isinstance(n, tvm.tirx.Evaluate) and _is_vmi_call(n.value, "vstore"))
+    assert condition_load is not None and first_store is not None
+    assert condition_load < first_store, "both arms must use the entry condition, not a re-read after a write"
+
+
+@pytest.mark.pto
+def test_branch_bind_reads_once_and_uses_the_entry_value():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_branch_bind(E, lanes))
+    mod = stages["vectorize"]
+
+    stores = _vstores(mod)
+    assert len(stores) == 4, f"each arm has an a-update and a y-write, got {len(stores)}"
+    by_destination = {}
+    for store in stores:
+        by_destination.setdefault(_vstore_destination(store), []).append(store)
+    assert set(by_destination) == {"a", "y"}
+    # Each arm's Bind is one explicit source read; the arm's y value consumes
+    # it, so `a` is loaded once per arm and never re-read after the overwrite.
+    assert _vload_buffers(mod).count("a") == 2, f"each branch bind reads once, got {_vload_buffers(mod)}"
+    for store in by_destination["y"]:
+        bound = _resolve_var(_vstore_value(store), mod)
+        assert _is_vmi_call(bound, "vload") and "a" in _expr_buffer_loads(bound), (
+            f"the y store must consume its arm's snapshot Bind, got {bound}"
+        )
+
+
+@pytest.mark.pto
+def test_serial_inside_if_keeps_the_shell_and_the_branch_mask():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_serial_inside_if(E, lanes))
+    mod = stages["vectorize"]
+
+    shells = _collect(mod, lambda n: isinstance(n, tvm.tirx.For) and n.loop_var.name == "_k")
+    assert len(shells) == 1, "the serial shell inside the branch must survive"
+    shell = shells[0]
+    body_stores = [n for n in _collect(mod, lambda n: _is_vmi_call(n, "vstore"))]
+    assert len(body_stores) == 1
+    inside = []
+    tvm.tirx.stmt_functor.post_order_visit(shell.body, lambda node: inside.append(node.same_as(body_stores[0])))
+    assert any(inside), "the shell body must keep its masked update"
+    mask = _vstore_mask(body_stores[0])
+    parent, _ = _mask_and_parts(mask, mod)
+    assert parent.same_as(_single_root_mask(mod, lanes))
+
+    ordered = _ordered_statements(mod)
+    shell_index = _first_index(ordered, lambda n: isinstance(n, tvm.tirx.For) and n.loop_var.name == "_k")
+    mask_index = _first_index(ordered, lambda n: isinstance(n, tvm.tirx.Bind) and n.var.same_as(mask))
+    assert mask_index is not None and shell_index is not None and mask_index < shell_index, (
+        "the branch mask must dominate the shell that uses it"
+    )
+    # The shell's own `y = y + 1` read is the only y load; no missing-arm
+    # read-back is added.
+    assert _vload_buffers(mod).count("y") == 1, f"unexpected y loads: {_vload_buffers(mod)}"
+
+
+@pytest.mark.pto
+def test_if_inside_serial_recomputes_the_condition_each_iteration():
+    E, lanes, iters = 256, 64, 4
+    stages, _ = _lower_capture(_k_if_inside_serial(E, lanes, iters=iters))
+    mod = stages["vectorize"]
+
+    shells = _collect(mod, lambda n: isinstance(n, tvm.tirx.For) and n.loop_var.name == "k")
+    assert len(shells) == 1, "the source serial shell must survive"
+    body = shells[0].body
+
+    def inside(node):
+        found = []
+        tvm.tirx.stmt_functor.post_order_visit(body, lambda n: found.append(n.same_as(node)))
+        return any(found)
+
+    stores = _vstores(mod)
+    assert len(stores) == 1
+    assert inside(stores[0]), "the masked update must stay inside the For, re-evaluated every iteration"
+    mask = _vstore_mask(stores[0])
+    assert inside(_bind_value(mask, mod=mod)), "the branch mask bind must stay inside the For"
+    compare = _mask_and_parts(mask, mod)[1]
+    assert inside(_bind_value(compare, mod=mod)), "the vector compare must stay inside the For"
+    # One source read of y per iteration; no missing-arm read-back.
+    assert _vload_buffers(mod).count("y") == 1, f"unexpected y loads: {_vload_buffers(mod)}"
+
+
+@pytest.mark.pto
+def test_scalar_if_survives_as_a_scalar_if():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_scalar_if(E, lanes))
+    mod = stages["vectorize"]
+
+    branches = _collect(mod, lambda n: isinstance(n, tvm.tirx.IfThenElse))
+    assert len(branches) == 1, "a scalar bool condition must keep a scalar IfThenElse"
+    condition = branches[0].condition
+    assert isinstance(condition, tvm.tirx.Var) and condition.dtype == tvm.DataType("bool"), condition
+    stores = _vstores(mod)
+    assert len(stores) == 2
+    root = _single_root_mask(mod, lanes)
+    for store in stores:
+        assert _vstore_mask(store).same_as(root), "a scalar If's arms run under the enclosing active mask"
+
+
+@pytest.mark.pto
+def test_scalar_if_inside_a_varying_branch_inherits_the_branch_mask():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_scalar_if_inside_varying(E, lanes))
+    mod = stages["vectorize"]
+
+    branches = _collect(mod, lambda n: isinstance(n, tvm.tirx.IfThenElse))
+    assert len(branches) == 1, "the scalar If must survive"
+    stores = _vstores(mod)
+    assert len(stores) == 1
+    mask = _vstore_mask(stores[0])
+    parent, _ = _mask_and_parts(mask, mod)
+    assert parent.same_as(_single_root_mask(mod, lanes)), "the outer varying branch still intersects the root mask"
+    inner = []
+    tvm.tirx.stmt_functor.post_order_visit(branches[0].then_case, lambda n: inner.append(n.same_as(stores[0])))
+    assert any(inner), "the store must sit inside the scalar If"
+
+
+@pytest.mark.pto
+def test_varying_if_inside_a_scalar_if_uses_root_branch_masks():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_varying_if_inside_scalar(E, lanes))
+    mod = stages["vectorize"]
+
+    branches = _collect(mod, lambda n: isinstance(n, tvm.tirx.IfThenElse))
+    assert len(branches) == 1, "the scalar If must survive"
+    stores = _vstores(mod)
+    assert len(stores) == 1
+    parent, _ = _mask_and_parts(_vstore_mask(stores[0]), mod)
+    assert parent.same_as(_single_root_mask(mod, lanes))
+
+
+@pytest.mark.pto
+def test_tail_else_mask_is_restricted_to_the_root_prefix():
+    E, lanes = 150, 128
+    stages, _ = _lower_capture(_k_tail_else(E, lanes))
+    mod = stages["vectorize"]
+
+    root = _single_root_mask(mod, lanes)
+    root_value = _bind_value(root, mod=mod)
+    assert isinstance(root_value.args[0], tvm.tirx.BufferLoad), "the tail root mask comes from remaining"
+    stores = _vstores(mod)
+    assert len(stores) == 2
+    for store in stores:
+        parent = _mask_and_parts(_vstore_mask(store), mod)[0]
+        assert parent.same_as(root), "tail branch masks must be intersected with the remaining-based root"
+    _assert_no_read_back(mod, "y")
+
+
+@pytest.mark.pto
+def test_multi_unit_branch_masks_do_not_leak():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_multi_unit(E, lanes))
+    mod = stages["vectorize"]
+
+    stores = _vstores(mod)
+    assert len(stores) == 2
+    root = _single_root_mask(mod, lanes)
+    masks = [_vstore_mask(store) for store in stores]
+    assert not masks[0].same_as(masks[1]), "each unit owns its branch mask"
+    for mask in masks:
+        assert _mask_and_parts(mask, mod)[0].same_as(root), "both units derive from the shared full mask"
+    _assert_no_read_back(mod, "y")
+
+    shells = _collect(mod, lambda n: isinstance(n, tvm.tirx.For) and n.loop_var.name == "q")
+    assert len(shells) == 2, "each unit keeps its own chunk loop"
+    for index, shell in enumerate(shells):
+        found = []
+        tvm.tirx.stmt_functor.post_order_visit(shell.body, lambda n, acc=found, i=index: acc.append(n.same_as(masks[i])))
+        assert any(found), "a unit's branch mask must stay inside that unit's chunk loop"
+
+
+@pytest.mark.pto
+def test_2d_unit_branch_mask_lives_inside_the_row_and_chunk_loops():
+    E, F, lanes = 128, 4, 64
+    stages, _ = _lower_capture(_k_2d_row_condition(E, F, lanes))
+    mod = stages["vectorize"]
+
+    stores = _vstores(mod)
+    assert len(stores) == 1
+    mask = _vstore_mask(stores[0])
+    mask_bind = next(node for node in _binds_in_order(mod) if node.var.same_as(mask))
+
+    def contains(outer, target):
+        found = []
+        tvm.tirx.stmt_functor.post_order_visit(outer, lambda n: found.append(n.same_as(target)))
+        return any(found)
+
+    chunks = _collect(mod, lambda n: isinstance(n, tvm.tirx.For) and n.loop_var.name == "q")
+    kept = _collect(mod, lambda n: isinstance(n, tvm.tirx.For) and n.loop_var.name != "q")
+    assert len(chunks) == 1 and len(kept) == 1, "expected the kept coordinate loop around the chunk loop"
+    assert contains(kept[0], chunks[0]), "the chunk loop must stay inside the kept coordinate loop"
+    assert contains(chunks[0], mask_bind), "the branch mask must be rebuilt for every chunk"
+
+
+@pytest.mark.pto
+def test_unconditional_store_still_uses_the_root_mask():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_unconditional(E, lanes))
+    mod = stages["vectorize"]
+
+    stores = _vstores(mod)
+    assert len(stores) == 1
+    assert _vstore_mask(stores[0]).same_as(_single_root_mask(mod, lanes))
+
+
+# ---------------------------------------------------------------------------
+# Expression migration
+# ---------------------------------------------------------------------------
+
+
+def _ordered_compare_call(mod):
+    for call in _vmi_calls(mod).get("tl.vmi.vcmp", []) + _vmi_calls(mod).get("tl.vmi.vcmps", []):
+        return call
+    return None
+
+
+@pytest.mark.pto
+def test_min_lowers_to_ordered_lt_compare_plus_value_select():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_min(E, lanes))
+    mod = stages["vectorize"]
+
+    compare = _ordered_compare_call(mod)
+    assert compare is not None, "Min must use a vector compare"
+    assert compare.args[3].value == "lt", f"Min must use the ordered LT compare, got {compare.args[3]}"
+    assert len(_vmi_calls(mod).get("tl.vmi.vsel", [])) == 1, "Min must select between the original operands"
+    assert len(_vmi_calls(mod).get("tl.vmi.vadd", [])) == 1, "the compound operand must be converted once"
+    assert _vload_buffers(mod).count("a") == 1 and _vload_buffers(mod).count("b") == 1, (
+        f"Min must not duplicate operand loads, got {_vload_buffers(mod)}"
+    )
+    # The compare is seeded with the current active mask.
+    assert compare.args[2].same_as(_single_root_mask(mod, lanes))
+
+
+@pytest.mark.pto
+def test_max_lowers_to_ordered_gt_compare_plus_value_select():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_max(E, lanes))
+    mod = stages["vectorize"]
+
+    compare = _ordered_compare_call(mod)
+    assert compare is not None
+    assert compare.args[3].value == "gt", f"Max must use the ordered GT compare, got {compare.args[3]}"
+    assert len(_vmi_calls(mod).get("tl.vmi.vsel", [])) == 1
+    assert len(_vmi_calls(mod).get("tl.vmi.vadd", [])) == 1
+    assert _vload_buffers(mod).count("a") == 1 and _vload_buffers(mod).count("b") == 1
+
+
+@pytest.mark.pto
+def test_uniform_minmax_stays_scalar_in_the_unit():
+    """A fully lane-uniform Min/Max keeps the scalar compare+select domain.
+
+    Forcing a mask would promote the selected int8 scalars into a vreg, and
+    `c * c` would then become an int8 vector multiply the VMI element set does
+    not carry.
+    """
     stages, error = _lower_capture(_k_uniform_minmax_scalar())
     assert error is None, f"the uniform Min/Max form must lower, got: {error}"
 
@@ -380,1182 +1156,70 @@ def test_uniform_minmax_select_stays_scalar_in_the_unit():
     assert names.get("tl.vmi.vcmp", 0) == 0 and names.get("tl.vmi.vcmps", 0) == 0, (
         f"the uniform condition must fold as a scalar compare, got {names}"
     )
-    # The scalar value reaches the varying add and is broadcast exactly at
-    # that combination point (one vbrc for the scalar addend); the Select
-    # itself survives as a scalar TIR node.
     assert names.get("tl.vmi.vbrc", 0) == 1, f"only the add's scalar operand should be broadcast, got {names}"
-    assert _selects(stages["vectorize"]), "the scalar Select must survive"
+    assert names.get("tl.vmi.vmul", 0) == 0, f"the int8 scalar multiply must not become a vmul, got {names}"
+    assert _collect(stages["vectorize"], lambda n: isinstance(n, tvm.tirx.Select)), "the scalar Select must survive"
 
 
 @pytest.mark.pto
-def test_explicit_padding_keeps_its_else_branch():
-    E, lanes = 150, 128
-    stages, _ = _lower_capture(_k_explicit_padding(E, lanes))
-
-    vectorized = stages["vectorize"]
-    names = _vmi_call_names(vectorized)
-    assert "tl.vmi.vcmp" in names or "tl.vmi.vcmps" in names, "the guard must lower to a comparison"
-    assert "tl.vmi.vsel" in names, "the preserved else must lower to vsel"
-    assert "tl.vmi.vstore" in names, "the guarded store must survive as a masked vstore"
-    # The guard covers [0, E) of the user's P domain: the vstore mask is the
-    # full mask, never a remaining-based prefix mask.
-    alloc_names = {node.buffer.name for node in _collect(vectorized, lambda n: isinstance(n, tvm.tirx.AllocBuffer))}
-    assert "remaining" not in alloc_names, f"explicit padding must not need a tail mask: {alloc_names}"
-
-
-@pytest.mark.pto
-def test_conditional_load_pre_evaluates_under_the_caller_contract():
-    """A lane-varying guard around a load is admitted: Legalize keeps the load
-    inside a Select arm (both arms pre-evaluated); the runtime readability of
-    that full-width access is the input program's memory contract, not
-    something the compiler proves."""
-
-    E, lanes = 150, 128
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((P,), "float32"),
-        B: T.Tensor((P,), "float32"),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), "float32")
-            b = T.alloc_shared((P,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if i < E - 1:
-                        b[i] = a[i + 1]
-                    else:
-                        b[i] = a[i]
-            T.copy(b, B)
-
-    stages, _ = _lower_capture(main)
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "the guard must be legalized away"
-    selects = _selects(legalized)
-    assert selects, "the guarded load must be preserved inside a Select arm"
-
-    loads = _collect(legalized, lambda n: isinstance(n, tvm.tirx.BufferLoad))
-    assert loads, "the guarded load must survive (pre-evaluated arm), not be dropped"
-
-
-@pytest.mark.pto
-def test_divergent_branch_destinations_read_back_their_destination():
-    """Arms that write different destinations each keep their own buffer's
-    old value on the lanes the condition blocks: each destination gets its own
-    read-back value choice (unpredicated store)."""
-
-    E, lanes = 150, 128
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((P,), "float32"),
-        B_init: T.Tensor((P,), "float32"),
-        C_init: T.Tensor((P,), "float32"),
-        B: T.Tensor((P,), "float32"),
-        C: T.Tensor((P,), "float32"),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), "float32")
-            b = T.alloc_shared((P,), "float32")
-            c = T.alloc_shared((P,), "float32")
-            T.copy(A, a)
-            T.copy(B_init, b)
-            T.copy(C_init, c)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if a[i] > 0:
-                        b[i] = a[i] * 2
-                    else:
-                        c[i] = a[i] + 1
-            T.copy(b, B)
-            T.copy(c, C)
-
-    stages, error = _lower_capture(main)
-    assert error is None, f"divergent destinations must lower: {error}"
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "the branch must be legalized away"
-
-    stores = _stores(legalized)
-    assert len(stores) == 2, f"each destination gets its own store, got {len(stores)}"
-    assert {s.buffer.name for s in stores} == {"b", "c"}
-    for store in stores:
-        # Each store keeps its own destination's old value: the value choice
-        # reads that destination back, and the store stays unpredicated.
-        assert store.predicate is None, f"store into {store.buffer.name} must not be predicated"
-        assert store.buffer.name in _expr_loads(store.value), (
-            f"the value choice for {store.buffer.name} must read it back, got {sorted(_expr_loads(store.value))}"
-        )
-    assert len(_selects(legalized)) >= 2, "each destination needs its own value choice"
-
-    names = _vmi_call_names(stages["vectorize"])
-    assert names.get("tl.vmi.vsel", 0) >= 2, f"each divergent destination must become a value choice, got {names}"
-    assert "tl.vmi.vand" not in names, f"no mask combine without a predicated store, got {names}"
-    assert names.get("tl.vmi.vstore", 0) == 2, f"each destination keeps one store, got {names}"
-
-
-@pytest.mark.pto
-def test_infinity_constant_legalizes_to_floatimm():
-    """The frontend ``-T.infinity()`` sentinel is rewritten to a FloatImm
-    constant by Legalize; Vectorize's constant handling covers it and no
-    frontend op name survives into the vectorized IR."""
-
-    E, lanes = 150, 128
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((P,), "float32"),
-        B: T.Tensor((P,), "float32"),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), "float32")
-            b = T.alloc_shared((P,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if a[i] > 0:
-                        b[i] = a[i]
-                    else:
-                        b[i] = -T.infinity("float32")
-            T.copy(b, B)
-
-    stages, error = _lower_capture(main)
+def test_infinity_becomes_a_float_constant():
+    E, lanes = 256, 64
+    stages, error = _lower_capture(_k_infinity(E, lanes))
     assert error is None, f"infinity must lower as a constant: {error}"
-    for stage in ("legalize", "vectorize"):
-        text = _body_of(stages[stage]).__str__()
-        assert "infinity" not in text, f"the frontend infinity op must not survive {stage}"
-    names = _vmi_call_names(stages["vectorize"])
-    assert names.get("tl.vmi.vsel") == 1, f"the Select must lower to vsel, got {names}"
-    assert names.get("tl.vmi.vbrc", 0) >= 1, "the constant must reach a vbrc"
+    mod = stages["vectorize"]
 
-
-def _k_nested_three_way(E=150, lanes=128, dtype="float32"):
-    """Three-way classify: nested if inside the then-arm, plain else."""
-
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((P,), dtype),
-        B: T.Tensor((P,), dtype),
-        C: T.Tensor((P,), dtype),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            b = T.alloc_shared((P,), dtype)
-            c = T.alloc_shared((P,), dtype)
-            T.copy(A, a)
-            T.copy(B, b)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if a[i] > 0:
-                        if b[i] > 0:
-                            c[i] = a[i] * 2
-                        else:
-                            c[i] = b[i] * 2
-                    else:
-                        c[i] = a[i] + b[i]
-            T.copy(c, C)
-
-    return main
-
-
-def _k_arm_read_then_write(E=150, lanes=128, dtype="float32"):
-    """One arm reads a buffer and then overwrites it (WAR); the other writes
-    and then reads it back (RAW). Both need the arm's own order preserved."""
-
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(A: T.Tensor((P,), dtype), Y: T.Tensor((2, P), dtype)):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            y = T.alloc_shared((2, P), dtype)
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    y[0, i] = T.float32(7.0)
-                for i in T.Parallel(E):
-                    if a[i] > T.float32(0.0):
-                        y[1, i] = y[0, i]
-                        y[0, i] = T.float32(1.0)
-                    else:
-                        y[0, i] = T.float32(2.0)
-                        y[1, i] = y[0, i]
-            T.copy(y, Y)
-
-    return main
-
-
-def _k_war_asymmetric_arms(E=150, lanes=128, dtype="float32"):
-    """A WAR inside the then arm, and the else arm writes fewer destinations."""
-
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(A: T.Tensor((P,), dtype), Y: T.Tensor((2, P), dtype)):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            y = T.alloc_shared((2, P), dtype)
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    y[0, i] = T.float32(7.0)
-                for i in T.Parallel(E):
-                    if a[i] > T.float32(0.0):
-                        y[1, i] = y[0, i]
-                        y[0, i] = T.float32(1.0)
-                    else:
-                        y[0, i] = T.float32(2.0)
-            T.copy(y, Y)
-
-    return main
-
-
-def _k_scalar_bool_select(E=150, lanes=128, dtype="float32"):
-    """Both arms write one address and the condition is a bare scalar bool."""
-
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((P,), dtype),
-        B: T.Tensor((P,), dtype),
-        flag: T.bool,
-        Y: T.Tensor((P,), dtype),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            b = T.alloc_shared((P,), dtype)
-            y = T.alloc_shared((P,), dtype)
-            T.copy(A, a)
-            T.copy(B, b)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if flag:
-                        y[i] = a[i]
-                    else:
-                        y[i] = b[i]
-            T.copy(y, Y)
-
-    return main
-
-
-def _k_scalar_bool_predicate(E=150, lanes=128, dtype="float32"):
-    """One-sided branch under a bare scalar bool."""
-
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((P,), dtype),
-        flag: T.bool,
-        Y: T.Tensor((P,), dtype),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            y = T.alloc_shared((P,), dtype)
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if flag:
-                        y[i] = a[i]
-            T.copy(y, Y)
-
-    return main
-
-
-def _k_scalar_bool_and_lane_cond(E=150, lanes=128, dtype="float32"):
-    """A scalar bool combined with a lane-varying condition."""
-
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((P,), dtype),
-        flag: T.bool,
-        Y: T.Tensor((P,), dtype),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            y = T.alloc_shared((P,), dtype)
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if flag and a[i] > T.float32(0.0):
-                        y[i] = a[i]
-            T.copy(y, Y)
-
-    return main
-
-
-def _k_boolean_mask(E, lanes, dtype="float32"):
-    """A boolean expression over two comparisons used as the guard; the mask
-    is bound first (a value position), so the condition keeps the mask-logic
-    form through Legalize and Vectorize converts it to vand."""
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((E,), dtype),
-        B: T.Tensor((E,), dtype),
-        C: T.Tensor((E,), dtype),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), dtype)
-            b = T.alloc_shared((E,), dtype)
-            c = T.alloc_shared((E,), dtype)
-            T.copy(A, a)
-            T.copy(B, b)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    m = (a[i] > 0) & (b[i] > 0)
-                    if m:
-                        c[i] = a[i]
-                    else:
-                        c[i] = b[i]
-            T.copy(c, C)
-
-    return main
+    text = str(_body_of(mod))
+    assert "infinity" not in text, "the frontend infinity op must not survive Vectorize"
+    constants = _collect(mod, lambda n: isinstance(n, tvm.tirx.FloatImm) and math.isinf(float(n.value)))
+    assert constants, "infinity must become a FloatImm(+inf) of the expression dtype"
+    assert all(c.dtype == tvm.DataType("float32") for c in constants), [c.dtype for c in constants]
+    assert _vstores(mod), "the guarded store must survive"
 
 
 @pytest.mark.pto
-def test_conditional_arm_with_read_then_write_keeps_arm_order():
-    """An arm that reads a buffer and then overwrites it (WAR) folds without
-    losing either access.
+def test_explicit_select_inside_a_branch_uses_the_branch_mask():
+    E, lanes = 256, 64
+    stages, _ = _lower_capture(_k_nested_select_mask(E, lanes))
+    mod = stages["vectorize"]
 
-    Both arms touch `y[0]` in conflicting orders: the then arm reads it and then
-    clobbers it, while the else arm writes it and then reads it back. The
-    precedence mask keeps each arm's own order, so the DP cannot place those two
-    stores in one position; it emits the conflicting destination once per arm
-    instead, filling the other side with a self-copy that leaves the lane's value
-    untouched (one extra position, never a reordering)."""
-
-    stages, error = _lower_capture(_k_arm_read_then_write())
-    assert error is None, f"WAR/RAW inside an arm must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "the branch must be legalized away"
-    stores = _stores(legalized)
-    # Init store + three value choices (the conflicting destination is emitted
-    # once per arm): four stores in total.
-    assert len(stores) == 4, f"expected init + three value choices, got {len(stores)}"
-    choices = [st for st in stores if isinstance(st.value, tvm.tirx.Select)]
-    assert len(choices) == 3, f"expected three value choices, got {len(choices)}"
-    assert all(st.predicate is None for st in stores), "no store may stay predicated"
+    stores = _vstores(mod)
+    assert len(stores) == 1
+    branch_mask = _vstore_mask(stores[0])
+    compares = _vmi_calls(mod).get("tl.vmi.vcmp", [])
+    assert len(compares) == 2, f"the branch condition and the Select condition both compare, got {len(compares)}"
+    assert any(call.args[2].same_as(branch_mask) for call in compares), (
+        "the Select's compare inside the branch must be seeded with the branch mask"
+    )
+    assert len(_vmi_calls(mod).get("tl.vmi.vsel", [])) >= 1
 
 
 @pytest.mark.pto
-def test_war_with_unequal_arms_pairs_by_address():
-    """A WAR inside the then arm must not force the arms apart when the else arm
-    writes fewer destinations: the reorder step already found an emission order
-    that keeps the clobbered read first, so the destinations pair by address
-    instead of splitting into per-store read-backs."""
-
-    stages, error = _lower_capture(_k_war_asymmetric_arms())
-    assert error is None, f"WAR inside an arm must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "the branch must be legalized away"
-    stores = _stores(legalized)
-    # One init store plus one value choice per destination: y1 keeps its own
-    # value on the else side, y0 pairs across the arms.
-    assert len(stores) == 3, f"expected init + two aligned positions, got {len(stores)}"
-    choices = [st for st in stores if isinstance(st.value, tvm.tirx.Select)]
-    assert len(choices) == 2, f"expected two value choices, got {len(choices)}"
-    assert all(st.predicate is None for st in stores), "no store may stay predicated"
-
-
-@pytest.mark.pto
-@pytest.mark.parametrize(
-    "builder,one_sided",
-    [(_k_scalar_bool_select, False), (_k_scalar_bool_predicate, True)],
-)
-def test_scalar_bool_condition_becomes_a_full_mask(builder, one_sided):
-    """A bare scalar bool has no operand to compare, so it becomes the active
-    lane count of a second `create_mask`: all lanes for true, none for false.
-    The result is an all-true / all-false lane mask that `vsel` can consume,
-    both as a two-sided value choice and as a one-sided branch predicate."""
-
-    stages, error = _lower_capture(builder())
-    assert error is None, f"a scalar bool condition must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "the branch must be legalized away"
-    assert _selects(legalized), "the branch must become a value choice"
-    if one_sided:
-        stores = _stores(legalized)
-        assert len(stores) == 1, f"expected one store, got {len(stores)}"
-        assert stores[0].predicate is None, "the read-back store must not be predicated"
-
-    names = _vmi_call_names(stages["vectorize"])
-    assert names.get("tl.vmi.create_mask", 0) >= 2, f"the scalar bool must produce its own create_mask, got {names}"
-    assert "tl.vmi.vcmps" not in names, f"a scalar bool needs no vector compare carrier, got {names}"
-    assert "tl.vmi.vsel" in names, f"the Select must lower to vsel, got {names}"
-
-
-@pytest.mark.pto
-def test_scalar_bool_in_a_conjunction_is_widened_before_the_combine():
-    """`flag and (a[i] > 0)` is distributed into nested keep-value choices: the
-    scalar side becomes its own `create_mask` first, and both masks are
-    conjoined into the predicated store. Only the lane comparison needs a
-    vector compare."""
-
-    stages, error = _lower_capture(_k_scalar_bool_and_lane_cond())
-    assert error is None, f"a scalar bool in a conjunction must lower, got: {error}"
-
-    names = _vmi_call_names(stages["vectorize"])
-    assert names.get("tl.vmi.create_mask", 0) >= 2, f"the scalar bool must be widened first, got {names}"
-    assert "tl.vmi.vcmp" in names or "tl.vmi.vcmps" in names, f"the lane comparison still needs a vector compare, got {names}"
-    assert "tl.vmi.vsel" in names, f"the conjunction must lower to a value choice, got {names}"
-
-
-@pytest.mark.pto
-def test_boolean_mask_value_lowers_to_vand():
-    E, lanes = 256, 128
+def test_boolean_mask_branch_combines_masks_and_intersects_the_parent():
+    E, lanes = 256, 64
     stages, _ = _lower_capture(_k_boolean_mask(E, lanes))
+    mod = stages["vectorize"]
 
-    names = _vmi_call_names(stages["vectorize"])
-    assert names.get("tl.vmi.vand") == 1, f"vand must be emitted once, got {names}"
-    assert "tl.vmi.vsel" in names, "the guarded Select must lower to vsel"
-    assert names.get("tl.vmi.vcmp", 0) >= 2, "both comparisons must lower to vcmp"
-
-    # The boolean combine is the existing PTODSL bitwise vector op on mask
-    # registers, so the emitted PTODSL name equals the TileLang op name.
-    kernel = tilelang.compile(_k_boolean_mask(E, lanes), target="pto", out_idx=-1)
-    source = kernel.get_kernel_source()
-    assert "pto.vmi.vand(" in source, "the boolean combine must emit pto.vmi.vand"
-
-
-@pytest.mark.pto
-def test_lane_uniform_store_is_still_rejected():
-    """A store whose address does not vary with the lane stays out of scope:
-    Verify rejects it and Legalize never materialises a reducer for it."""
-
-    E, lanes = 128, 128
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((E,), "float32"),
-        B: T.Tensor((E,), "float32"),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            b = T.alloc_shared((E,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if i < E // 2:
-                        b[0] = a[i]
-            T.copy(b, B)
-
-    _, error = _lower_capture(main, expect_error=True)
-    assert error is not None, "a lane-uniform store must stay rejected at this stage"
-    message = str(error)
-    assert "lane-uniform" in message, f"expected the lane-uniform rejection, got: {message}"
-
-
-def _k_one_sided_nested(E=150, lanes=128, dtype="float32"):
-    """A one-sided branch nested in the then arm of another one-sided branch."""
-
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(A: T.Tensor((P,), dtype), B: T.Tensor((P,), dtype), Y: T.Tensor((2, P), dtype)):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            b = T.alloc_shared((P,), dtype)
-            y = T.alloc_shared((2, P), dtype)
-            T.copy(A, a)
-            T.copy(B, b)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if a[i] > T.float32(0.0):
-                        y[0, i] = a[i]
-                        if a[i] > T.float32(1.0):
-                            y[1, i] = b[i]
-            T.copy(y, Y)
-
-    return main
-
-
-def _k_one_sided_with_sibling_write(E=150, lanes=128, dtype="float32"):
-    """The destination of a one-sided branch is also written unconditionally."""
-
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(A: T.Tensor((P,), dtype), B: T.Tensor((P,), dtype), Y: T.Tensor((P,), dtype)):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            b = T.alloc_shared((P,), dtype)
-            y = T.alloc_shared((P,), dtype)
-            T.copy(A, a)
-            T.copy(B, b)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    y[i] = a[i]
-                    if a[i] > T.float32(0.0):
-                        y[i] = b[i]
-            T.copy(y, Y)
-
-    return main
-
-
-@pytest.mark.pto
-def test_one_sided_nested_branch_folds_once_per_destination():
-    """Two destinations, each folded exactly once: the read-back is synthesised
-    at the emit point, so nesting does not duplicate a destination's store."""
-
-    stages, error = _lower_capture(_k_one_sided_nested())
-    assert error is None, f"nested one-sided branches must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "both conditionals must be folded"
-    stores = _stores(legalized)
-    assert len(stores) == 2, f"expected one store per destination, got {len(stores)}"
-    assert all(isinstance(st.value, tvm.tirx.Select) for st in stores), (
-        "each one-sided destination must keep its entry value through one Select"
-    )
-
-    names = _vmi_call_names(stages["vectorize"])
-    assert names.get("tl.vmi.vsel", 0) >= 2, f"both one-sided destinations must become value choices, got {names}"
-    assert "tl.vmi.vand" not in names, f"no mask combine without a predicated store, got {names}"
-    assert names.get("tl.vmi.vstore", 0) == 2, f"each destination keeps one store, got {names}"
-
-
-@pytest.mark.pto
-def test_one_sided_branch_keeps_a_single_item_per_destination():
-    """A sibling statement writing the same destination must not create a second
-    canonical item: the branch still folds into exactly one value choice."""
-
-    stages, error = _lower_capture(_k_one_sided_with_sibling_write())
-    assert error is None, f"a one-sided branch must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "the branch must be folded"
-    stores = _stores(legalized)
-    # The sibling write plus one folded value choice for the same destination.
-    assert len(stores) == 2, f"expected two stores, got {len(stores)}"
-    selects = [st for st in stores if isinstance(st.value, tvm.tirx.Select)]
-    assert len(selects) == 1, f"expected exactly one value choice, got {len(selects)}"
+    names = _vmi_call_names(mod)
+    # Two combines: the source `&` plus the branch intersection.
+    assert names.get("tl.vmi.vand", 0) >= 2, f"the boolean combine and the branch intersect must use vand, got {names}"
+    assert names.get("tl.vmi.vnot", 0) == 1, f"the else complement needs one vnot, got {names}"
+    assert len(_vstores(mod)) == 2
 
 
 # ---------------------------------------------------------------------------
-# Conditional destination addresses
-#
-# A conditional store becomes one arm of a value choice, so Legalize pairs the
-# two arms by destination address. That only works for the canonical per-lane
-# form (leading indices constant, the T.Parallel variable last), and Verify
-# enforces it up front: the same shape restriction exists in Verify and Legalize
-# instead of failing late with a misleading pairing error.
-#
-# Plain (unconditional) stores keep the wider contract: any address the shared
-# analysis proves continuous is admitted, offsets included.
+# Expression regressions kept from the pre-mask suite
 # ---------------------------------------------------------------------------
-
-
-def _k_conditional_interleaved_destination(E=150, lanes=128, dtype="float32"):
-    """A conditional store whose destination interleaves lanes."""
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((P,), dtype),
-        Y: T.Tensor((2 * P,), dtype),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            y = T.alloc_shared((2 * P,), dtype)
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if a[i] > 0:
-                        y[2 * i] = a[i]
-            T.copy(y, Y)
-
-    return main
-
-
-@pytest.mark.pto
-def test_conditional_interleaved_destination_is_rejected_at_verify():
-    """An interleaved destination cannot be paired either; Verify rejects it."""
-
-    _, error = _lower_capture(_k_conditional_interleaved_destination(), expect_error=True)
-    assert error is not None, "an interleaved destination must be rejected"
-    # The access check runs before the pairing contract, so an interleaved
-    # address is reported as a non-continuous one (the more precise diagnostic).
-    message = str(error)
-    assert "continuous" in message or "cannot pair" in message, f"expected an address diagnostic, got: {message}"
-
-
-def _k_plain_offset_destination(E=150, lanes=128, dtype="float32"):
-    """An unconditional store with a constant, 32-byte aligned offset."""
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((P,), dtype),
-        Y: T.Tensor((P + 8,), dtype),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((P,), dtype)
-            y = T.alloc_shared((P + 8,), dtype)
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    y[i + 8] = a[i]
-            T.copy(y, Y)
-
-    return main
-
-
-@pytest.mark.pto
-def test_plain_offset_destination_stays_supported():
-    """The tightening is limited to conditional destinations: an unconditional
-    store may still use a continuous address with an offset."""
-
-    stages, error = _lower_capture(_k_plain_offset_destination())
-    assert error is None, f"a plain offset destination must lower, got: {error}"
-
-    assert not _if_then_elses(stages["legalize"]), "there is no branch to rewrite"
-    names = _vmi_call_names(stages["vectorize"])
-    assert names.get("tl.vmi.vstore", 0) == 1, f"expected one store, got {names}"
-
-
-@pytest.mark.pto
-def test_2d_outer_vectorized_conditional_write_folds():
-    """A one-sided conditional write in a 2D unit whose *outer* dimension is
-    the vectorized one. Verify accepts the canonical form (IntImm leading
-    indices, the vectorized variable last), so Legalize must fold the store
-    against the layout-selected lane variable -- not against the syntactically
-    innermost loop of the nest, which is the kept coordinate here."""
-
-    E, F, lanes = 128, 4, 64
-
-    @T.prim_func
-    def main(A: T.Tensor((F, E), "int32"), C: T.Tensor((F, E), "int32")):
-        with T.Kernel(1):
-            a = T.alloc_shared((F, E), "int32")
-            c = T.alloc_shared((F, E), "int32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i, j in T.Parallel(E, F):
-                    if a[j, i] > 0:
-                        c[0, i] = a[j, i] + i
-            T.copy(c, C)
-
-    stages, error = _lower_capture(main)
-    assert error is None, f"the 2D outer-vectorized conditional must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "the branch must be legalized away"
-    stores = _stores(legalized)
-    assert len(stores) == 1, f"expected the folded store, got {len(stores)}"
-    assert stores[0].predicate is None, "the folded store must stay unpredicated"
-    assert _selects(legalized), "the arm must become a value choice"
-    assert "c" in _expr_loads(stores[0].value), (
-        f"the missing side must read the destination's old value back, got {sorted(_expr_loads(stores[0].value))}"
-    )
-
-    names = _vmi_call_names(stages["vectorize"])
-    assert "tl.vmi.vsel" in names, f"the value choice must lower to vsel, got {names}"
-
-
-@pytest.mark.pto
-def test_2d_inner_vectorized_conditional_write_still_folds():
-    """The inner-vectorized counterpart keeps folding: there the selected lane
-    variable coincides with the syntactically innermost loop, so the default
-    path must be untouched by the lane-variable fix."""
-
-    E, F, lanes = 128, 4, 64
-
-    @T.prim_func
-    def main(A: T.Tensor((E, F), "int32"), C: T.Tensor((E, F), "int32")):
-        with T.Kernel(1):
-            a = T.alloc_shared((E, F), "int32")
-            c = T.alloc_shared((E, F), "int32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for _i, j in T.Parallel(E, F):
-                    if a[0, j] > 0:
-                        c[0, j] = a[0, j] + j
-            T.copy(c, C)
-
-    stages, error = _lower_capture(main)
-    assert error is None, f"the 2D inner-vectorized conditional must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "the branch must be legalized away"
-    stores = _stores(legalized)
-    assert len(stores) == 1, f"expected the folded store, got {len(stores)}"
-    assert stores[0].predicate is None, "the folded store must stay unpredicated"
-    assert _selects(legalized), "the arm must become a value choice"
-    assert "c" in _expr_loads(stores[0].value), (
-        f"the missing side must read the destination's old value back, got {sorted(_expr_loads(stores[0].value))}"
-    )
-
-    names = _vmi_call_names(stages["vectorize"])
-    assert "tl.vmi.vsel" in names, f"the value choice must lower to vsel, got {names}"
-
-
-@pytest.mark.pto
-def test_conditional_offset_destination_folds():
-    """A one-sided conditional write to a constant-offset destination
-    (`y[i + 8]`) folds like the canonical form: the offset keeps the access
-    per-lane continuous, the pairing and the pad read-back stay well-defined,
-    and the shifted window's 32-byte alignment is codegen legality's contract
-    (VerifyPTOCodegenLegality), not the value-choice rewrite's."""
-
-    E, lanes = 128, 64
-
-    @T.prim_func
-    def main(A: T.Tensor((E,), "int32"), Y: T.Tensor((E + 8,), "int32")):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "int32")
-            y = T.alloc_shared((E + 8,), "int32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if a[i] > 0:
-                        y[i + 8] = a[i] + i
-            T.copy(y, Y)
-
-    stages, error = _lower_capture(main)
-    assert error is None, f"the offset conditional must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "the branch must be legalized away"
-    stores = _stores(legalized)
-    assert len(stores) == 1, f"expected the folded store, got {len(stores)}"
-    assert stores[0].predicate is None, "the folded store must stay unpredicated"
-    assert _selects(legalized), "the arm must become a value choice"
-    assert "y" in _expr_loads(stores[0].value), (
-        f"the missing side must read the destination's old value back, got {sorted(_expr_loads(stores[0].value))}"
-    )
-
-    names = _vmi_call_names(stages["vectorize"])
-    assert "tl.vmi.vsel" in names, f"the value choice must lower to vsel, got {names}"
-
-
-def _k_2d_kept_row_conditional_inner(E=128, F=4, lanes=64):
-    """2D inner-vectorized: the kept row coordinate is the leading index."""
-
-    @T.prim_func
-    def main(A: T.Tensor((F, E), "int32"), C: T.Tensor((F, E), "int32")):
-        with T.Kernel(1):
-            a = T.alloc_shared((F, E), "int32")
-            c = T.alloc_shared((F, E), "int32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i, j in T.Parallel(F, E):
-                    if a[i, j] > 0:
-                        c[i, j] = a[i, j] + 1
-            T.copy(c, C)
-
-    return main
-
-
-@pytest.mark.pto
-def test_2d_inner_vectorized_row_coordinate_conditional_write_folds():
-    """A 2D unit whose inner dimension is vectorized and whose conditional
-    destination uses the kept row coordinate as the leading index (`c[i, j]`).
-    The leading index is uniform over the chunk and the address stays
-    `start + lane` per row -- VerifyAccess proves that continuity before the
-    pairing rule runs, so the fold must not require an IntImm there."""
-
-    stages, error = _lower_capture(_k_2d_kept_row_conditional_inner())
-    assert error is None, f"the row-coordinate conditional must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "the branch must be legalized away"
-    stores = _stores(legalized)
-    assert len(stores) == 1, f"expected the folded store, got {len(stores)}"
-    assert stores[0].predicate is None, "the folded store must stay unpredicated"
-    assert _selects(legalized), "the arm must become a value choice"
-    assert "c" in _expr_loads(stores[0].value), (
-        f"the missing side must read the destination's old value back, got {sorted(_expr_loads(stores[0].value))}"
-    )
-
-    names = _vmi_call_names(stages["vectorize"])
-    assert "tl.vmi.vsel" in names, f"the value choice must lower to vsel, got {names}"
-
-
-def _k_2d_kept_row_conditional_outer(E=128, F=4, lanes=64):
-    """2D outer-vectorized: the kept inner coordinate is the leading index."""
-
-    @T.prim_func
-    def main(A: T.Tensor((F, E), "int32"), C: T.Tensor((F, E), "int32")):
-        with T.Kernel(1):
-            a = T.alloc_shared((F, E), "int32")
-            c = T.alloc_shared((F, E), "int32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i, j in T.Parallel(E, F):
-                    if a[j, i] > 0:
-                        c[j, i] = a[j, i] + 1
-            T.copy(c, C)
-
-    return main
-
-
-@pytest.mark.pto
-def test_2d_outer_vectorized_row_coordinate_conditional_write_folds():
-    """The outer-vectorized counterpart (`c[j, i]`, vectorized outer variable
-    last): the kept inner coordinate leads -- the same uniform-leading form
-    seen from the other side of the layout choice."""
-
-    stages, error = _lower_capture(_k_2d_kept_row_conditional_outer())
-    assert error is None, f"the kept-coordinate conditional must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized), "the branch must be legalized away"
-    stores = _stores(legalized)
-    assert len(stores) == 1, f"expected the folded store, got {len(stores)}"
-    assert stores[0].predicate is None, "the folded store must stay unpredicated"
-    assert _selects(legalized), "the arm must become a value choice"
-    assert "c" in _expr_loads(stores[0].value), (
-        f"the missing side must read the destination's old value back, got {sorted(_expr_loads(stores[0].value))}"
-    )
-
-    names = _vmi_call_names(stages["vectorize"])
-    assert "tl.vmi.vsel" in names, f"the value choice must lower to vsel, got {names}"
-
-
-def _k_per_lane_scalar_in_unit(E=150, lanes=64, dtype="float32"):
-    """A per-lane scalar (`T.alloc_var`) used inside a T.Parallel unit."""
-    P = (E + lanes - 1) // lanes * lanes
-
-    @T.prim_func
-    def main(
-        S: T.Tensor((P,), dtype),
-        Y: T.Tensor((P,), dtype),
-    ):
-        with T.Kernel(1):
-            s = T.alloc_shared((P,), dtype)
-            y = T.alloc_shared((P,), dtype)
-            T.copy(S, s)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    t = T.alloc_var(dtype)
-                    t = s[i]
-                    y[i] = t
-            T.copy(y, Y)
-
-    return main
-
-
-@pytest.mark.pto
-def test_per_lane_scalar_inside_a_unit_is_rejected():
-    """`T.alloc_var` has no promotion path here: a `local.var` access inside a
-    converting unit is rejected before Legalize sees it."""
-
-    _, error = _lower_capture(_k_per_lane_scalar_in_unit(), expect_error=True)
-    assert error is not None, "a per-lane scalar must be rejected"
-    assert "only UB (shared/shared.dyn) accesses are supported" in str(error), f"expected the scope diagnostic, got: {error}"
-
-
-# ---------------------------------------------------------------------------
-# Conditions that read a destination written by the same conditional
-# ---------------------------------------------------------------------------
-
-
-def _condition_snapshots(mod):
-    return _collect(
-        mod,
-        lambda n: isinstance(n, tvm.tirx.Bind) and n.var.name.startswith("cond_snapshot_"),
-    )
-
-
-def _mentions(expr, var):
-    """True when *var* occurs anywhere in *expr* (a nested Select included)."""
-    found = []
-    tvm.tirx.stmt_functor.post_order_visit(
-        tvm.tirx.Evaluate(expr),
-        lambda node: found.append(isinstance(node, tvm.tirx.Var) and node.same_as(var)),
-    )
-    return any(found)
-
-
-def _ordered_plan_nodes(mod):
-    """Return Bind/BufferStore nodes in their emitted statement order."""
-    ordered = []
-
-    def visit(stmt):
-        if isinstance(stmt, tvm.tirx.SeqStmt):
-            for child in stmt.seq:
-                visit(child)
-        elif isinstance(stmt, (tvm.tirx.For, tvm.tirx.SBlock)):
-            visit(stmt.body)
-        elif isinstance(stmt, tvm.tirx.SBlockRealize):
-            visit(stmt.block)
-        elif isinstance(stmt, tvm.tirx.AttrStmt):
-            visit(stmt.body)
-        elif isinstance(stmt, (tvm.tirx.Bind, tvm.tirx.BufferStore)):
-            ordered.append(stmt)
-
-    visit(_body_of(mod))
-    return ordered
-
-
-def _k_single_in_place(E=256, lanes=64):
-    @T.prim_func
-    def main(A: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32")):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if a[i] > T.float32(0.0):
-                        a[i] = T.float32(0.0)
-            T.copy(a, Y)
-
-    return main
-
-
-@pytest.mark.pto
-def test_single_in_place_write_does_not_need_a_condition_snapshot():
-    stages, error = _lower_capture(_k_single_in_place())
-    assert error is None, f"a single in-place write must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    assert not _if_then_elses(legalized)
-    assert not _condition_snapshots(legalized), "one final store cannot re-evaluate the condition after another write"
-    stores = _stores(legalized)
-    assert len(stores) == 1, f"expected one folded store, got {stores}"
-    assert isinstance(stores[0].value, tvm.tirx.Select)
-    assert "a" in _expr_loads(stores[0].value), "the missing side must keep the destination's old value"
-    assert "tl.vmi.vsel" in _vmi_call_names(stages["vectorize"])
-
-
-def _k_multi_in_place(E=256, lanes=64):
-    @T.prim_func
-    def main(
-        A: T.Tensor((E,), "float32"),
-        B: T.Tensor((E,), "float32"),
-        Y: T.Tensor((E,), "float32"),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            b = T.alloc_shared((E,), "float32")
-            y = T.alloc_shared((E,), "float32")
-            T.copy(A, a)
-            T.copy(B, b)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    b[i] = T.float32(7.0)
-                    if a[i] > T.float32(0.0):
-                        a[i] = T.float32(0.0)
-                        y[i] = T.float32(1.0)
-                    else:
-                        a[i] = T.float32(-1.0)
-                        y[i] = T.float32(2.0)
-            T.copy(y, Y)
-
-    return main
-
-
-@pytest.mark.pto
-def test_multi_in_place_writes_share_one_entry_condition_snapshot():
-    stages, error = _lower_capture(_k_multi_in_place())
-    assert error is None, f"multi in-place writes must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    snapshots = _condition_snapshots(legalized)
-    assert len(snapshots) == 1, f"expected one entry snapshot, got {snapshots}"
-    condition = snapshots[0].var
-    selects = _selects(legalized)
-    assert len(selects) == 2, f"both destinations need a value choice: {selects}"
-    for select in selects:
-        assert select.condition.same_as(condition), "every store must use the entry condition, not re-read A after a write"
-
-    ordered = _ordered_plan_nodes(legalized)
-    snapshot_index = next(i for i, node in enumerate(ordered) if isinstance(node, tvm.tirx.Bind) and node.var.same_as(condition))
-    assert snapshot_index > 0, "the condition snapshot must precede both stores"
-    assert all(
-        not isinstance(node, tvm.tirx.BufferStore) or not isinstance(node.value, tvm.tirx.Select) for node in ordered[:snapshot_index]
-    ), "no value-choice store may execute before the entry condition"
-
-
-def _k_one_sided_multi_in_place(E=256, lanes=64):
-    @T.prim_func
-    def main(
-        A: T.Tensor((E,), "float32"),
-        Y: T.Tensor((E,), "float32"),
-        Z: T.Tensor((E,), "float32"),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            z = T.alloc_shared((E,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if a[i] > T.float32(0.0):
-                        a[i] = T.float32(0.0)
-                        z[i] = T.float32(1.0)
-            T.copy(a, Y)
-            T.copy(z, Z)
-
-    return main
-
-
-@pytest.mark.pto
-def test_one_sided_multi_in_place_shares_one_entry_condition_snapshot():
-    """One arm that updates its own condition input twice still snapshots once.
-
-    The acceptance case "the condition reads A, the branch rewrites A and then
-    writes B" without an ``else``: both stores must reuse the entry condition,
-    and the missing side reads the destination back.
-    """
-    stages, error = _lower_capture(_k_one_sided_multi_in_place())
-    assert error is None, f"a one-sided in-place update pair must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    snapshots = _condition_snapshots(legalized)
-    assert len(snapshots) == 1, f"expected one entry snapshot, got {snapshots}"
-    condition = snapshots[0].var
-    selects = _selects(legalized)
-    assert len(selects) == 2, f"both destinations need a value choice: {selects}"
-    for select in selects:
-        assert select.condition.same_as(condition), "the second store must reuse the entry condition, not re-read A"
-        # A one-sided arm keeps the destination's old value on the false side.
-        assert isinstance(select.false_value, tvm.tirx.BufferLoad), "the false side of a one-sided value choice reads the destination back"
-
-
-def _k_nested_condition_after_write(E=256, lanes=64):
-    @T.prim_func
-    def main(
-        A: T.Tensor((E,), "float32"),
-        C: T.Tensor((E,), "float32"),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            b = T.alloc_shared((E,), "float32")
-            c = T.alloc_shared((E,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if a[i] > T.float32(0.0):
-                        b[i] = a[i] - T.float32(1.0)
-                        if b[i] > T.float32(0.0):
-                            b[i] = T.float32(0.0)
-                            c[i] = T.float32(1.0)
-            T.copy(c, C)
-
-    return main
-
-
-@pytest.mark.pto
-def test_nested_condition_snapshot_stays_after_the_preceding_write():
-    stages, error = _lower_capture(_k_nested_condition_after_write())
-    assert error is None, f"a nested in-place condition must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    snapshots = _condition_snapshots(legalized)
-    assert len(snapshots) == 1, f"only the inner condition needs a snapshot: {snapshots}"
-    ordered = _ordered_plan_nodes(legalized)
-    snapshot_index = next(
-        i for i, node in enumerate(ordered) if isinstance(node, tvm.tirx.Bind) and node.var.name.startswith("cond_snapshot_")
-    )
-    assert snapshot_index > 0
-    preceding = ordered[snapshot_index - 1]
-    assert isinstance(preceding, tvm.tirx.BufferStore)
-    assert preceding.buffer.name == "b", (
-        "the inner condition must be evaluated after B is written, not hoisted to the outer condition's entry"
-    )
-    tail = [node for node in ordered[snapshot_index + 1 :] if isinstance(node, tvm.tirx.BufferStore)]
-    assert tail, "the inner writes must follow the condition snapshot"
-    for node in tail:
-        # The inner writes consume the snapshot; an enclosing conditional wraps
-        # them again with its own condition, so the snapshot is not necessarily
-        # the outermost Select condition.
-        assert _mentions(node.value, snapshots[0].var), "every inner write must consume the entry condition snapshot"
-
-
-def _k_serial_condition(E=256, lanes=64):
-    @T.prim_func
-    def main(X: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32")):
-        with T.Kernel(1):
-            x = T.alloc_shared((E,), "float32")
-            y = T.alloc_shared((E,), "float32")
-            T.copy(X, x)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    for k in T.serial(3):  # noqa: B007 - the name is asserted below
-                        if x[i] > T.float32(0.0):
-                            x[i] = x[i] + T.float32(1.0)
-                            y[i] = x[i]
-            T.copy(y, Y)
-
-    return main
-
-
-@pytest.mark.pto
-def test_condition_snapshot_stays_inside_the_serial_shell():
-    stages, error = _lower_capture(_k_serial_condition())
-    assert error is None, f"a serial in-place condition must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    snapshots = _condition_snapshots(legalized)
-    assert snapshots, "the multiple writes need a condition snapshot"
-    shells = _collect(
-        legalized,
-        lambda n: isinstance(n, tvm.tirx.For) and n.kind == tvm.tirx.ForKind.SERIAL and n.loop_var.name == "k",
-    )
-    assert shells, "the source serial shell must survive"
-    for snapshot in snapshots:
-        contained = []
-        for shell in shells:
-            tvm.tirx.stmt_functor.post_order_visit(
-                shell.body,
-                lambda node, snap=snapshot, acc=contained: acc.append(node.same_as(snap)),
-            )
-        assert any(contained), "a serial condition must be evaluated inside every iteration"
-
-
-def _k_multi_without_condition_conflict(E=256, lanes=64):
-    @T.prim_func
-    def main(X: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32")):
-        with T.Kernel(1):
-            x = T.alloc_shared((E,), "float32")
-            a = T.alloc_shared((E,), "float32")
-            b = T.alloc_shared((E,), "float32")
-            T.copy(X, x)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if x[i] > T.float32(0.0):
-                        a[i] = T.float32(0.0)
-                        b[i] = T.float32(1.0)
-            T.copy(b, Y)
-
-    return main
-
-
-@pytest.mark.pto
-def test_multi_writes_with_unchanged_condition_input_add_no_snapshot():
-    stages, error = _lower_capture(_k_multi_without_condition_conflict())
-    assert error is None, f"an independent condition must lower, got: {error}"
-    assert not _condition_snapshots(stages["legalize"]), "two Selects over an unchanged input may share the original expression"
-
-
-# ---------------------------------------------------------------------------
-# Uniform boolean combinations: the scalar domain Verify admitted survives
-# ---------------------------------------------------------------------------
-
-_BOOL_COMBINE = {
-    "and": lambda p, q: (p > 0) & (q > 0),
-    "or": lambda p, q: (p > 0) | (q > 0),
-    "eq": lambda p, q: (p > 0) == (q > 0),
-    "not": lambda p, q: ~(p > 0),
-}
 
 
 def _k_uniform_bool_select(op, E=256, lanes=64):
     """A fully lane-uniform boolean condition selecting two int8 scalars."""
 
-    combine = _BOOL_COMBINE[op]
+    combine = {
+        "and": lambda p, q: (p > 0) & (q > 0),
+        "or": lambda p, q: (p > 0) | (q > 0),
+        "eq": lambda p, q: (p > 0) == (q > 0),
+        "not": lambda p, q: ~(p > 0),
+    }[op]
 
     @T.prim_func
     def main(
@@ -1598,7 +1262,7 @@ def test_uniform_boolean_combination_stays_scalar_in_the_unit(op):
     for mask_op in ("tl.vmi.vand", "tl.vmi.vor", "tl.vmi.vnot"):
         assert names.get(mask_op, 0) == 0, f"a fully lane-uniform combination must not lift to {mask_op}: {names}"
     assert names.get("tl.vmi.vmul", 0) == 0, f"the int8 scalar multiply must not become a vmul: {names}"
-    assert _selects(stages["vectorize"]), "the scalar Select must survive"
+    assert _collect(stages["vectorize"], lambda n: isinstance(n, tvm.tirx.Select)), "the scalar Select must survive"
 
 
 def _k_varying_bool_select(E=256, lanes=64):
@@ -1622,143 +1286,468 @@ def _k_varying_bool_select(E=256, lanes=64):
 
 @pytest.mark.pto
 def test_lane_varying_boolean_combination_still_uses_a_mask():
-    """The counterpart: a lane-varying `&` keeps the mask lowering."""
     stages, error = _lower_capture(_k_varying_bool_select())
     assert error is None, f"a lane-varying `&` must lower, got: {error}"
-
     names = _vmi_call_names(stages["vectorize"])
     assert names.get("tl.vmi.vand", 0) >= 1, f"the varying combine must use vand: {names}"
     assert names.get("tl.vmi.vsel", 0) >= 1, f"the varying Select must use vsel: {names}"
 
 
-# ---------------------------------------------------------------------------
-# Access predicates: absent or provably true only
-# ---------------------------------------------------------------------------
-
-
-def _k_plain_two_stores(E=256, lanes=64):
+def _k_mask_with_scalar_eq(E=256, lanes=64):
     @T.prim_func
-    def main(
-        P: T.int32,
-        A: T.Tensor((E,), "float32"),
-        Y: T.Tensor((E,), "float32"),
-    ):
+    def main(A: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32"), FLAG: T.bool):
         with T.Kernel(1):
             a = T.alloc_shared((E,), "float32")
             y = T.alloc_shared((E,), "float32")
             T.copy(A, a)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(E):
-                    a[i] = a[i] + T.float32(1.0)
-                    y[i] = a[i] * T.float32(2.0)
+                    y[i] = tvm.tirx.Select(
+                        tvm.tirx.EQ(a[i] > T.float32(0.0), FLAG),
+                        T.float32(1.0),
+                        T.float32(0.0),
+                    )
             T.copy(y, Y)
 
     return main
 
 
-def _with_store_predicate(func, factory):
-    """Attach `factory(func)` as the predicate of every BufferStore."""
+@pytest.mark.pto
+def test_mask_with_scalar_bool_equality_uses_the_truth_table():
+    stages, error = _lower_capture(_k_mask_with_scalar_eq())
+    assert error is None, f"a mask/scalar EQ must lower, got: {error}"
+    names = _vmi_call_names(stages["vectorize"])
+    assert names.get("tl.vmi.vand", 0) >= 1, f"the truth table needs vand: {names}"
+    assert names.get("tl.vmi.vsel", 0) >= 1, f"the Select must use vsel: {names}"
+
+
+def _k_scalar_bool_select(E=256, lanes=64):
+    @T.prim_func
+    def main(A: T.Tensor((E,), "float32"), B: T.Tensor((E,), "float32"), flag: T.bool, Y: T.Tensor((E,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), "float32")
+            b = T.alloc_shared((E,), "float32")
+            y = T.alloc_shared((E,), "float32")
+            T.copy(A, a)
+            T.copy(B, b)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    y[i] = tvm.tirx.Select(flag, a[i], b[i])
+            T.copy(y, Y)
+
+    return main
+
+
+@pytest.mark.pto
+def test_scalar_bool_expression_select_becomes_a_full_mask():
+    """A scalar bool used as a *value* condition still needs the mask helper."""
+    stages, error = _lower_capture(_k_scalar_bool_select())
+    assert error is None, f"a scalar bool Select must lower, got: {error}"
+    names = _vmi_call_names(stages["vectorize"])
+    assert names.get("tl.vmi.create_mask", 0) >= 2, f"the scalar bool needs its own create_mask: {names}"
+    assert "tl.vmi.vcmps" not in names, f"a scalar bool needs no vector compare carrier: {names}"
+    assert "tl.vmi.vsel" in names
+
+
+@pytest.mark.pto
+def test_conditional_offset_destination_keeps_its_masked_store():
+    E, lanes = 128, 64
+
+    @T.prim_func
+    def main(A: T.Tensor((E,), "int32"), Y: T.Tensor((E + 8,), "int32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), "int32")
+            y = T.alloc_shared((E + 8,), "int32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if a[i] > 0:
+                        y[i + 8] = a[i] + i
+            T.copy(y, Y)
+
+    stages, error = _lower_capture(main)
+    assert error is None, f"the offset conditional must lower, got: {error}"
+    stores = _vstores(stages["vectorize"])
+    assert len(stores) == 1
+    assert _vstore_destination(stores[0]) == "y"
+    _assert_no_read_back(stages["vectorize"], "y")
+
+
+@pytest.mark.pto
+def test_conditional_interleaved_destination_is_rejected():
+    E, lanes = 150, 128
+
+    @T.prim_func
+    def main(A: T.Tensor((E,), "float32"), Y: T.Tensor((2 * E,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), "float32")
+            y = T.alloc_shared((2 * E,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if a[i] > 0:
+                        y[2 * i] = a[i]
+            T.copy(y, Y)
+
+    _, error = _lower_capture(main, expect_error=True)
+    assert error is not None, "an interleaved conditional destination must be rejected"
+    assert "continuous" in str(error) or "cannot prove" in str(error), f"expected an address diagnostic, got: {error}"
+
+
+@pytest.mark.pto
+def test_2d_outer_vectorized_conditional_write_uses_a_branch_mask():
+    """The vectorized coordinate is selected by the layout, not by the syntax."""
+    E, F, lanes = 128, 4, 64
+
+    @T.prim_func
+    def main(A: T.Tensor((F, E), "int32"), C: T.Tensor((F, E), "int32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((F, E), "int32")
+            c = T.alloc_shared((F, E), "int32")
+            T.copy(A, a)
+            T.copy(A, c)
+            with T.SimdVF(lanes=lanes):
+                for i, j in T.Parallel(E, F):
+                    if a[j, i] > 0:
+                        c[j, i] = a[j, i] + i
+            T.copy(c, C)
+
+    stages, error = _lower_capture(main)
+    assert error is None, f"the 2D outer-vectorized conditional must lower, got: {error}"
+    stores = _vstores(stages["vectorize"])
+    assert len(stores) == 1
+    mask = _vstore_mask(stores[0])
+    assert not mask.same_as(_single_root_mask(stages["vectorize"], lanes))
+    _assert_no_read_back(stages["vectorize"], "c")
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics
+# ---------------------------------------------------------------------------
+
+
+def _attach_store_predicate(func, make_predicate):
+    """Attach `make_predicate()` as the predicate of every BufferStore."""
 
     def post(node):
         if isinstance(node, tvm.tirx.BufferStore):
-            return tvm.tirx.BufferStore(node.buffer, node.value, node.indices, factory(func))
+            return tvm.tirx.BufferStore(
+                node.buffer,
+                node.value,
+                node.indices,
+                make_predicate(),
+            )
         return None
 
     body = tvm.tirx.stmt_functor.ir_transform(func.body, None, post, ["tirx.BufferStore"])
     return func.with_body(body)
 
 
-@pytest.mark.pto
-def test_provably_true_store_predicate_is_admitted_and_cleared():
-    """A literal-true predicate limits nothing: Verify admits it, Legalize clears it."""
-    stages, error = _lower_capture(_with_store_predicate(_k_plain_two_stores(), lambda f: tvm.tirx.const(True, "bool")))
-    assert error is None, f"a provably-true predicate must be admitted, got: {error}"
-
-    legalized = stages["legalize"]
-    predicated = [node for node in _collect(legalized, lambda n: isinstance(n, tvm.tirx.BufferStore)) if node.predicate is not None]
-    assert not predicated, "Legalize must clear an admitted predicate before folding"
-
-
-@pytest.mark.pto
-def test_loop_range_true_store_predicate_is_admitted_and_cleared():
-    """`i < E` is provable from the unit's own range, not from a guess."""
-    state = {}
-
-    def pre(node):
-        if isinstance(node, tvm.tirx.For) and node.kind == tvm.tirx.ForKind.PARALLEL and "loop_var" not in state:
-            state["loop_var"] = node.loop_var
-        return None
-
-    func = _k_plain_two_stores()
-
-    def factory(f):
-        return tvm.tirx.LT(state["loop_var"], tvm.tirx.IntImm("int32", 256))
+def _attach_unit_load_predicate(func, make_predicate):
+    """Attach a predicate to every shared-scope BufferLoad (unit included)."""
 
     def post(node):
-        if isinstance(node, tvm.tirx.BufferStore):
-            return tvm.tirx.BufferStore(node.buffer, node.value, node.indices, factory(func))
+        if isinstance(node, tvm.tirx.BufferLoad) and node.buffer.scope() in ("shared", "shared.dyn"):
+            return tvm.tirx.BufferLoad(
+                node.buffer,
+                node.indices,
+                predicate=make_predicate(),
+            )
         return None
 
-    body = tvm.tirx.stmt_functor.ir_transform(func.body, pre, post, ["tirx.For", "tirx.BufferStore"])
-    stages, error = _lower_capture(func.with_body(body))
-    assert error is None, f"a range-provable predicate must be admitted, got: {error}"
-    predicated = [
-        node for node in _collect(stages["legalize"], lambda n: isinstance(n, tvm.tirx.BufferStore)) if node.predicate is not None
-    ]
-    assert not predicated, "Legalize must clear a range-provable predicate"
+    body = tvm.tirx.stmt_functor.ir_transform(func.body, None, post, ["tirx.BufferLoad"])
+    return func.with_body(body)
+
+
+def _attach_region_level_load_predicate(func, make_predicate):
+    """Append an Evaluate(load) with a predicate beside the unit."""
+
+    state = {}
+
+    def post(node):
+        if isinstance(node, tvm.tirx.BufferLoad) and node.buffer.scope() in ("shared", "shared.dyn"):
+            state.setdefault("buffer", node.buffer)
+        if isinstance(node, tvm.tirx.SBlock) and node.name_hint == "SIMD_VF":
+            buffer = state["buffer"]
+            stmt = tvm.tirx.Evaluate(
+                tvm.tirx.BufferLoad(
+                    buffer,
+                    [tvm.tirx.IntImm("int32", 0)],
+                    predicate=make_predicate(),
+                )
+            )
+            body = node.body
+            new_body = tvm.tirx.SeqStmt(list(body.seq) + [stmt]) if isinstance(body, tvm.tirx.SeqStmt) else tvm.tirx.SeqStmt([body, stmt])
+            return tvm.tirx.SBlock(
+                node.iter_vars,
+                node.reads,
+                node.writes,
+                node.name_hint,
+                new_body,
+                init=node.init,
+                alloc_buffers=node.alloc_buffers,
+                match_buffers=node.match_buffers,
+                annotations=node.annotations,
+            )
+        return None
+
+    body = tvm.tirx.stmt_functor.ir_transform(func.body, None, post, ["tirx.BufferLoad", "tirx.SBlock"])
+    return func.with_body(body)
+
+
+def _attach_region_level_store_predicate(func, make_predicate):
+    """Append a predicated store beside the unit in the SIMD_VF region."""
+
+    state = {}
+
+    def post(node):
+        if isinstance(node, tvm.tirx.BufferStore) and node.buffer.scope() in ("shared", "shared.dyn"):
+            state.setdefault("buffer", node.buffer)
+        if isinstance(node, tvm.tirx.SBlock) and node.name_hint == "SIMD_VF":
+            stmt = tvm.tirx.BufferStore(
+                state["buffer"],
+                tvm.tirx.const(0, state["buffer"].dtype),
+                [tvm.tirx.IntImm("int32", 0)],
+                make_predicate(),
+            )
+            body = node.body
+            new_body = tvm.tirx.SeqStmt(list(body.seq) + [stmt]) if isinstance(body, tvm.tirx.SeqStmt) else tvm.tirx.SeqStmt([body, stmt])
+            return tvm.tirx.SBlock(
+                node.iter_vars,
+                node.reads,
+                node.writes,
+                node.name_hint,
+                new_body,
+                init=node.init,
+                alloc_buffers=node.alloc_buffers,
+                match_buffers=node.match_buffers,
+                annotations=node.annotations,
+            )
+        return None
+
+    body = tvm.tirx.stmt_functor.ir_transform(func.body, None, post, ["tirx.BufferStore", "tirx.SBlock"])
+    return func.with_body(body)
 
 
 @pytest.mark.pto
-def test_false_store_predicate_is_rejected():
-    _, error = _lower_capture(
-        _with_store_predicate(_k_plain_two_stores(), lambda f: tvm.tirx.const(False, "bool")),
-        expect_error=True,
-    )
-    assert error is not None, "a false predicate must be rejected"
-    assert "not provably true" in str(error), f"unexpected diagnostic: {error}"
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        lambda: tvm.tirx.const(True, "bool"),
+        lambda: tvm.tirx.const(False, "bool"),
+        lambda: tvm.tirx.GT(tvm.tirx.Var("runtime_flag", "int32"), tvm.tirx.IntImm("int32", 0)),
+    ],
+    ids=["true", "false", "runtime"],
+)
+def test_unit_store_predicate_is_rejected_on_field_presence(predicate):
+    func = _attach_store_predicate(_k_then_only(), predicate)
+    _, error = _lower_capture(func, expect_error=True)
+    assert error is not None, "any explicit access predicate must be rejected"
+    assert "explicit access predicate" in str(error), f"unexpected diagnostic: {error}"
 
 
 @pytest.mark.pto
-def test_runtime_store_predicate_is_rejected():
-    _, error = _lower_capture(
-        _with_store_predicate(_k_plain_two_stores(), lambda f: f.params[0] > tvm.tirx.IntImm("int32", 0)),
-        expect_error=True,
-    )
-    assert error is not None, "a runtime predicate must be rejected"
-    assert "not provably true" in str(error), f"unexpected diagnostic: {error}"
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        lambda: tvm.tirx.const(True, "bool"),
+        lambda: tvm.tirx.const(False, "bool"),
+        lambda: tvm.tirx.GT(tvm.tirx.Var("runtime_flag", "int32"), tvm.tirx.IntImm("int32", 0)),
+    ],
+    ids=["true", "false", "runtime"],
+)
+def test_region_level_load_predicate_is_rejected_on_field_presence(predicate):
+    func = _attach_region_level_load_predicate(_k_unconditional(), predicate)
+    _, error = _lower_capture(func, expect_error=True)
+    assert error is not None, "any explicit access predicate must be rejected"
+    assert "explicit access predicate" in str(error), f"unexpected diagnostic: {error}"
 
 
 @pytest.mark.pto
-def test_predicate_with_an_undefined_variable_is_rejected():
-    """The reference check must run on the original expression.
+def test_region_level_store_predicate_is_rejected_on_field_presence():
+    func = _attach_region_level_store_predicate(_k_unconditional(), lambda: tvm.tirx.const(True, "bool"))
+    _, error = _lower_capture(func, expect_error=True)
+    assert error is not None, "a store outside the unit must still reject an explicit predicate"
+    assert "explicit access predicate" in str(error), f"unexpected diagnostic: {error}"
 
-    Simplifying first would fold `True | ghost` to True and hide the undefined
-    variable.
+
+@pytest.mark.pto
+def test_nested_unit_load_predicate_is_rejected_even_when_range_true():
+    """A predicate inside the unit's condition/RHS is rejected on presence.
+
+    ``i < E`` holds for every unit iteration; the field is still rejected
+    because the vectorizer has no predicate lowering. The rule covers nested
+    reads (here the If condition's load), not only stores.
     """
-    ghost = tvm.tirx.Var("ghost_flag", "bool")
 
-    def factory(f):
-        return tvm.tirx.Or(tvm.tirx.const(True, "bool"), ghost)
+    base = _k_then_only()
+    unit_vars = []
 
-    _, error = _lower_capture(_with_store_predicate(_k_plain_two_stores(), factory), expect_error=True)
-    assert error is not None, "an undefined variable in a predicate must be rejected"
-    # AdmitPredicates now owns the reference check, so the diagnostic names the
-    # region scope rather than the unit's own "never defined" wording.
-    assert "not defined in the lexical scope" in str(error), f"unexpected diagnostic: {error}"
+    def collect_unit_var(node):
+        if isinstance(node, tvm.tirx.For) and node.kind == tvm.tirx.ForKind.PARALLEL:
+            unit_vars.append(node.loop_var)
+
+    tvm.tirx.stmt_functor.post_order_visit(base.body, collect_unit_var)
+    assert len(unit_vars) == 1, "the range predicate must reference the actual unit IV"
+
+    def make_predicate():
+        return tvm.tirx.LT(unit_vars[0], tvm.tirx.IntImm("int32", 256))
+
+    func = _attach_unit_load_predicate(base, make_predicate)
+    _, error = _lower_capture(func, expect_error=True)
+    assert error is not None, "a range-true load predicate must still be rejected"
+    assert "explicit access predicate" in str(error), f"unexpected diagnostic: {error}"
 
 
-# ---------------------------------------------------------------------------
-# Handle-Bind views: rejected, not resolved
-# ---------------------------------------------------------------------------
+@pytest.mark.pto
+def test_lane_uniform_store_is_rejected():
+    E, lanes = 128, 128
+
+    @T.prim_func
+    def main(A: T.Tensor((E,), "float32"), B: T.Tensor((E,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), "float32")
+            b = T.alloc_shared((E,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    if i < E // 2:
+                        b[0] = a[i]
+            T.copy(b, B)
+
+    _, error = _lower_capture(main, expect_error=True)
+    assert error is not None, "a lane-uniform store must stay rejected at this stage"
+    assert "lane-uniform" in str(error), f"expected the lane-uniform rejection, got: {error}"
+
+
+@pytest.mark.pto
+def test_while_inside_parallel_is_rejected():
+    E, lanes = 128, 64
+
+    @T.prim_func
+    def main(A: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((E,), "float32")
+            y = T.alloc_shared((E,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    while a[i] > T.float32(0.0):
+                        y[i] = T.float32(1.0)
+            T.copy(y, Y)
+
+    _, error = _lower_capture(main, expect_error=True)
+    assert error is not None
+    assert "while loops inside T.Parallel" in str(error), f"unexpected diagnostic: {error}"
+
+
+def _unsupported_control_flow(kind):
+    if kind == "pipelined":
+
+        @T.prim_func
+        def main(A: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32")):
+            with T.Kernel(1):
+                a = T.alloc_shared((128,), "float32")
+                y = T.alloc_shared((128,), "float32")
+                T.copy(A, a)
+                with T.SimdVF(lanes=64):
+                    for i in T.Parallel(128):
+                        for k in T.Pipelined(4, num_stages=2):
+                            y[i] = a[i] + T.float32(k)
+                T.copy(y, Y)
+
+        return main
+    if kind == "break":
+
+        @T.prim_func
+        def main(A: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32")):
+            with T.Kernel(1):
+                a = T.alloc_shared((128,), "float32")
+                y = T.alloc_shared((128,), "float32")
+                T.copy(A, a)
+                with T.SimdVF(lanes=64):
+                    for i in T.Parallel(128):
+                        for k in T.serial(4):
+                            if a[i] > T.float32(0):
+                                break
+                            y[i] = a[i] + T.float32(k)
+                T.copy(y, Y)
+
+        return main
+    if kind == "continue":
+
+        @T.prim_func
+        def main(A: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32")):
+            with T.Kernel(1):
+                a = T.alloc_shared((128,), "float32")
+                y = T.alloc_shared((128,), "float32")
+                T.copy(A, a)
+                with T.SimdVF(lanes=64):
+                    for i in T.Parallel(128):
+                        for k in T.serial(4):
+                            if a[i] > T.float32(0):
+                                continue
+                            y[i] = a[i] + T.float32(k)
+                T.copy(y, Y)
+
+        return main
+    if kind == "lazy_call":
+
+        @T.prim_func
+        def main(A: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32")):
+            with T.Kernel(1):
+                a = T.alloc_shared((128,), "float32")
+                y = T.alloc_shared((128,), "float32")
+                T.copy(A, a)
+                with T.SimdVF(lanes=64):
+                    for i in T.Parallel(128):
+                        y[i] = T.if_then_else(a[i] > T.float32(0), a[i], -a[i])
+                T.copy(y, Y)
+
+        return main
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize(
+    "kind, diagnostic",
+    [
+        ("pipelined", "Pipelined loop cannot be nested inside a parallel loop"),
+        ("break", "unsupported Call `tirx.break_loop`"),
+        ("continue", "unsupported Call `tirx.continue_loop`"),
+        ("lazy_call", "unsupported Call `tirx.if_then_else`"),
+    ],
+)
+def test_unsupported_control_flow_is_rejected(kind, diagnostic):
+    _, error = _lower_capture(_unsupported_control_flow(kind), expect_error=True)
+    assert error is not None, f"{kind} must be rejected"
+    assert diagnostic in str(error), str(error)
+
+
+@pytest.mark.pto
+def test_per_lane_scalar_inside_a_unit_is_rejected():
+    E, lanes = 150, 64
+
+    @T.prim_func
+    def main(S: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32")):
+        with T.Kernel(1):
+            s = T.alloc_shared((E,), "float32")
+            y = T.alloc_shared((E,), "float32")
+            T.copy(S, s)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(E):
+                    t = T.alloc_var("float32")
+                    t = s[i]
+                    y[i] = t
+            T.copy(y, Y)
+
+    _, error = _lower_capture(main, expect_error=True)
+    assert error is not None, "a per-lane scalar must be rejected"
+    assert "only UB (shared/shared.dyn) accesses are supported" in str(error), f"expected the scope diagnostic, got: {error}"
 
 
 def _view_over_bound_pointer(func, tag="alias"):
-    """Rewrite one unit store to write through a view of a Bind-produced pointer.
+    """Write one unit store through a view of a Bind-produced pointer."""
 
-    Emits the shape `q = A.data; DeclBuffer(view, data=q)` the alias admission
-    used to accept. The Bind is spliced into the enclosing SeqStmt so it
-    dominates the rewritten store.
-    """
     state = {}
 
     def post(node):
@@ -1783,752 +1772,102 @@ def _view_over_bound_pointer(func, tag="alias"):
 
 @pytest.mark.pto
 def test_buffer_view_over_a_bound_data_pointer_is_rejected():
-    """A view the lane analysis cannot follow is refused at Verify.
-
-    Ordering cannot repair an access that should never be admitted: the pointer
-    may be external, a reinterpret cast, or a laundered copy, so its storage is
-    unknown rather than aliased.
-    """
-    _, error = _lower_capture(_view_over_bound_pointer(_k_plain_two_stores()), expect_error=True)
-    assert error is not None, "a view over a Bind-produced pointer must be rejected"
+    _, error = _lower_capture(_view_over_bound_pointer(_k_unconditional()), expect_error=True)
+    assert error is not None
     assert "bound by a handle Bind" in str(error), f"unexpected diagnostic: {error}"
 
 
-def _k_uniform_bool_nodes(op, E=256, lanes=64):
-    """The node spellings (`And`/`Or`/`Not`) rather than the `bitwise_*` calls."""
+@contextmanager
+def _invalid_shell_header_hook(case):
+    """Inject a bad header at Verify so earlier simplification cannot erase it."""
 
-    combine = {
-        "and": lambda p, q: tvm.tirx.And(p > 0, q > 0),
-        "or": lambda p, q: tvm.tirx.Or(p > 0, q > 0),
-        "not": lambda p, q: tvm.tirx.Not(p > 0),
-        "ne": lambda p, q: tvm.tirx.NE(p > 0, q > 0),
-    }[op]
+    original = ascend_transform.VerifyParallelToPTO
 
-    @T.prim_func
-    def main(
-        P: T.int32,
-        Q: T.int32,
-        M: T.int8,
-        N: T.int8,
-        A: T.Tensor((E,), "int8"),
-        Y: T.Tensor((E,), "int8"),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "int8")
-            y = T.alloc_shared((E,), "int8")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    c = tvm.tirx.Select(combine(P, Q), M, N)
-                    y[i] = a[i] + c * c
-            T.copy(y, Y)
+    def factory():
+        real = original()
 
-    return main
+        def run(mod):
+            # Use a defined scalar parameter for the non-constant step case.
+            functions = {name: func for name, func in mod.functions.items()}
+            runtime_step = tvm.tirx.Var("runtime_step", "int32")
+            if case == "runtime_step":
+                functions = {
+                    name: tvm.tirx.PrimFunc(list(func.params) + [runtime_step], func.body, func.ret_type, func.buffer_map, func.attrs)
+                    for name, func in functions.items()
+                }
+                mod = tvm.IRModule(functions, mod.attrs)
+            unit = _collect(mod, lambda n: isinstance(n, tvm.tirx.For) and n.kind == tvm.tirx.ForKind.PARALLEL)[0]
 
-
-@pytest.mark.pto
-@pytest.mark.parametrize("op", ["and", "or", "not", "ne"])
-def test_uniform_bool_node_spellings_stay_scalar(op):
-    """`And`/`Or`/`Not`/`NE` nodes take the same scalar path as `bitwise_*`."""
-    stages, error = _lower_capture(_k_uniform_bool_nodes(op))
-    assert error is None, f"a fully lane-uniform `{op}` node must lower, got: {error}"
-
-    names = _vmi_call_names(stages["vectorize"])
-    assert names.get("tl.vmi.vsel", 0) == 0, f"scalar Select must not become vsel: {names}"
-    for mask_op in ("tl.vmi.vand", "tl.vmi.vor", "tl.vmi.vnot", "tl.vmi.vcmp"):
-        assert names.get(mask_op, 0) == 0, f"`{op}` must not lift to {mask_op}: {names}"
-    assert names.get("tl.vmi.vmul", 0) == 0, f"int8 multiply must not become vmul: {names}"
-
-
-def _k_mask_with_scalar_eq(E=256, lanes=64):
-    """A bool EQ/NE between a lane mask and a scalar bool keeps the truth table."""
-
-    @T.prim_func
-    def main(A: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32"), FLAG: T.bool):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            y = T.alloc_shared((E,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    y[i] = tvm.tirx.Select(
-                        tvm.tirx.EQ(a[i] > T.float32(0.0), FLAG),
-                        T.float32(1.0),
-                        T.float32(0.0),
+            def post(node):
+                if isinstance(node, tvm.tirx.For) and node.loop_var.name == "_k":
+                    minimum, extent, step = node.min, node.extent, node.step
+                    local_bound = None
+                    if case == "negative_extent":
+                        extent = tvm.tirx.IntImm("int32", -1)
+                    elif case == "lane_extent":
+                        extent = unit.loop_var
+                    elif case == "lane_minimum":
+                        minimum = unit.loop_var
+                    elif case == "buffer_extent":
+                        loads = _collect(mod, lambda n: isinstance(n, tvm.tirx.BufferLoad))
+                        source = next(load.buffer for load in loads if load.buffer.scope() in ("shared", "shared.dyn"))
+                        extent = tvm.tirx.Cast("int32", tvm.tirx.BufferLoad(source, [0]))
+                    elif case == "unit_bind_extent":
+                        local_bound = tvm.tirx.Var("local_bound", "int32")
+                        extent = local_bound
+                    else:
+                        step = {"zero_step": 0, "negative_step": -1, "runtime_step": runtime_step}[case]
+                    shell = tvm.tirx.For(
+                        node.loop_var,
+                        minimum,
+                        extent,
+                        node.kind,
+                        node.body,
+                        node.thread_binding,
+                        node.annotations,
+                        step=step,
                     )
-            T.copy(y, Y)
+                    if local_bound is not None:
+                        return tvm.tirx.SeqStmt([tvm.tirx.Bind(local_bound, node.extent), shell])
+                    return shell
+                return None
 
-    return main
+            functions = {
+                name: func.with_body(tvm.tirx.stmt_functor.ir_transform(func.body, None, post)) for name, func in mod.functions.items()
+            }
+            return real(tvm.IRModule(functions, mod.attrs))
 
+        return run
 
-@pytest.mark.pto
-def test_mask_with_scalar_bool_equality_uses_the_truth_table():
-    """A mask-vs-scalar EQ cannot be a vcmp: the VMI element set has no bool."""
-    stages, error = _lower_capture(_k_mask_with_scalar_eq())
-    assert error is None, f"a mask/scalar EQ must lower, got: {error}"
-
-    names = _vmi_call_names(stages["vectorize"])
-    assert names.get("tl.vmi.vand", 0) >= 1, f"the truth table needs vand: {names}"
-    assert names.get("tl.vmi.vsel", 0) >= 1, f"the Select must use vsel: {names}"
-
-
-def _k_serial_outside_unit(E=256, lanes=64, iters=8):
-    @T.prim_func
-    def main(A: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32")):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            y = T.alloc_shared((E,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for _j in T.serial(iters):
-                    for i in T.Parallel(E):
-                        y[i] = a[i] + T.float32(1.0)
-            T.copy(y, Y)
-
-    return main
+    ascend_transform.VerifyParallelToPTO = factory
+    try:
+        yield
+    finally:
+        ascend_transform.VerifyParallelToPTO = original
 
 
 @pytest.mark.pto
-def test_outer_serial_range_makes_a_unit_predicate_provable():
-    """`j < iters` rests on the enclosing serial range, not on the unit.
-
-    Verify and Legalize must carry the same lexical facts, or a predicate the
-    normaliser would clear is rejected before it ever gets there.
-    """
-    state = {}
-
-    def pre(node):
-        if isinstance(node, tvm.tirx.For) and node.kind == tvm.tirx.ForKind.SERIAL and "serial_var" not in state:
-            state["serial_var"] = node.loop_var
-        return None
-
-    def post(node):
-        if isinstance(node, tvm.tirx.BufferStore) and "serial_var" in state:
-            return tvm.tirx.BufferStore(
-                node.buffer,
-                node.value,
-                node.indices,
-                state["serial_var"] < tvm.tirx.IntImm("int32", 8),
-            )
-        return None
-
-    func = _k_serial_outside_unit()
-    body = tvm.tirx.stmt_functor.ir_transform(func.body, pre, post, ["tirx.For", "tirx.BufferStore"])
-    stages, error = _lower_capture(func.with_body(body))
-    assert error is None, f"an outer-range predicate must be admitted, got: {error}"
-    predicated = [
-        node for node in _collect(stages["legalize"], lambda n: isinstance(n, tvm.tirx.BufferStore)) if node.predicate is not None
-    ]
-    assert not predicated, "Legalize must clear the outer-range predicate"
-
-
-def _append_region_level_access(func, kind, make_predicate):
-    """Append one region-level access (a load or a store) inside SIMD_VF.
-
-    A region-level access sits beside the Parallel unit, so its predicate goes
-    through the same admission as a unit access -- but not through the unit
-    visitor, which is why it used to escape the reference check.
-    """
-    state = {}
-
-    def post(node):
-        if isinstance(node, tvm.tirx.BufferStore) and node.buffer.scope() in ("shared", "shared.dyn"):
-            state.setdefault("store_buffer", node.buffer)
-        if isinstance(node, tvm.tirx.BufferLoad) and node.buffer.scope() in ("shared", "shared.dyn"):
-            state.setdefault("load_buffer", node.buffer)
-        if isinstance(node, tvm.tirx.SBlock) and node.name_hint == "SIMD_VF":
-            load_buf = state["load_buffer"]
-            store_buf = state["store_buffer"]
-            predicate = make_predicate()
-            if kind == "load":
-                stmt = tvm.tirx.Evaluate(tvm.tirx.BufferLoad(load_buf, [tvm.tirx.IntImm("int32", 0)], predicate=predicate))
-            else:
-                value = tvm.tirx.BufferLoad(load_buf, [tvm.tirx.IntImm("int32", 0)])
-                stmt = tvm.tirx.BufferStore(
-                    store_buf,
-                    value,
-                    [tvm.tirx.IntImm("int32", 0)],
-                    predicate=predicate,
-                )
-            body = node.body
-            new_body = tvm.tirx.SeqStmt(list(body.seq) + [stmt]) if isinstance(body, tvm.tirx.SeqStmt) else tvm.tirx.SeqStmt([body, stmt])
-            return tvm.tirx.SBlock(
-                node.iter_vars,
-                node.reads,
-                node.writes,
-                node.name_hint,
-                new_body,
-                init=node.init,
-                alloc_buffers=node.alloc_buffers,
-                match_buffers=node.match_buffers,
-                annotations=node.annotations,
-            )
-        return None
-
-    body = tvm.tirx.stmt_functor.ir_transform(func.body, None, post, ["tirx.BufferStore", "tirx.BufferLoad", "tirx.SBlock"])
-    return func.with_body(body)
+@pytest.mark.parametrize(
+    "case, diagnostic",
+    [
+        ("negative_extent", "negative extent"),
+        ("zero_step", "positive constant step"),
+        ("negative_step", "positive constant step"),
+        ("runtime_step", "positive constant step"),
+        ("lane_extent", "shell bounds must not reference"),
+        ("lane_minimum", "shell bounds must not reference"),
+        ("buffer_extent", "shell bounds must not reference"),
+        ("unit_bind_extent", "shell bounds must not reference"),
+    ],
+)
+def test_invalid_serial_shell_header_is_rejected(case, diagnostic):
+    with _invalid_shell_header_hook(case):
+        _, error = _lower_capture(_k_serial_inside_if(), expect_error=True)
+    assert error is not None, f"{case} must be rejected"
+    assert "[VerifyParallelToPTO] loop structure" in str(error), str(error)
+    assert diagnostic in str(error), str(error)
 
 
 @pytest.mark.pto
-def test_region_level_load_predicate_with_undefined_variable_is_rejected():
-    """The predicate reference check must run before the truth proof.
-
-    `True | ghost` folds to True, so a proof-first order (or a walk that only
-    covers stores) accepts the load and Legalize then deletes the field together
-    with the undefined variable.
-    """
-    ghost = tvm.tirx.Var("ghost_flag", "bool")
-    func = _append_region_level_access(
-        _k_plain_two_stores(),
-        "load",
-        lambda: tvm.tirx.Or(tvm.tirx.const(True, "bool"), ghost),
-    )
-    _, error = _lower_capture(func, expect_error=True)
-    assert error is not None, "an undefined variable in a load predicate must be rejected"
-    assert "not defined in the lexical scope" in str(error), f"unexpected diagnostic: {error}"
-
-
-@pytest.mark.pto
-def test_region_level_false_load_predicate_is_rejected():
-    func = _append_region_level_access(_k_plain_two_stores(), "load", lambda: tvm.tirx.const(False, "bool"))
-    _, error = _lower_capture(func, expect_error=True)
-    assert error is not None, "a false load predicate must be rejected"
-    assert "not provably true" in str(error), f"unexpected diagnostic: {error}"
-
-
-@pytest.mark.pto
-def test_region_level_true_load_predicate_is_admitted_and_cleared():
-    func = _append_region_level_access(_k_plain_two_stores(), "load", lambda: tvm.tirx.const(True, "bool"))
-    stages, error = _lower_capture(func)
-    assert error is None, f"a provably-true load predicate must be admitted, got: {error}"
-    predicated = [node for node in _collect(stages["legalize"], lambda n: isinstance(n, tvm.tirx.BufferLoad)) if node.predicate is not None]
-    assert not predicated, "Legalize must clear the admitted load predicate"
-
-
-def _k_region_level_bind(E=256, lanes=64):
-    @T.prim_func
-    def main(A: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32")):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            y = T.alloc_shared((E,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                # The Bind is the point of this kernel: the predicate that
-                # consumes it is injected below.
-                flag = T.float32(1.0) > T.float32(0.0)  # noqa: F841
-                for i in T.Parallel(E):
-                    y[i] = a[i] + T.float32(1.0)
-                y[0] = a[0] + T.float32(2.0)
-            T.copy(y, Y)
-
-    return main
-
-
-@pytest.mark.pto
-def test_region_level_bind_makes_a_predicate_provable():
-    """A region-level scalar Bind is a fact for the predicate walk."""
-    state = {}
-
-    def post(node):
-        if isinstance(node, tvm.tirx.Bind) and node.value.dtype == tvm.DataType("bool"):
-            state.setdefault("flag", node.var)
-        if isinstance(node, tvm.tirx.BufferStore) and node.buffer.scope() in ("shared", "shared.dyn") and "flag" in state and node.indices:
-            return None
-        return None
-
-    def post_store(node):
-        if (
-            isinstance(node, tvm.tirx.BufferStore)
-            and node.buffer.scope() in ("shared", "shared.dyn")
-            and "flag" in state
-            and isinstance(node.indices[0], tvm.tirx.IntImm)
-        ):
-            return tvm.tirx.BufferStore(node.buffer, node.value, node.indices, predicate=state["flag"])
-        return None
-
-    func = _k_region_level_bind()
-    body = tvm.tirx.stmt_functor.ir_transform(func.body, None, post, ["tirx.Bind"])
-    func = func.with_body(body)
-    body = tvm.tirx.stmt_functor.ir_transform(func.body, None, post_store, ["tirx.BufferStore"])
-    stages, error = _lower_capture(func.with_body(body))
-    assert error is None, f"a Bind-backed predicate must be admitted, got: {error}"
-    predicated = [
-        node for node in _collect(stages["legalize"], lambda n: isinstance(n, tvm.tirx.BufferStore)) if node.predicate is not None
-    ]
-    assert not predicated, "Legalize must clear a Bind-backed predicate"
-
-
-# ---------------------------------------------------------------------------
-# Parameter alias contract: two parameters are independent only under an
-# explicit no-alias promise, and a non-restrict parameter cancels it.
-# ---------------------------------------------------------------------------
-
-
-def _k_two_shared_params(E=256, lanes=64):
-    """Condition reads one UB buffer, two stores write another."""
-
-    @T.prim_func
-    def main(A: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32")):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            y = T.alloc_shared((E,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if a[i] > T.float32(0.0):
-                        y[i] = T.float32(0.0)
-                        y[i] = T.float32(1.0)
-            T.copy(y, Y)
-
-    return main
-
-
-def _as_shared_params(func, names=("a", "y"), extent=256):
-    """Turn two UB allocations into shared-scope parameters.
-
-    The frontend cannot declare a shared-scope parameter, so the two buffers a
-    conditional reads and writes are hoisted into the ABI: now the caller may
-    pass the same storage twice, and the pass must not assume independence.
-    """
-    f32 = tvm.DataType("float32")
-    old = {}
-    new = {}
-    handles = {}
-
-    def collect(node):
-        if isinstance(node, tvm.tirx.SBlock):
-            for buffer in node.alloc_buffers:
-                if buffer.name in names:
-                    old[buffer.name] = buffer
-
-    tvm.tirx.stmt_functor.post_order_visit(func.body, collect)
-    for name in names:
-        if name not in old:
-            raise AssertionError(f"buffer `{name}` not found among the allocations")
-        var = tvm.tirx.Var(
-            name + "_param",
-            tvm.ir.PointerType(tvm.ir.PrimType(f32), "shared.dyn"),
-        )
-        handles[name] = var
-        # A shared-scope parameter has no allocation base to infer from, so the
-        # ABI must state the alignment the masked vstore needs.
-        new[name] = tvm.tirx.decl_buffer((extent,), "float32", data=var, scope="shared.dyn", data_alignment=64)
-
-    def post(node):
-        if isinstance(node, tvm.tirx.SBlock):
-            kept = [b for b in node.alloc_buffers if b.name not in names]
-            return tvm.tirx.SBlock(
-                node.iter_vars,
-                node.reads,
-                node.writes,
-                node.name_hint,
-                node.body,
-                init=node.init,
-                alloc_buffers=kept,
-                match_buffers=node.match_buffers,
-                annotations=node.annotations,
-            )
-        if isinstance(node, tvm.tirx.BufferStore) and node.buffer.name in names:
-            return tvm.tirx.BufferStore(new[node.buffer.name], node.value, node.indices, node.predicate)
-        if isinstance(node, tvm.tirx.BufferLoad) and node.buffer.name in names:
-            return tvm.tirx.BufferLoad(new[node.buffer.name], node.indices, node.predicate)
-        return None
-
-    body = tvm.tirx.stmt_functor.ir_transform(
-        func.body,
-        None,
-        post,
-        ["tirx.SBlock", "tirx.BufferStore", "tirx.BufferLoad"],
-    )
-    buffer_map = {k: v for k, v in func.buffer_map.items()}
-    params = list(func.params)
-    for name in names:
-        params.append(handles[name])
-        buffer_map[handles[name]] = new[name]
-    return tvm.tirx.PrimFunc(params, body, func.ret_type, buffer_map, func.attrs)
-
-
-def _assert_noalias(func):
-    return func.with_attr("tirx.noalias", tvm.tirx.IntImm("int32", 1))
-
-
-def _assert_non_restrict(func, name="a_param"):
-    var = next(v for v in func.params if v.name == name)
-    return func.with_attr("tl.non_restrict_params", [var])
-
-
-def _snapshot_count(func):
-    """Count entry snapshots in the Legalize output of a shared-parameter kernel.
-
-    A shared-scope parameter has no UB allocation root, so the later codegen
-    legality pass cannot prove its masked-store alignment and the full pipeline
-    stops there. The alias contract itself is decided by Legalize -- its conflict
-    test drives the snapshot -- and that stage is captured before the failure, so
-    the capture is read with `expect_error=True` and only the Legalize module is
-    inspected.
-    """
-    stages, error = _lower_capture(func, expect_error=True)
-    legalized = stages.get("legalize")
-    assert legalized is not None, f"Legalize did not run: {error}"
-    return len(_condition_snapshots(legalized))
-
-
-@pytest.mark.pto
-def test_distinct_params_without_a_noalias_promise_keep_the_snapshot():
-    """No `tirx.noalias` at this stage: the caller may pass one storage twice."""
-    assert _snapshot_count(_as_shared_params(_k_two_shared_params())) == 1
-
-
-@pytest.mark.pto
-def test_distinct_params_under_a_noalias_promise_skip_the_snapshot():
-    """An explicit no-alias promise makes two parameters independent."""
-    func = _assert_noalias(_as_shared_params(_k_two_shared_params()))
-    assert _snapshot_count(func) == 0
-
-
-@pytest.mark.pto
-def test_non_restrict_param_cancels_the_noalias_promise():
-    """`tl.non_restrict_params` says the pointer may alias after all."""
-    func = _assert_non_restrict(_assert_noalias(_as_shared_params(_k_two_shared_params())))
-    assert _snapshot_count(func) == 1
-
-
-def _k_region_store_in_serial(E=256, lanes=64, iters=8):
-    """A store beside the unit, inside the enclosing serial loop."""
-
-    @T.prim_func
-    def main(A: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32")):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            y = T.alloc_shared((E,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for _j in T.serial(iters):
-                    for i in T.Parallel(E):
-                        y[i] = a[i] + T.float32(1.0)
-                    a[0] = a[0] + T.float32(2.0)
-            T.copy(y, Y)
-
-    return main
-
-
-def _with_region_store_predicate(func, make_predicate):
-    """Attach `make_predicate(j)` to the region-level store in the serial body."""
-
-    state = {}
-
-    def pre(node):
-        if isinstance(node, tvm.tirx.For) and node.kind == tvm.tirx.ForKind.SERIAL and "serial_var" not in state:
-            state["serial_var"] = node.loop_var
-        return None
-
-    def post(node):
-        if (
-            isinstance(node, tvm.tirx.BufferStore)
-            and node.buffer.scope() in ("shared", "shared.dyn")
-            and "serial_var" in state
-            and len(node.indices) == 1
-            and isinstance(node.indices[0], tvm.tirx.IntImm)
-        ):
-            return tvm.tirx.BufferStore(
-                node.buffer,
-                node.value,
-                node.indices,
-                predicate=make_predicate(state["serial_var"]),
-            )
-        return None
-
-    body = tvm.tirx.stmt_functor.ir_transform(func.body, pre, post, ["tirx.For", "tirx.BufferStore"])
-    return func.with_body(body)
-
-
-@pytest.mark.pto
-def test_region_level_store_predicate_over_a_serial_range_is_admitted():
-    """`j < 8` on a store beside the unit, provable from the enclosing shell."""
-    func = _with_region_store_predicate(
-        _k_region_store_in_serial(),
-        lambda j: j < tvm.tirx.IntImm("int32", 8),
-    )
-    stages, error = _lower_capture(func)
-    assert error is None, f"a range-provable store predicate must be admitted, got: {error}"
-    predicated = [
-        node for node in _collect(stages["legalize"], lambda n: isinstance(n, tvm.tirx.BufferStore)) if node.predicate is not None
-    ]
-    assert not predicated, "Legalize must clear the admitted store predicate"
-
-
-@pytest.mark.pto
-def test_region_level_store_predicate_with_undefined_variable_is_rejected():
-    """The store path and the load path share one reference check."""
-    func = _with_region_store_predicate(
-        _k_region_store_in_serial(),
-        lambda j: tvm.tirx.Or(
-            j < tvm.tirx.IntImm("int32", 8),
-            tvm.tirx.Var("ghost_flag", "bool"),
-        ),
-    )
-    _, error = _lower_capture(func, expect_error=True)
-    assert error is not None, "an undefined variable in a store predicate must be rejected"
-    assert "not defined in the lexical scope" in str(error), f"unexpected diagnostic: {error}"
-
-
-@pytest.mark.pto
-def test_predicate_with_an_unadmitted_node_is_rejected():
-    """A predicate is an expression position: `True | ...` must not launder it.
-
-    The oracle folds `True | (P % 2 == 0)` to True, so a truth-check-only
-    admission would drop the whole predicate -- and with it an expression the
-    vectorizer has no lowering for.
-    """
-    func = _k_plain_two_stores()
-    param = func.params[0]
-    func = _append_region_level_access(
-        func,
-        "load",
-        lambda: tvm.tirx.Or(
-            tvm.tirx.const(True, "bool"),
-            tvm.tirx.EQ(tvm.tirx.floormod(param, 2), tvm.tirx.IntImm("int32", 0)),
-        ),
-    )
-    _, error = _lower_capture(func, expect_error=True)
-    assert error is not None, "an unadmitted node in a predicate must be rejected"
-    assert "FloorMod" in str(error), f"unexpected diagnostic: {error}"
-
-
-@pytest.mark.pto
-def test_predicate_with_an_external_call_is_rejected():
-    """An external call in a predicate could carry a side effect.
-
-    Dropping a provably-true predicate would silently delete that call, so the
-    whitelist must reject it before the truth proof.
-    """
-    func = _append_region_level_access(
-        _k_plain_two_stores(),
-        "load",
-        lambda: tvm.tirx.Or(
-            tvm.tirx.const(True, "bool"),
-            tvm.tirx.call_extern("bool", "predicate_effect"),
-        ),
-    )
-    _, error = _lower_capture(func, expect_error=True)
-    assert error is not None, "an external call in a predicate must be rejected"
-    assert "unsupported Call" in str(error), f"unexpected diagnostic: {error}"
-
-
-# ---------------------------------------------------------------------------
-# A Bind is an SSA snapshot: a bind over memory must stay opaque in a proof
-# ---------------------------------------------------------------------------
-
-
-def _ub_buffers(func):
-    """(load buffer, store buffer) of the first UB access pair in the body."""
-    state = {}
-
-    def visit(node):
-        if isinstance(node, tvm.tirx.BufferLoad) and node.buffer.scope() in ("shared", "shared.dyn") and "load" not in state:
-            state["load"] = node.buffer
-        if isinstance(node, tvm.tirx.BufferStore) and node.buffer.scope() in ("shared", "shared.dyn") and "store" not in state:
-            state["store"] = node.buffer
-
-    tvm.tirx.stmt_functor.post_order_visit(func.body, visit)
-    return state.get("load"), state.get("store")
-
-
-def _prepend_to_vf(func, make_stmts):
-    """Prepend statements to the SIMD_VF body (region-level position)."""
-
-    def post(node):
-        if isinstance(node, tvm.tirx.SBlock) and node.name_hint == "SIMD_VF":
-            extra = make_stmts()
-            body = node.body
-            new_body = tvm.tirx.SeqStmt(extra + list(body.seq)) if isinstance(body, tvm.tirx.SeqStmt) else tvm.tirx.SeqStmt(extra + [body])
-            return tvm.tirx.SBlock(
-                node.iter_vars,
-                node.reads,
-                node.writes,
-                node.name_hint,
-                new_body,
-                init=node.init,
-                alloc_buffers=node.alloc_buffers,
-                match_buffers=node.match_buffers,
-                annotations=node.annotations,
-            )
-        return None
-
-    body = tvm.tirx.stmt_functor.ir_transform(func.body, None, post, ["tirx.SBlock"])
-    return func.with_body(body)
-
-
-def _snapshot_predicate_scene(func, snapshot_value, predicate_from_snapshot):
-    """`old = <read>; buf[0] = 0; Evaluate(load(predicate = f(old)))`."""
-    load_buf, store_buf = _ub_buffers(func)
-    if store_buf is None:
-        store_buf = load_buf
-    index = tvm.tirx.IntImm("int32", 0)
-
-    def make_stmts():
-        old = tvm.tirx.Var("old_snapshot", snapshot_value.dtype)
-        return [
-            tvm.tirx.Bind(old, snapshot_value),
-            tvm.tirx.BufferStore(store_buf, tvm.tirx.const(0.0, "float32"), [index]),
-            tvm.tirx.Evaluate(
-                tvm.tirx.BufferLoad(
-                    load_buf,
-                    [index],
-                    predicate=predicate_from_snapshot(old),
-                )
-            ),
-        ]
-
-    return _prepend_to_vf(func, make_stmts)
-
-
-@pytest.mark.pto
-def test_value_snapshot_before_a_write_is_not_provable():
-    """`old == a[0]` reads memory again: the snapshot must not be re-expanded."""
-    func = _k_plain_two_stores()
-    load_buf, _ = _ub_buffers(func)
-    index = tvm.tirx.IntImm("int32", 0)
-    scene = _snapshot_predicate_scene(
-        func,
-        tvm.tirx.BufferLoad(load_buf, [index]),
-        lambda old: tvm.tirx.EQ(old, tvm.tirx.BufferLoad(load_buf, [index])),
-    )
-    _, error = _lower_capture(scene, expect_error=True)
-    assert error is not None, "a comparison against a value snapshot must not be proven from a re-read"
-    assert "not provably true" in str(error), f"unexpected diagnostic: {error}"
-
-
-@pytest.mark.pto
-def test_bool_snapshot_before_a_write_is_not_provable():
-    """The bool form: `old_flag = a[0] > 0` must stay an opaque snapshot too."""
-    func = _k_plain_two_stores()
-    load_buf, _ = _ub_buffers(func)
-    index = tvm.tirx.IntImm("int32", 0)
-    scene = _snapshot_predicate_scene(
-        func,
-        tvm.tirx.GT(tvm.tirx.BufferLoad(load_buf, [index]), tvm.tirx.const(0.0, "float32")),
-        lambda old: old,
-    )
-    _, error = _lower_capture(scene, expect_error=True)
-    assert error is not None, "a bool snapshot must not be re-read as its source"
-    assert "not provably true" in str(error), f"unexpected diagnostic: {error}"
-
-
-# ---------------------------------------------------------------------------
-# Fact scoping: a branch-local Bind must not survive its branch
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.pto
-def test_branch_local_bind_does_not_escape_its_scope():
-    """`if ...: proof = True` then a predicate outside the branch uses `proof`."""
-    func = _k_plain_two_stores()
-    load_buf, _ = _ub_buffers(func)
-    index = tvm.tirx.IntImm("int32", 0)
-    # A constant condition would be folded away before Verify; use the kernel
-    # parameter so the branch really exists at the admission walk.
-    param = func.params[0]
-    state = {}
-
-    def make_stmts():
-        proof = tvm.tirx.Var("branch_proof", "bool")
-        state["proof"] = proof
-        branch = tvm.tirx.IfThenElse(
-            tvm.tirx.GT(param, tvm.tirx.IntImm("int32", 0)),
-            tvm.tirx.Bind(proof, tvm.tirx.const(True, "bool")),
-            None,
-        )
-        return [
-            branch,
-            tvm.tirx.Evaluate(tvm.tirx.BufferLoad(load_buf, [index], predicate=proof)),
-        ]
-
-    scene = _prepend_to_vf(func, make_stmts)
-    _, error = _lower_capture(scene, expect_error=True)
-    assert error is not None, "a branch-local Bind must not be visible after the branch"
-    assert "not defined in the lexical scope" in str(error), f"unexpected diagnostic: {error}"
-
-
-def _k_bind_before_vf(E=256, lanes=64):
-    @T.prim_func
-    def main(A: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32")):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            y = T.alloc_shared((E,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    y[i] = a[i] + T.float32(1.0)
-            T.copy(y, Y)
-
-    return main
-
-
-@pytest.mark.pto
-def test_bind_defined_before_the_region_stays_a_fact_inside_it():
-    """A Bind/loop range valid around the VF must be usable inside it."""
-    func = _k_bind_before_vf()
-    load_buf, _ = _ub_buffers(func)
-    proof = tvm.tirx.Var("outer_proof", "bool")
-
-    # Insert `proof = True` as a sibling *before* the SIMD_VF block.
-    def prepend_before_vf(node):
-        if isinstance(node, tvm.tirx.SeqStmt) and any(
-            isinstance(child, tvm.tirx.SBlock) and child.name_hint == "SIMD_VF" for child in node.seq
-        ):
-            return tvm.tirx.SeqStmt([tvm.tirx.Bind(proof, tvm.tirx.const(True, "bool"))] + list(node.seq))
-        return None
-
-    body = tvm.tirx.stmt_functor.ir_transform(func.body, None, prepend_before_vf, ["tirx.SeqStmt"])
-    func = func.with_body(body)
-
-    scene = _append_region_level_access(
-        func,
-        "load",
-        lambda: proof,
-    )
-    stages, error = _lower_capture(scene)
-    assert error is None, f"an outer-VF Bind must remain a fact, got: {error}"
-    predicated = [node for node in _collect(stages["legalize"], lambda n: isinstance(n, tvm.tirx.BufferLoad)) if node.predicate is not None]
-    assert not predicated, "Legalize must clear the outer-VF-backed predicate"
-
-
-def _k_runtime_offset_destination(E=256, lanes=64, width=512):
-    """A conditional destination shifted by a *runtime* uniform offset."""
-
-    @T.prim_func
-    def main(
-        A: T.Tensor((E,), "float32"),
-        K: T.int32,
-        Y: T.Tensor((width,), "float32"),
-    ):
-        with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            y = T.alloc_shared((width,), "float32")
-            T.copy(A, a)
-            with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
-                    if a[i] > T.float32(0.0):
-                        y[i + 8 * K] = a[i]
-            T.copy(y, Y)
-
-    return main
-
-
-@pytest.mark.pto
-def test_runtime_uniform_offset_destination_folds():
-    """A uniform-but-runtime destination offset is still per-lane and pairable.
-
-    `i + 8 * K` keeps the lane coefficient at 1, so the access is continuous and
-    the read-back stays per-lane; only the offset is unknown at compile time. The
-    admission is the continuity proof, not a constant-offset form rule.
-    """
-    stages, error = _lower_capture(_k_runtime_offset_destination())
-    assert error is None, f"a runtime uniform offset must lower, got: {error}"
-
-    legalized = stages["legalize"]
-    assert legalized is not None
-    branches = [node for node in _collect(legalized, lambda n: isinstance(n, tvm.tirx.IfThenElse))]
-    assert not branches, "the conditional must be folded into a value choice"
-    assert "vsel" in str(stages["vectorize"]), "the folded store must lower to a lane-wise select"
+def test_legalize_pass_is_gone():
+    assert not hasattr(ascend_transform, "LegalizeParallelToPTO"), "the Legalize stage must be removed from the Python transform surface"

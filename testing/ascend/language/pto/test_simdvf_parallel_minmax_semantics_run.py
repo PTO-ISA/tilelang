@@ -1,8 +1,8 @@
 """Device numeric tests for the float Min/Max special-value contract.
 
-``Min(a, b)`` / ``Max(a, b)`` legalize to ``Select(a < b, a, b)`` /
-``Select(a > b, a, b)``, whose behaviour on IEEE special values is *not*
-``fmin``/``fmax``:
+``Min(a, b)`` / ``Max(a, b)`` lower to an ordered compare plus a value select,
+``Select(a < b, a, b)`` / ``Select(a > b, a, b)``, whose behaviour on IEEE
+special values is *not* ``fmin``/``fmax``:
 
 * a NaN operand in the *left* position makes the comparison false, so the right
   operand wins and the NaN disappears;

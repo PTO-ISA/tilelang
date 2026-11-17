@@ -15,26 +15,49 @@
  *   3. classify every access via the shared MemoryAccess analysis
  *      (continuous -> vload/vstore via tl.access_ptr(start, L, rw);
  *      lane-uniform -> scalar BufferLoad with lane bound to 0);
- *   4. convert value expressions (value roles tracked by result dtype);
+ *   4. convert the structured source statements recursively: If becomes
+ *      either a scalar IfThenElse (scalar condition) or a pair of branch
+ *      masks derived from the current active mask, and Serial is copied
+ *      through as a scalar shell with only its body converted;
+ *   5. convert value expressions (value roles tracked by result dtype);
  *      every VMI with a return value is bound through EmitBind before use;
- *   5. delete the consumed layout annotation, keep the SIMD_VF block
+ *   6. delete the consumed layout annotation, keep the SIMD_VF block
  *      annotations, and leave no unconverted Parallel behind.
+ *
+ * Mask model. The converter tracks SSA references to runtime VMI masks; no
+ * runtime mask stack is emitted. The unit's chunk/tail root mask is
+ * mask_var_ (`shared_mask_` when the extent is divisible, a per-chunk
+ * create_mask(remaining) otherwise). Every statement region has an active
+ * mask (`active_mask_`), initialized to the root mask and narrowed at each
+ * lane-varying conditional:
+ *
+ *     M_then = active & cond
+ *     M_else = active & ~M_then            (only when an else arm exists)
+ *
+ * Continuous stores use the active mask, so an inactive lane is never
+ * written. Branches do not modify the root mask, the layout or the chunk
+ * mapping; `active_mask_`, `bind_env_` and `value_map_` are saved and
+ * restored per If arm and per Serial shell. The source condition is
+ * converted at the original If entry, so its loads are read once and before
+ * any branch store (the entry snapshot). Min/Max lower to an ordered compare
+ * plus a value select over materialised operands; `tl.infinity` is converted
+ * to a FloatImm at the Call entry.
  *
  * Supported shapes: 1D parallel units and two-layer adjacent Parallel nests
  * (2D — the nest converts as one unit with the layout
- * annotation on its outermost For); sequential units allowed; static
- * divisible extents; full masks. A third parallel layer or any other
- * unsupported structure is rejected by Verify.
+ * annotation on its outermost For); sequential units and static extents
+ * with full or tail masks are allowed. Nested If/Serial inside T.Parallel is
+ * supported. A third parallel layer or any other unsupported structure is
+ * rejected by Verify.
  *
  * Non-divisible extents emit a tail chunk whose vload reads the full L
  * lanes from its chunk base: the ISA intentionally keeps load instructions
  * unmasked for performance, so the per-chunk tail mask constrains
  * computation and stores only, never the load. Reading the full L lanes
- * past the logical tail is still safe on device — the top 8K of UB is
- * reserved as stack space, so the extra read-only lanes cannot fault; they
- * carry undefined values that the compute and store masks keep out of the
- * valid outputs. Compact outputs of exactly E elements remain safe because
- * the masked store never writes past E.
+ * past the logical tail requires a caller-provided readable padded range.
+ * The compute and store masks keep those padded values out of the valid
+ * outputs. Compact outputs of exactly E elements remain safe because the
+ * masked store never writes past E.
  */
 
 #include <tvm/tirx/analysis.h>
@@ -45,6 +68,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -477,6 +501,11 @@ private:
       // this var is what it binds and what the body references.
       mask_var_ = Var("mask", DataType::Bool(static_cast<int>(lanes_)));
     }
+    // The root mask is also the initial active mask of the unit body. A
+    // lane-varying conditional narrows it for its own arms only; statements
+    // after the conditional (and statements in a serial shell) keep the
+    // surrounding active mask.
+    active_mask_ = mask_var_;
 
     // Convert the unit body statements in order. For a 2D unit this is
     // the innermost compute body; the outer (kept) coordinate is
@@ -677,9 +706,12 @@ private:
         for (const auto &s : pre) {
           out->push_back(s);
         }
+        // The store writes exactly the lanes the current statement region
+        // executes: the root chunk/tail mask, narrowed by every enclosing
+        // lane-varying conditional. No destination read-back is needed.
         out->push_back(Evaluate(
             Call(DataType::Void(), VmiOp("vstore"),
-                 {value, ptr, IntImm(DataType::Int(32), 0), mask_var_})));
+                 {value, ptr, IntImm(DataType::Int(32), 0), active_mask_})));
       } else {
         // Verify rejects lane-uniform stores (the current
         // support boundary), so this branch is unreachable. Treat any
@@ -696,19 +728,11 @@ private:
     if (const auto *attr = body.as<AttrStmtNode>()) {
       // Verify guarantees the metadata has no lane-dependent semantics
       // (direct or via bind aliases). Rewrite its Var references through
-      // value_map_ so already-converted binds are not left dangling
-      // The body is converted underneath.
+      // value_map_ so already-converted binds are not left dangling.
       Array<Stmt> stmts;
-      // The body is a nested statement scope — keep the
-      // source-bind and value maps scoped with it, so a bind defined
-      // inside cannot remap a later sibling's reference (Verify rejects
-      // that input; this keeps the transformation state consistent with
-      // the unit visitor's scope handling).
-      Map<Var, PrimExpr> saved_env = bind_env_;
-      Map<Var, Var> saved_map = value_map_;
-      ConvertBody(attr->body, &stmts);
-      bind_env_ = std::move(saved_env);
-      value_map_ = std::move(saved_map);
+      // A statement scope: keep the source-bind and value maps scoped with it,
+      // so a bind defined inside cannot remap a later sibling's reference.
+      ConvertScoped(attr->body, active_mask_, &stmts);
       Stmt inner = SeqStmt::Flatten(stmts);
       // Default to the *original* node. Only PrimExpr metadata is
       // remapped; a non-object Any (int/str atom metadata) must forward
@@ -739,35 +763,123 @@ private:
       return;
     }
     if (const auto *loop = body.as<ForNode>()) {
-      ICHECK(loop->kind == ForKind::kSerial)
-          << "[VectorizeParallelToPTO] internal error: non-serial loop "
-             "passed Verify";
-      // Loop-shell preservation: a serial loop admitted by Verify is copied
-      // through as a scalar shell; the body is converted with the same
-      // statement machinery. Binds defined inside stay scoped to the shell
-      // (same discipline as the AttrStmt branch). The bounds are copied through
-      // verbatim: Verify already rejected a negative constant extent and a
-      // non-positive or non-constant step, while a runtime extent is the
-      // program's own contract, so the source min/extent/step are kept (a zero
-      // trip count is an empty shell).
-      Array<Stmt> inner;
-      Map<Var, PrimExpr> saved_env = bind_env_;
-      Map<Var, Var> saved_map = value_map_;
-      ConvertBody(loop->body, &inner);
-      bind_env_ = std::move(saved_env);
-      value_map_ = std::move(saved_map);
-      // Keep the shell's step (and annotations): the step only changes the
-      // sequence of values the induction variable takes, and the shell stays
-      // lane-uniform either way.
-      out->push_back(For(loop->loop_var, loop->min, loop->extent,
-                         ForKind::kSerial, SeqStmt::Flatten(inner),
-                         std::nullopt, loop->annotations, loop->step,
-                         loop->span));
+      ConvertSerial(loop, out);
+      return;
+    }
+    if (const auto *ite = body.as<IfThenElseNode>()) {
+      ConvertIf(ite, out);
       return;
     }
     LOG(FATAL) << "[VectorizeParallelToPTO] internal error: unsupported "
                   "statement passed Verify: "
                << body->GetTypeKey();
+  }
+
+  // Convert one nested statement region (an If arm, an AttrStmt body or a
+  // Serial body) with a fixed active mask. The source-bind and value
+  // environments are scoped to the region, so a Bind defined inside cannot
+  // remap a sibling outside it. Emitted statements and buffer stores are not
+  // rolled back, and `tmp_counter_` keeps increasing for the whole unit.
+  void ConvertScoped(const Stmt &stmt, const Var &mask, Array<Stmt> *out) {
+    Map<Var, PrimExpr> saved_env = bind_env_;
+    Map<Var, Var> saved_map = value_map_;
+    Var saved_mask = active_mask_;
+    active_mask_ = mask;
+    ConvertBody(stmt, out);
+    active_mask_ = saved_mask;
+    bind_env_ = std::move(saved_env);
+    value_map_ = std::move(saved_map);
+  }
+
+  // Copy a scalar serial shell through and convert only its body. The bounds
+  // are copied verbatim: Verify already rejected a negative constant extent and
+  // a non-positive or non-constant step, while a runtime extent is the
+  // program's own contract, so the source min/extent/step are kept (a zero trip
+  // count is an empty shell). The induction variable keeps its original Var:
+  // it is lane-uniform, so it needs no value-map entry, and a scalar reference
+  // to it survives unchanged. The active mask is preserved: every iteration
+  // executes the same lanes.
+  void ConvertSerial(const ForNode *loop, Array<Stmt> *out) {
+    ICHECK(loop->kind == ForKind::kSerial)
+        << "[VectorizeParallelToPTO] internal error: non-serial loop "
+           "passed Verify";
+    Array<Stmt> inner;
+    ConvertScoped(loop->body, active_mask_, &inner);
+    // Keep the shell's step (and annotations): the step only changes the
+    // sequence of values the induction variable takes, and the shell stays
+    // lane-uniform either way.
+    out->push_back(For(loop->loop_var, loop->min, loop->extent,
+                       ForKind::kSerial, SeqStmt::Flatten(inner), std::nullopt,
+                       loop->annotations, loop->step, loop->span));
+  }
+
+  // Convert a conditional. The condition is converted once at the original If
+  // entry: its temporary Binds (vloads/vci/...) are emitted before any branch
+  // store, which is exactly the source entry snapshot even when an arm
+  // overwrites the condition's source.
+  //
+  // A scalar bool condition keeps a scalar IfThenElse; both arms run under the
+  // parent active mask. A lane-mask condition narrows the parent into branch
+  // masks and the two arms are emitted as flat statements in source order:
+  //
+  //     M_then = parent & cond
+  //     M_else = parent & ~M_then      (only when an else arm exists)
+  //
+  // Statements after the If continue under the parent mask (restored by
+  // ConvertScoped). The root/chunk mask itself is never modified.
+  void ConvertIf(const IfThenElseNode *node, Array<Stmt> *out) {
+    const Var parent = active_mask_;
+    Array<Stmt> pre;
+    PrimExpr cond = ConvertExpr(node->condition, &pre);
+    for (const auto &s : pre) {
+      out->push_back(s);
+    }
+    ICHECK(cond.dtype().is_bool())
+        << "[VectorizeParallelToPTO] internal error: If condition passed "
+           "Verify without a bool dtype: "
+        << cond.dtype();
+    if (IsScalarBool(cond)) {
+      Array<Stmt> then_stmts;
+      ConvertScoped(node->then_case, parent, &then_stmts);
+      Stmt then_body = SeqStmt::Flatten(then_stmts);
+      Optional<Stmt> else_body;
+      if (node->else_case.defined()) {
+        Array<Stmt> else_stmts;
+        ConvertScoped(node->else_case.value(), parent, &else_stmts);
+        else_body = SeqStmt::Flatten(else_stmts);
+      }
+      out->push_back(IfThenElse(cond, then_body, else_body, node->span));
+      return;
+    }
+    // A lane-varying condition: intersect with the parent so a child branch can
+    // never activate a lane its parent does not execute.
+    DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
+    Var then_mask =
+        EmitBind("m_then", Call(mask_ty, VmiOp("vand"), {parent, cond}), out);
+    // Both masks are materialised before any branch write, so every store of
+    // the conditional uses a mask whose definition dominates it.
+    Var else_mask;
+    if (node->else_case.defined()) {
+      // ~M_then is intersected with the parent: the complement of M_then
+      // alone would also activate lanes outside the parent's region.
+      Var not_then =
+          EmitBind("m_not", Call(mask_ty, VmiOp("vnot"), {then_mask}), out);
+      else_mask = EmitBind(
+          "m_else", Call(mask_ty, VmiOp("vand"), {parent, not_then}), out);
+    }
+    Array<Stmt> then_stmts;
+    ConvertScoped(node->then_case, then_mask, &then_stmts);
+    for (const auto &s : then_stmts) {
+      out->push_back(s);
+    }
+    if (!node->else_case.defined()) {
+      return;
+    }
+    Array<Stmt> else_stmts;
+    ConvertScoped(node->else_case.value(), else_mask, &else_stmts);
+    for (const auto &s : else_stmts) {
+      out->push_back(s);
+    }
   }
 
   pto_analysis::PtoInverseMapping CurrentMapping() const {
@@ -858,11 +970,18 @@ private:
     if (const auto *call = expr.as<CallNode>()) {
       // Lane-mask boolean combinations come first. They are not unary
       // math, so the strict unary-math mapping below must not see them
-      // (it only covers fabs/exp/log/sqrt). The frontend infinity()
-      // constant never arrives here: Legalize rewrites it to FloatImm.
+      // (it only covers fabs/exp/log/sqrt).
       std::string name;
       if (const auto *op_node = call->op.as<OpNode>()) {
         name = op_node->name;
+      }
+      // The frontend infinity() sentinel is a compile-time +inf constant of
+      // its dtype. Convert it to FloatImm here, before the unary-math lookup:
+      // a negation or a broadcast around it then follows the ordinary
+      // arithmetic/constant handling. Only expressions inside a converting
+      // unit reach this point.
+      if (name == "tl.infinity" || name == "tir.infinity") {
+        return FloatImm(expr.dtype(), std::numeric_limits<double>::infinity());
       }
       if (const char *mask_op = pto_analysis::MaskLogicVmiOpName(name)) {
         const bool is_not = std::string_view(mask_op) == "vnot";
@@ -907,7 +1026,7 @@ private:
       }
       return EmitBind(unary,
                       Call(VectorDType(expr.dtype().element_of(), lanes_),
-                           VmiOp(unary), {a, mask_var_}),
+                           VmiOp(unary), {a, active_mask_}),
                       pre);
     }
     if (const auto *cast = expr.as<CastNode>()) {
@@ -1000,7 +1119,6 @@ private:
       return CombineNot(a, [](const PrimExpr &x) { return Not(x); }, pre);
     }
     if (const auto *sel = expr.as<SelectNode>()) {
-
       // Select has two lowerings. When the condition and both arms are
       // lane-uniform it stays a scalar Select (codegen emits pto.select), which
       // keeps scalar-only operations such as int8 multiply legal. Otherwise the
@@ -1009,34 +1127,26 @@ private:
       PrimExpr cond = ConvertExpr(sel->condition, pre);
       PrimExpr tval = ConvertExpr(sel->true_value, pre);
       PrimExpr fval = ConvertExpr(sel->false_value, pre);
-      if (IsScalarBool(cond) && tval.dtype().lanes() == 1 &&
-          fval.dtype().lanes() == 1) {
-        // A vector consumer broadcasts this at the combination point.
-        return Select(cond, tval, fval);
-      }
-      if (IsScalarBool(cond)) {
-        cond = ScalarBoolToMask(cond, pre);
-      }
-      if (tval.dtype().lanes() == 1) {
-        tval = BroadcastToLanes("brc", tval, pre);
-      }
-      if (fval.dtype().lanes() == 1) {
-        fval = BroadcastToLanes("brc", fval, pre);
-      }
-      ICHECK(cond.dtype().lanes() > 1)
-          << "[VectorizeParallelToPTO] unsupported Select condition: expected "
-             "a lane mask, a lane-uniform comparison, or a scalar bool; got a "
-             "scalar `"
-          << sel->condition->GetTypeKey()
-          << "`. Rewrite the test as a comparison, or make it lane-varying.";
-      return EmitBind(
-          "vsel", Call(tval.dtype(), VmiOp("vsel"), {cond, tval, fval}), pre);
+      return EmitSelectValues(cond, tval, fval, pre);
+    }
+    if (const auto *minn = expr.as<MinNode>()) {
+      // PR2 Min is Select(a < b, a, b): an *ordered* LT compare picks the
+      // original operand, so NaN and signed zero follow the source Select
+      // semantics (a NaN on the left is dropped, a NaN on the right survives;
+      // +0/-0 compare equal so the right operand wins). Never lower to
+      // vmin/vmax or to a negated GE compare.
+      return ConvertMinMax(minn->a, minn->b, "lt", pre);
+    }
+    if (const auto *maxn = expr.as<MaxNode>()) {
+      return ConvertMinMax(maxn->a, maxn->b, "gt", pre);
     }
     PrimExpr rel_a;
     PrimExpr rel_b;
     if (const pto::RelationalKind *rel =
             pto::MatchRelational(expr, &rel_a, &rel_b)) {
-      return ConvertCompare(rel_a, rel_b, rel->cmp, pre);
+      PrimExpr a = ConvertExpr(rel_a, pre);
+      PrimExpr b = ConvertExpr(rel_b, pre);
+      return EmitCompareValues(a, b, rel->cmp, pre);
     }
     LOG(FATAL) << "[VectorizeParallelToPTO] internal error: unsupported "
                   "expression passed Verify: "
@@ -1141,14 +1251,14 @@ private:
     return EmitBind("vnot", Call(mask_ty, VmiOp("vnot"), {am}), pre);
   }
 
-  // The single compare dispatch. Every entry point (an expression compare and a
-  // Select condition) reaches it, so the scalar/mask choice cannot diverge
-  // between them: two lane-uniform operands keep the scalar relation, and only
-  // a lane-varying operand becomes vcmp/vcmps.
-  PrimExpr ConvertCompare(const PrimExpr &lhs, const PrimExpr &rhs,
-                          const char *cmp, Array<Stmt> *pre) {
-    PrimExpr a = ConvertExpr(lhs, pre);
-    PrimExpr b = ConvertExpr(rhs, pre);
+  // The single compare dispatch over *already converted* operands. Every entry
+  // point (an expression compare, a Select condition, a Min/Max) reaches it, so
+  // the scalar/mask choice cannot diverge: two lane-uniform operands keep the
+  // scalar relation, and only a lane-varying operand becomes vcmp/vcmps. The
+  // vector form is seeded with the current active mask, so a compare inside a
+  // branch only activates the lanes that branch executes.
+  PrimExpr EmitCompareValues(const PrimExpr &a, const PrimExpr &b,
+                             const char *cmp, Array<Stmt> *pre) {
     const pto::RelationalKind *kind = pto::RelationalByName(cmp);
     ICHECK(kind != nullptr)
         << "[VectorizeParallelToPTO] internal error: unknown cmp " << cmp;
@@ -1171,15 +1281,77 @@ private:
     if (a_vec && !b_vec) {
       return EmitBind(
           "vcmps",
-          Call(mask_ty, VmiOp("vcmps"), {a, b, mask_var_, StringImm(cmp)}),
+          Call(mask_ty, VmiOp("vcmps"), {a, b, active_mask_, StringImm(cmp)}),
           pre);
     }
+    PrimExpr lhs = a;
     if (!a_vec && b_vec) {
-      a = BroadcastToLanes("brc", a, pre);
+      lhs = BroadcastToLanes("brc", lhs, pre);
     }
     return EmitBind(
-        "vcmp", Call(mask_ty, VmiOp("vcmp"), {a, b, mask_var_, StringImm(cmp)}),
+        "vcmp",
+        Call(mask_ty, VmiOp("vcmp"), {lhs, b, active_mask_, StringImm(cmp)}),
         pre);
+  }
+
+  // The single value-select dispatch over already converted operands:
+  // lane-uniform inputs keep a scalar Select (the codegen emits pto.select),
+  // otherwise a scalar condition becomes an all-lanes mask (or none), scalar
+  // arms are broadcast and the result is one vsel.
+  PrimExpr EmitSelectValues(const PrimExpr &condition,
+                            const PrimExpr &true_value,
+                            const PrimExpr &false_value, Array<Stmt> *pre) {
+    PrimExpr cond = condition;
+    PrimExpr tval = true_value;
+    PrimExpr fval = false_value;
+    if (IsScalarBool(cond) && tval.dtype().lanes() == 1 &&
+        fval.dtype().lanes() == 1) {
+      // A vector consumer broadcasts this at the combination point.
+      return Select(cond, tval, fval);
+    }
+    if (IsScalarBool(cond)) {
+      cond = ScalarBoolToMask(cond, pre);
+    }
+    if (tval.dtype().lanes() == 1) {
+      tval = BroadcastToLanes("brc", tval, pre);
+    }
+    if (fval.dtype().lanes() == 1) {
+      fval = BroadcastToLanes("brc", fval, pre);
+    }
+    ICHECK(cond.dtype().lanes() > 1)
+        << "[VectorizeParallelToPTO] internal error: Select condition has "
+           "neither a scalar bool nor a lane mask: "
+        << cond.dtype();
+    ICHECK_EQ(tval.dtype(), fval.dtype())
+        << "[VectorizeParallelToPTO] internal error: Select arms disagree: "
+        << tval.dtype() << " vs " << fval.dtype();
+    return EmitBind("vsel",
+                    Call(tval.dtype(), VmiOp("vsel"), {cond, tval, fval}), pre);
+  }
+
+  // Min/Max = ordered compare plus a value select over the *same* operands.
+  // The comparison only produces a mask, so false lanes still select `b` and
+  // the enclosing store mask decides which lanes are written; `active_mask_`
+  // is not modified. A converted operand that is neither a Var nor a constant
+  // (a compound scalar expression) is materialised through EmitBind first, so
+  // the compare and the select cannot duplicate its computation.
+  PrimExpr ConvertMinMax(const PrimExpr &lhs, const PrimExpr &rhs,
+                         const char *cmp, Array<Stmt> *pre) {
+    PrimExpr a = ConvertExpr(lhs, pre);
+    if (!IsReusableOperand(a)) {
+      a = EmitBind("minmax_a", a, pre);
+    }
+    PrimExpr b = ConvertExpr(rhs, pre);
+    if (!IsReusableOperand(b)) {
+      b = EmitBind("minmax_b", b, pre);
+    }
+    PrimExpr choice = EmitCompareValues(a, b, cmp, pre);
+    return EmitSelectValues(choice, a, b, pre);
+  }
+
+  static bool IsReusableOperand(const PrimExpr &e) {
+    return e.as<VarNode>() != nullptr || e.as<IntImmNode>() != nullptr ||
+           e.as<FloatImmNode>() != nullptr;
   }
 
   PrimExpr ConvertBinary(const PrimExpr &lhs, const PrimExpr &rhs,
@@ -1213,7 +1385,7 @@ private:
     }
     return EmitBind(vmi_name,
                     Call(VectorDType(a.dtype().element_of(), lanes_),
-                         VmiOp(vmi_name), {a, b, mask_var_}),
+                         VmiOp(vmi_name), {a, b, active_mask_}),
                     pre);
   }
 
@@ -1278,6 +1450,10 @@ private:
   int64_t lanes_ = 0;
   int64_t nchunks_ = 0;
   Var mask_var_;
+  /*! The mask of the statement region currently being converted: the unit's
+   * root chunk/tail mask, narrowed by every enclosing lane-varying
+   * conditional. Restored on every branch/shell exit. */
+  Var active_mask_;
   /*! Per-unit scalar buffer holding `remaining` for a non-divisible
    * extent (invalid for divisible units). */
   tirx::Buffer remaining_buffer_{};

@@ -6,17 +6,19 @@
  * \brief Read-only input-contract verification for the PTO Parallel
  * vectorize path. Runs on the PTO target only.
  *
- * The pass checks every SIMD_VF block that contains a T.Parallel unit:
- * lanes validity, loop structure/ranges, lane fragment presence and
- * invertibility, per-access patterns (continuous / lane-uniform), the
- * value-expression whitelist, element dtype constraints and region-level
- * rules (no GM access, no mixed hand-written VMI, no threadIdx binding).
- * References are checked against a lexical definition environment:
- * params and buffer data pointers at entry; outer loop vars,
- * thread_extent bindings, flat binds and buffer allocations registered
- * at their statement position and restored on scope exit, so a unit
- * sees exactly what is defined where it appears. The first error
- * terminates compilation with a `[VerifyParallelToPTO]` diagnostic.
+ * The pass checks every SIMD_VF block that contains a T.Parallel unit for
+ * the *conversion capability* of its structured source TIR: lanes validity,
+ * loop structure/ranges, lane fragment presence and invertibility,
+ * per-access patterns (continuous / lane-uniform), the value-expression
+ * whitelist, element dtype constraints, nested If/Serial structure and
+ * region-level rules (no GM access, no mixed hand-written VMI, no threadIdx
+ * binding, no explicit access predicate). General TIR legality (defined
+ * references, scope correctness) belongs to the frontend/TIR checks; this
+ * pass only tracks the definitions the PTO lane/metadata classification
+ * needs. Symbolic analysis environments (bind classification, serial loop
+ * variables, metadata lane use) are saved and restored per statement scope
+ * so the two arms of an If start from their parent environment. The first
+ * error terminates compilation with a `[VerifyParallelToPTO]` diagnostic.
  *
  * Pure hand-written VMI regions (no T.Parallel) and SIMT_VF blocks are
  * skipped entirely; a region without T.Parallel does not need the lanes
@@ -146,23 +148,13 @@ private:
     RegionVisitor(VerifyParallelToPTOImpl *parent) : parent_(parent) {}
 
     void VisitStmt_(const BufferStoreNode *op) final {
+      RejectPredicate(op->predicate, op->buffer->name);
       CheckScope(op->buffer);
-      // The base visitor skips BufferStore.predicate
-      // (stmt_functor.cc:85); accesses inside it must reach the same
-      // admission check (the field sits outside the converting Parallel
-      // unit, so the unit-level predicate rule cannot cover it).
-      if (op->predicate.defined()) {
-        VisitExpr(op->predicate.value());
-      }
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitExpr_(const BufferLoadNode *op) final {
+      RejectPredicate(op->predicate, op->buffer->name);
       CheckScope(op->buffer);
-      // Same gap for BufferLoad.predicate (expr_functor.cc:36);
-      // indices stay with the base visitor.
-      if (op->predicate.defined()) {
-        VisitExpr(op->predicate.value());
-      }
       StmtExprVisitor::VisitExpr_(op);
     }
     void VisitExpr_(const CallNode *op) final {
@@ -246,6 +238,29 @@ private:
     }
 
   private:
+    // An explicit access predicate has no lowering: the vectorizer writes
+    // whole chunks under a mask, so honouring one would need a second
+    // predicate mask or a destination read-back, and dropping it would turn a
+    // conditional access into an unconditional one. The field's mere presence
+    // is rejected, including `True`, a provably-true expression, `False` and a
+    // runtime value -- the base visitors do not descend into it, so no
+    // expression analysis is needed. This covers the whole converting region:
+    // unit-level, region-level and nested reads/writes alike. It is limited to
+    // the access-node predicate, not VMI mask arguments or the same-named
+    // SBlockRealize field.
+    void RejectPredicate(const Optional<PrimExpr> &predicate,
+                         const String &name) {
+      if (!predicate.defined()) {
+        return;
+      }
+      std::ostringstream oss;
+      oss << "buffer `" << name
+          << "` carries an explicit access predicate; predicated accesses "
+             "have no lowering inside a converting SIMD_VF block (the store "
+             "mask is derived from the source control flow instead)";
+      parent_->Fail("memory access", oss.str());
+    }
+
     void CheckScope(const Buffer &buffer) {
       // A buffer declared over a pointer a handle Bind produced (Bind(q,
       // A.data); DeclBuffer(B, data=q)) is a view whose storage the lane
@@ -327,20 +342,11 @@ private:
       // produce a diagnostic instead of a crash. Containers are still
       // rejected.
       auto check_meta_expr = [&](const PrimExpr &meta) {
-        // The unified reference check runs *first*, so a
-        // ghost anywhere in the metadata expression (including load
-        // indices, through any admitted wrapper node) reports the
-        // definition diagnostic before address analysis can mis-route
-        // it. The base class descends into every child expression, so
-        // the earlier hand-written node table's gap (Div/Mod/Min/Max/
-        // comparisons treated as leaves, loop-var references slipping
-        // through them) cannot recur. The metadata position additionally
-        // rejects direct loop-var references and vector-classified
-        // binds: the metadata path only remaps scalar var references.
-        RefCheck checker(this, /*metadata=*/true);
-        checker(meta);
-        // Metadata-mode classification (Sub/FloorMod/compare/
-        // StringImm propagate instead of being value-whitelist rejects).
+        // Metadata-mode classification (Sub/FloorMod/compare/StringImm
+        // propagate instead of being value-whitelist rejects). A direct
+        // loop-variable reference, or a bind whose value converts to a vector,
+        // classifies as Varying and is rejected here: the metadata path only
+        // remaps scalar var references, so it cannot carry lane semantics.
         pto_analysis::LaneUseContext ctx = MakeLaneUseContext();
         std::string why;
         pto_analysis::LaneUse use =
@@ -390,7 +396,7 @@ private:
       // body runs through the same unit-level checks. Neither the shell nor
       // its body depends on the trip count being known at compile time: the
       // bound is copied through verbatim, so a runtime extent is admitted as
-      // well. A constant extent must still be positive; a runtime extent is
+      // well. A constant extent must be non-negative; a runtime extent is
       // the program's contract (the same assumption any `for` carries).
       // Non-serial kinds stay rejected at this stage.
       if (op->kind != ForKind::kSerial) {
@@ -454,15 +460,6 @@ private:
                         "variables are gone or re-bound)");
         }
       }
-      // Every other expression position runs the reference check; the shell
-      // bounds must too. Without it a variable that is never defined anywhere
-      // is copied through verbatim into the output (the shell is rebuilt from
-      // these very expressions).
-      CheckDefinedVars(op->min);
-      CheckDefinedVars(op->extent);
-      if (op->step.defined()) {
-        CheckDefinedVars(op->step.value());
-      }
       // A bound that mentions no lane variable is not automatically supported:
       // the shell is copied into the vectorized loop header, so an opaque call
       // would run once per chunk instead of once per source iteration and its
@@ -491,9 +488,8 @@ private:
         admit_bound(op->extent, "extent");
       }
       defined_loop_vars_.insert(op->loop_var.get());
-      // The range is a fact, not an assumption: a predicate like `_t < extent`
-      // is provably true here, and the same fact is bound in Legalize before it
-      // normalises a predicate away.
+      // Record the range as a fact for the lane/metadata analysis that runs
+      // inside the shell body.
       analyzer_.Bind(op->loop_var, Range::FromMinExtent(op->min, op->extent),
                      /*allow_override=*/true);
       Map<Var, PrimExpr> saved_env = bind_env_;
@@ -504,17 +500,24 @@ private:
       classified_ = std::move(saved_classified);
       defined_loop_vars_.erase(op->loop_var.get());
     }
+    // A conditional is admitted when its condition and both arms are
+    // convertible. The condition is an ordinary compute value (whitelist,
+    // cast/operation-type rules and lane classification, which also classifies
+    // its buffer accesses); the region-wide access checks already cover scope,
+    // volatile, dtype and predicates. Both arms are checked from the parent
+    // analysis environment: a Bind defined inside one arm is scoped to that
+    // arm and cannot leak into the sibling arm or into the statements after the
+    // conditional.
     void VisitStmt_(const IfThenElseNode *op) final {
-      // The restricted lane-varying conditional forms are admitted.
-      // LegalizeParallelToPTO rewrites them into the Select form
-      // before VectorizeParallelToPTO runs, so the admitted shape is exactly
-      // what Legalize can rewrite: buffer stores, no-ops, a SeqStmt of those,
-      // or a nested conditional whose destinations are lane-varying
-      // (lane-uniform stores stay rejected by the store check).
+      if (!op->condition.dtype().is_bool()) {
+        std::ostringstream oss;
+        oss << "if condition must be bool, got " << op->condition.dtype();
+        parent_->Fail("type", oss.str());
+      }
       CheckComputeValue(op->condition, "if condition");
-      CheckConditionalBranch(op->then_case, "then");
+      VisitArmScoped(op->then_case);
       if (op->else_case.defined()) {
-        CheckConditionalBranch(op->else_case.value(), "else");
+        VisitArmScoped(op->else_case.value());
       }
     }
     void VisitStmt_(const WhileNode *) final {
@@ -554,58 +557,34 @@ private:
                     "supported");
     }
     void VisitStmt_(const BindNode *op) final {
-      // Self/forward reference is rejected before registering.
-      bool self_ref = false;
-      PostOrderVisit(op->value, [&](const ObjectRef &n) {
-        if (auto *v = n.as<VarNode>()) {
-          if (v == op->var.get()) {
-            self_ref = true;
-          }
-        }
-      });
-      if (self_ref) {
-        std::ostringstream oss;
-        oss << "bind `" << op->var->name_hint
-            << "` references itself in its definition";
-        parent_->Fail("expression", oss.str());
-      }
-      // Bind right-hand sides run the shared
-      // compute-value admission (whitelist, cast plans, op types,
-      // references, lane classification) — the same entry as Evaluate
-      // and store values.
+      // Bind right-hand sides run the shared compute-value admission
+      // (whitelist, cast plans, operation types, lane classification) — the
+      // same entry as Evaluate and store values. The classification is
+      // registered only after the analysis succeeded.
       pto_analysis::LaneUse use = CheckComputeValue(
           op->value, "bind `" + op->var->name_hint + "` value");
-      // Register only after the analysis succeeded.
       bind_env_.Set(op->var, op->value);
       classified_.Set(op->var,
                       Integer(use == pto_analysis::LaneUse::kUniform ? 0 : 1));
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitStmt_(const EvaluateNode *op) final {
-      // An Evaluate value is a compute value — same admission as
-      // Bind RHS and store values (it previously ran no lane
-      // classification, so a StringImm reached Vectorize's internal
-      // error).
+      // An Evaluate value is a compute value — same admission as a Bind RHS
+      // and a store value.
       CheckComputeValue(op->value, "evaluate value");
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitStmt_(const BufferStoreNode *op) final {
-      // The store value runs the shared compute-value
-      // admission (whitelist, cast plans, op types, references, lane
-      // classification).
+      // The store value runs the shared compute-value admission (whitelist,
+      // cast plans, operation types, lane classification). The access itself is
+      // checked against the layout; a store does not become supported just
+      // because the enclosing If/Serial is supported.
       CheckComputeValue(op->value, "store value");
-      // Store indices get the same unified reference check — the
-      // address continuity proof can cancel a common ghost offset and
-      // must not double as a definition check.
-      CheckDefinedVars(op->indices);
-      VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate);
+      VerifyAccess(op->buffer, op->indices, /*is_write=*/true);
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitExpr_(const BufferLoadNode *op) final {
-      // Load indices are checked against the same definition
-      // environment as values and store indices.
-      CheckDefinedVars(op->indices);
-      VerifyAccess(op->buffer, op->indices, /*is_write=*/false, op->predicate);
+      VerifyAccess(op->buffer, op->indices, /*is_write=*/false);
       StmtExprVisitor::VisitExpr_(op);
     }
 
@@ -631,121 +610,25 @@ private:
       return ctx;
     }
 
-    // Statements allowed inside a conditional branch under T.Parallel: the
-    // branch must stay rewritable as Select arm(s) — buffer stores, no-ops,
-    // SeqStmt of those, or a nested conditional (which recurses through the
-    // same checks).
-    void CheckConditionalBranch(const Stmt &stmt, const char *which) {
-      if (const auto *seq = stmt.as<SeqStmtNode>()) {
-        for (const Stmt &sub : seq->seq) {
-          CheckConditionalBranch(sub, which);
-        }
-        return;
-      }
-      if (const auto *nested = stmt.as<IfThenElseNode>()) {
-        VisitStmt_(nested);
-        return;
-      }
-      if (const auto *store = stmt.as<BufferStoreNode>()) {
-        // The access check is the whole admission here: a destination that is
-        // continuous under the layout (start + lane over the full chunk) is
-        // per-lane and can be paired; anything else -- interleaved,
-        // lane-uniform or data-dependent -- is rejected by it with a precise
-        // diagnostic.
-        VisitStmt_(store);
-        return;
-      }
-      if (pto_analysis::IsNoOpStmt(stmt)) {
-        return;
-      }
-      std::ostringstream oss;
-      oss << "If " << which
-          << "-branch under T.Parallel must be buffer stores, nested "
-             "conditionals or no-ops (the Select-rewritable shape); other "
-             "statements are not supported at this stage";
-      parent_->Fail("loop structure", oss.str());
+    // Visit one If arm from the parent analysis environment. The definitions
+    // of one arm are scoped to that arm: a Bind registered inside cannot make
+    // the sibling arm or a later sibling statement classify differently. Serial
+    // loop variables register/erase themselves, so no extra loop state is
+    // saved here.
+    void VisitArmScoped(const Stmt &arm) {
+      Map<Var, PrimExpr> saved_env = bind_env_;
+      Map<Var, Integer> saved_classified = classified_;
+      StmtExprVisitor::VisitStmt(arm);
+      bind_env_ = std::move(saved_env);
+      classified_ = std::move(saved_classified);
     }
 
-    // The unified reference check. One StmtExprVisitor
-    // covers every expression position — values, load/store indices and
-    // metadata node/value — relying on the base class's complete descent
-    // (BufferLoad indices and every wrapper node the admission tables
-    // accept are all visited). Every Var must be the loop var, a bind
-    // defined earlier in this unit, or a definition in the lexical
-    // snapshot; the metadata position additionally rejects direct
-    // loop-var references and vector-classified binds because the
-    // metadata path only remaps scalar var references.
-    class RefCheck : public StmtExprVisitor {
-    public:
-      RefCheck(UnitVisitor *parent, bool metadata)
-          : parent_(parent), metadata_(metadata) {}
-      void VisitExpr_(const VarNode *v) final {
-        if (parent_->serial_var_.defined() && v == parent_->serial_var_.get()) {
-          // The kept coordinate becomes the new outer serial loop
-          // variable. It is a uniform scalar and is not rewritten by the
-          // metadata remap, so a direct metadata reference stays legal.
-          return;
-        }
-        if (v == parent_->loop_var_.get()) {
-          if (metadata_) {
-            parent_->parent_->Fail(
-                "expression",
-                "AttrStmt metadata directly references the loop variable "
-                "(even if algebraically uniform); the metadata path cannot "
-                "rewrite it");
-          }
-          return;
-        }
-        if (parent_->bind_env_.count(GetRef<Var>(v))) {
-          if (metadata_ && parent_->classified_.count(GetRef<Var>(v))) {
-            Integer cls = parent_->classified_[GetRef<Var>(v)];
-            if (cls->value != 0) {
-              std::ostringstream oss;
-              oss << "AttrStmt metadata references bind `" << v->name_hint
-                  << "` whose value converts to a vector; metadata must "
-                     "stay scalar";
-              parent_->parent_->Fail("expression", oss.str());
-            }
-          }
-          return;
-        }
-        if (parent_->external_defs_.count(v) != 0) {
-          return;
-        }
-        if (parent_->defined_loop_vars_.count(v) != 0) {
-          // Induction variable of an admitted serial shell; it is
-          // lane-uniform and in lexical scope inside the shell body.
-          return;
-        }
-        std::ostringstream oss;
-        oss << "variable `" << v->name_hint
-            << "` is used but never defined in this kernel";
-        parent_->parent_->Fail("expression", oss.str());
-      }
-
-    private:
-      UnitVisitor *parent_;
-      bool metadata_;
-    };
-
-    void CheckDefinedVars(const PrimExpr &expr) {
-      RefCheck checker(this, /*metadata=*/false);
-      checker(expr);
-    }
-    void CheckDefinedVars(const Array<PrimExpr> &indices) {
-      RefCheck checker(this, /*metadata=*/false);
-      for (const auto &idx : indices) {
-        checker(idx);
-      }
-    }
-
-    // One admission entry for every compute-value position (Bind
-    // RHS, Evaluate, store value): whitelist, cast plans, operation
-    // types, reference check and lane classification. Before this only
-    // the Bind path ran the lane classification, so a value the
-    // whitelist lets through but that is not a legal scalar computation
-    // (e.g. an external vector Var) reached Vectorize through Evaluate or
-    // a store. `what` is the diagnostic prefix for the position.
+    // One admission entry for every compute-value position (Bind RHS,
+    // Evaluate, store value, If condition): whitelist, cast plans, operation
+    // types and lane classification. The classification also routes every
+    // BufferLoad through the shared address analysis, so an unsupported access
+    // in a condition is reported here. `what` is the diagnostic prefix for the
+    // position.
     pto_analysis::LaneUse CheckComputeValue(const PrimExpr &value,
                                             const std::string &what) {
       if (auto reason = pto_analysis::FindUnsupportedExprNode(value)) {
@@ -753,7 +636,6 @@ private:
       }
       CheckValueCasts(value);
       CheckBinaryOpTypes(value);
-      CheckDefinedVars(value);
       pto_analysis::LaneUseContext ctx = MakeLaneUseContext();
       std::string why;
       pto_analysis::LaneUse use =
@@ -770,8 +652,8 @@ private:
      * operands run through the same check, and the arithmetic kinds
      * additionally apply the VMI operation matrix. `vmi_op` carries the
      * kind's VMI op for Add/Sub/Mul/Div (vadd/vsub/vmul/vdiv) and is
-     * nullptr for the relational / boolean kinds that Legalize and
-     * Vectorize express as vcmp+vsel / vand|vor|vnot (recursion only).
+     * nullptr for the relational / boolean kinds that Vectorize expresses as
+     * vcmp+vsel / vand|vor|vnot (recursion only).
      * The unary Not and the three-operand Select are handled separately
      * by the caller. */
     struct BinaryOperands {
@@ -845,10 +727,9 @@ private:
               return;
             }
             // Select, like the relational / boolean nodes of
-            // GetBinaryOperands, is expressed by Legalize and Vectorize as
-            // vcmp+vsel. Operands recurse through the same check, so lane
-            // classification and dtype rules still apply to whatever feeds
-            // them.
+            // GetBinaryOperands, is expressed by Vectorize as vcmp+vsel.
+            // Operands recurse through the same check, so lane classification
+            // and dtype rules still apply to whatever feeds them.
             if (const auto *sel = e.as<SelectNode>()) {
               if (sel->true_value.dtype().is_bool() ||
                   sel->false_value.dtype().is_bool()) {
@@ -864,12 +745,10 @@ private:
               check(notn->a);
               return;
             }
-            // Min/Max are rewritten to Select by Legalize, but their operands
-            // must still pass the same type rules here (e.g. the
-            // integer-bitwise ban).
+            // Min/Max lower to an ordered compare plus a value select, so a
+            // bool result has no lane-mask lowering; their operands must still
+            // pass the same type rules here (e.g. the integer-bitwise ban).
             if (const auto *minn = e.as<MinNode>()) {
-              // Legalize rewrites Min/Max to Select, which would introduce a
-              // bool-ordered comparison and a bool-valued Select after Verify.
               if (minn->dtype.is_bool()) {
                 LOG(FATAL) << "[VerifyParallelToPTO] type: Min/Max of bool "
                               "operands has no lane-mask lowering";
@@ -879,8 +758,8 @@ private:
               return;
             }
             if (const auto *maxn = e.as<MaxNode>()) {
-              // Same gate as Min: Legalize rewrites Max to Select, which would
-              // introduce a bool-ordered compare and a bool-valued Select.
+              // Same gate as Min: the compare+select lowering needs a numeric
+              // element type.
               if (maxn->dtype.is_bool()) {
                 LOG(FATAL) << "[VerifyParallelToPTO] type: Min/Max of bool "
                               "operands has no lane-mask lowering";
@@ -1095,13 +974,10 @@ private:
     }
 
     void VerifyAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
-                      bool is_write, const Optional<PrimExpr> &predicate) {
-      // The predicate *value* is admitted by AdmitPredicates, which runs once
-      // per converting region and owns the lexical facts. Only the reference
-      // check is repeated here, next to the access it belongs to.
-      if (predicate.defined()) {
-        CheckDefinedVars(predicate.value());
-      }
+                      bool is_write) {
+      // An access predicate is rejected region-wide before the unit walk (see
+      // RegionVisitor::RejectPredicate); only the address pattern is judged
+      // here.
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, &analyzer_,
@@ -1153,21 +1029,14 @@ private:
   // thread_extent bindings, flat binds, buffer allocations/declarations
   // — enters the environment at its lexical position and leaves it when
   // the enclosing scope exits. A unit is verified against a snapshot of
-  // this environment at the unit's position, so a sibling scope's
-  // definitions can no longer leak in and legitimately-defined outer
-  // scalars (blockIdx, outer binds) are no longer rejected.
+  // this environment at the unit's position, which is exactly the set of
+  // external scalars the lane classification may consult.
   // ------------------------------------------------------------------
   void VisitStmt_(const ForNode *op) final {
     if (op->kind != ForKind::kParallel) {
       std::set<const VarNode *> saved = defs_;
       defs_.insert(op->loop_var.get());
-      // An enclosing loop range is a fact a predicate inside a nested
-      // converting region may rest on (`j < 8`), so it travels with the
-      // traversal and is handed to the region's admission walk.
-      outer_ranges_.push_back(
-          {op->loop_var, Range::FromMinExtent(op->min, op->extent)});
       StmtExprVisitor::VisitStmt_(op);
-      outer_ranges_.pop_back();
       defs_ = std::move(saved);
       return;
     }
@@ -1204,13 +1073,6 @@ private:
     // so any view declared over it is rejected by CheckScope. Plain PTO
     // functions without a converting region keep their behaviour.
     defs_.insert(op->var.get());
-    // A Bind that stays valid around the converting region is a shared fact for
-    // its predicates (the same safety rule the region walk applies: a snapshot
-    // over memory must stay opaque).
-    if (!op->value.dtype().is_handle() &&
-        pto_analysis::IsSafelyReevaluableValue(op->value)) {
-      outer_binds_.Set(op->var, op->value);
-    }
     StmtExprVisitor::VisitStmt_(op);
   }
 
@@ -1307,13 +1169,6 @@ private:
     // Region-level checks across the whole converting region.
     RegionVisitor region_visitor(this);
     region_visitor(region);
-
-    // Access-predicate admission, with the lexical facts a predicate may rest
-    // on (enclosing loop ranges, scalar Bind values). A hand-written VMI region
-    // without a unit keeps its old behaviour.
-    if (!units.empty()) {
-      AdmitPredicates(region);
-    }
 
     // Per-unit checks in order (multiple sequential units OK) against the
     // lexical definition snapshot at each unit's position.
@@ -1447,28 +1302,6 @@ private:
     unit_visitor(body_to_verify);
   }
 
-  // Region-level statements (between/around the Parallel units)
-  // previously only *registered* definitions without scanning their
-  // expressions, so an undefined var in a region-level Bind RHS (or
-  // AttrStmt metadata, or serial-For bounds) leaked into the output
-  // unchecked. Check that every Var is defined in the current lexical
-  // environment; call sites run this *before* registering new
-  // definitions so lexical order is preserved (a self reference is
-  // undefined too).
-  void CheckRegionExprDefined(const PrimExpr &expr, const char *what) {
-    PostOrderVisit(expr, [&](const ObjectRef &node) {
-      if (const auto *v = node.as<VarNode>()) {
-        if (defs_.count(v) == 0) {
-          std::ostringstream oss;
-          oss << what << " references variable `" << v->name_hint
-              << "` which is not defined in the lexical scope of this "
-                 "SIMD_VF region";
-          Fail("expression", oss.str());
-        }
-      }
-    });
-  }
-
   // Walk the converting region in statement order, mirroring the wrapper
   // kinds DiscoverUnits descends (For/SeqStmt/AttrStmt/SBlock/
   // SBlockRealize). Definitions before a unit (flat binds, serial loop
@@ -1476,202 +1309,9 @@ private:
   // verified against the environment at its position. Parallel Fors are
   // the discovered units themselves; IfThenElse/While cannot contain
   // units (the scan rejected that), and unit bodies belong to the
-  // UnitVisitor.
-  // Predicate admission for one converting region.
-  //
-  // A predicate has no lowering: the vectorizer writes whole chunks, so
-  // honouring one would need a store mask or a destination read-back, and
-  // dropping it would turn a conditional access into an unconditional one. Only
-  // a predicate that provably holds everywhere is therefore admitted, and
-  // Legalize's region-wide normaliser then clears the field before folding.
-  //
-  // The walk carries the lexical facts the predicate may rest on -- the
-  // enclosing loop ranges and the scalar `Bind` values -- because a predicate
-  // like `j < 8` over an outer serial index is provable only with them. Both
-  // passes track the same facts, which is what keeps their verdicts aligned.
-  void AdmitPredicates(const Stmt &body) {
-    class Admission : public StmtExprVisitor {
-    public:
-      Admission(VerifyParallelToPTOImpl *parent, std::set<const VarNode *> defs,
-                const Map<Var, PrimExpr> &outer_env,
-                const std::vector<std::pair<Var, Range>> &outer_ranges)
-          : parent_(parent), defs_(std::move(defs)), env_(outer_env) {
-        for (const auto &entry : outer_ranges) {
-          analyzer_.Bind(entry.first, entry.second, /*allow_override=*/true);
-        }
-      }
-
-      // Every scope owner saves and restores BOTH halves of the fact context.
-      // Restoring only `defs_` would leave a branch-local Bind value visible
-      // after its scope ends, so a later predicate could be proven from a value
-      // that is not in scope.
-      void EnterScope(std::set<const VarNode *> *saved_defs,
-                      Map<Var, PrimExpr> *saved_env) {
-        *saved_defs = defs_;
-        *saved_env = env_;
-      }
-      void LeaveScope(std::set<const VarNode *> *saved_defs,
-                      Map<Var, PrimExpr> *saved_env) {
-        defs_ = std::move(*saved_defs);
-        env_ = std::move(*saved_env);
-      }
-
-      void VisitStmt_(const ForNode *op) final {
-        analyzer_.Bind(op->loop_var, Range::FromMinExtent(op->min, op->extent),
-                       /*allow_override=*/true);
-        std::set<const VarNode *> saved_defs;
-        Map<Var, PrimExpr> saved_env;
-        EnterScope(&saved_defs, &saved_env);
-        defs_.insert(op->loop_var.get());
-        StmtExprVisitor::VisitStmt_(op);
-        LeaveScope(&saved_defs, &saved_env);
-      }
-      void VisitStmt_(const IfThenElseNode *op) final {
-        VisitExpr(op->condition);
-        {
-          std::set<const VarNode *> saved_defs;
-          Map<Var, PrimExpr> saved_env;
-          EnterScope(&saved_defs, &saved_env);
-          VisitStmt(op->then_case);
-          LeaveScope(&saved_defs, &saved_env);
-        }
-        if (op->else_case.defined()) {
-          std::set<const VarNode *> saved_defs;
-          Map<Var, PrimExpr> saved_env;
-          EnterScope(&saved_defs, &saved_env);
-          VisitStmt(op->else_case.value());
-          LeaveScope(&saved_defs, &saved_env);
-        }
-      }
-      void VisitStmt_(const WhileNode *op) final {
-        VisitExpr(op->condition);
-        std::set<const VarNode *> saved_defs;
-        Map<Var, PrimExpr> saved_env;
-        EnterScope(&saved_defs, &saved_env);
-        StmtExprVisitor::VisitStmt_(op);
-        LeaveScope(&saved_defs, &saved_env);
-      }
-      void VisitStmt_(const AttrStmtNode *op) final {
-        std::set<const VarNode *> saved_defs;
-        Map<Var, PrimExpr> saved_env;
-        EnterScope(&saved_defs, &saved_env);
-        StmtExprVisitor::VisitStmt_(op);
-        LeaveScope(&saved_defs, &saved_env);
-      }
-      void VisitStmt_(const SBlockNode *op) final {
-        VisitScopedBlock(op->iter_vars, op->alloc_buffers, op->body);
-      }
-      void VisitStmt_(const SBlockRealizeNode *op) final {
-        VisitScopedBlock(op->block->iter_vars, op->block->alloc_buffers,
-                         op->block->body);
-      }
-      void VisitStmt_(const BindNode *op) final {
-        StmtExprVisitor::VisitStmt_(op);
-        defs_.insert(op->var.get());
-        // A Bind is an SSA snapshot. Only a value that cannot observe state may
-        // be re-expanded in a predicate; `old = a[i]` must stay opaque, or
-        // `old == a[i]` after a store would be proven from a re-read.
-        if (!op->value.dtype().is_handle() &&
-            pto_analysis::IsSafelyReevaluableValue(op->value)) {
-          env_.Set(op->var, op->value);
-        }
-      }
-      void VisitStmt_(const AllocBufferNode *op) final {
-        defs_.insert(op->buffer->data.get());
-        StmtExprVisitor::VisitStmt_(op);
-      }
-      void VisitStmt_(const DeclBufferNode *op) final {
-        defs_.insert(op->buffer->data.get());
-        StmtExprVisitor::VisitStmt_(op);
-      }
-      // The predicate field of a load/store is not on the base visitor's
-      // descent path, so both access kinds admit it explicitly. This is the one
-      // place a predicate is judged: references first (against the lexical
-      // environment), then whether it provably holds. Doing both here keeps a
-      // region-level load from slipping through the reference check that the
-      // store path already had.
-      void VisitStmt_(const BufferStoreNode *op) final {
-        Admit(op->predicate, op->buffer->name);
-        StmtExprVisitor::VisitStmt_(op);
-      }
-      void VisitExpr_(const BufferLoadNode *op) final {
-        Admit(op->predicate, op->buffer->name);
-        StmtExprVisitor::VisitExpr_(op);
-      }
-
-    private:
-      void VisitScopedBlock(const Array<IterVar> &iter_vars,
-                            const Array<Buffer> &alloc_buffers,
-                            const Stmt &body) {
-        std::set<const VarNode *> saved_defs;
-        Map<Var, PrimExpr> saved_env;
-        EnterScope(&saved_defs, &saved_env);
-        for (const IterVar &iv : iter_vars) {
-          defs_.insert(iv->var.get());
-        }
-        for (const Buffer &buffer : alloc_buffers) {
-          defs_.insert(buffer->data.get());
-        }
-        StmtExprVisitor::VisitStmt(body);
-        LeaveScope(&saved_defs, &saved_env);
-      }
-
-      void Admit(const Optional<PrimExpr> &predicate, const String &name) {
-        if (!predicate.defined()) {
-          return;
-        }
-        // Runs before any simplification: folding `True | ghost` to True would
-        // hide the undefined reference.
-        PostOrderVisit(predicate.value(), [&](const ObjectRef &node) {
-          if (const auto *var = node.as<VarNode>()) {
-            if (defs_.count(var) == 0) {
-              std::ostringstream oss;
-              oss << "buffer `" << name
-                  << "` carries an access predicate that references variable `"
-                  << var->name_hint
-                  << "`, which is not defined in the lexical scope of this "
-                     "SIMD_VF region";
-              parent_->Fail("expression", oss.str());
-            }
-          }
-        });
-        // The predicate is an expression position like any other, and it is
-        // dropped after admission. An unadmitted node that the analyzer folds
-        // away (`True | call_extern(...)`, `True | (p % 2 == 0)`) would
-        // therefore never be seen by a later pass -- an external call could
-        // even carry a side effect that the removal silently discards. Run the
-        // same whitelist the compute-value positions run, on the original tree
-        // and before the truth proof.
-        if (auto reason =
-                pto_analysis::FindUnsupportedExprNode(predicate.value())) {
-          parent_->Fail("expression", "access predicate on buffer `" +
-                                          std::string(name) +
-                                          "`: " + reason.value());
-        }
-        if (!pto_analysis::IsProvablyTruePredicate(predicate.value(),
-                                                   &analyzer_, env_)) {
-          std::ostringstream oss;
-          oss << "buffer `" << name
-              << "` carries an access predicate that is not provably true; a "
-                 "predicated access has no lowering, so only a "
-                 "compile-time-true predicate is accepted (and then ignored)";
-          parent_->Fail("memory access", oss.str());
-        }
-      }
-
-      VerifyParallelToPTOImpl *parent_;
-      arith::Analyzer analyzer_;
-      Map<Var, PrimExpr> env_;
-      std::set<const VarNode *> defs_;
-    };
-    // Seed with the definition snapshot at the region's lexical position
-    // (parameters, enclosing block variables, allocations before the region)
-    // and the facts that stay valid across it: enclosing loop ranges and the
-    // scalar Binds defined outside this region.
-    Admission admission(this, defs_, outer_binds_, outer_ranges_);
-    admission(body);
-  }
-
+  // UnitVisitor. General expression legality is not re-checked here: the
+  // frontend/TIR checks own it, and the unit visitor classifies every
+  // expression it converts.
   void WalkRegion(const Stmt &stmt, const std::vector<For> &units,
                   int64_t lanes, size_t *next_unit) {
     if (const auto *for_node = stmt.as<ForNode>()) {
@@ -1683,30 +1323,15 @@ private:
         ++*next_unit;
         return;
       }
-      // The serial loop bounds are expression positions too.
-      // The step is one as well (the base statement visitors do
-      // not descend into For::step).
-      SetRegionContext();
-      CheckRegionExprDefined(for_node->min, "serial loop min");
-      CheckRegionExprDefined(for_node->extent, "serial loop extent");
-      if (for_node->step.defined()) {
-        CheckRegionExprDefined(for_node->step.value(), "serial loop step");
-      }
       std::set<const VarNode *> saved = defs_;
       defs_.insert(for_node->loop_var.get());
       WalkRegion(for_node->body, units, lanes, next_unit);
       defs_ = std::move(saved);
       return;
     }
-    if (const auto *assertion = stmt.as<AssertStmtNode>()) {
-      // A region-level assertion is an expression position: its condition
-      // must reference defined values. The node has no body (only the
-      // condition, error kind and message parts), so nothing else is
-      // walked; an assertion *inside* a unit stays rejected by the unit
-      // statement visitor.
-      SetRegionContext();
-      CheckRegionExprDefined(assertion->condition,
-                             "region-level assert condition");
+    if (stmt.as<AssertStmtNode>() != nullptr) {
+      // No body and no definitions; an assertion inside a unit stays rejected
+      // by the unit statement visitor.
       return;
     }
     if (const auto *seq = stmt.as<SeqStmtNode>()) {
@@ -1716,22 +1341,10 @@ private:
       return;
     }
     if (const auto *attr = stmt.as<AttrStmtNode>()) {
-      // Region-level metadata (node/value) is scanned for
-      // undefined references before descending.
-      SetRegionContext();
-      if (auto ne = attr->node.try_cast<ObjectRef>()) {
-        if (const auto *pe = ne.value().as<PrimExprNode>()) {
-          CheckRegionExprDefined(GetRef<PrimExpr>(pe),
-                                 "region-level AttrStmt metadata");
-        }
-      }
-      CheckRegionExprDefined(attr->value, "region-level AttrStmt metadata");
       // The body is a nested statement scope.
-      {
-        std::set<const VarNode *> saved = defs_;
-        WalkRegion(attr->body, units, lanes, next_unit);
-        defs_ = std::move(saved);
-      }
+      std::set<const VarNode *> saved = defs_;
+      WalkRegion(attr->body, units, lanes, next_unit);
+      defs_ = std::move(saved);
       return;
     }
     if (const auto *block = stmt.as<SBlockNode>()) {
@@ -1759,11 +1372,6 @@ private:
       return;
     }
     if (const auto *bind = stmt.as<BindNode>()) {
-      // The region-level Bind RHS is checked against the
-      // pre-registration environment (lexical order), then the
-      // definition itself is registered.
-      SetRegionContext();
-      CheckRegionExprDefined(bind->value, "region-level bind");
       defs_.insert(bind->var.get());
       return;
     }
@@ -1775,32 +1383,14 @@ private:
       defs_.insert(decl->buffer->data.get());
       return;
     }
-    // Statements that contribute no definitions are still
-    // expression positions. A store, an Evaluate, a branch or a while
-    // outside the Parallel units previously ended the walk silently, so
-    // an undefined variable in any of their expression fields passed
-    // Verify and stayed in the output.
-    if (const auto *store = stmt.as<BufferStoreNode>()) {
-      SetRegionContext();
-      CheckRegionExprDefined(store->value, "region-level store value");
-      for (const auto &idx : store->indices) {
-        CheckRegionExprDefined(idx, "region-level store index");
-      }
-      // The predicate (references and provable truth) is admitted by
-      // AdmitPredicates for every load and store alike.
-      return;
-    }
-    if (const auto *eval = stmt.as<EvaluateNode>()) {
-      SetRegionContext();
-      CheckRegionExprDefined(eval->value, "region-level evaluate value");
+    if (stmt.as<BufferStoreNode>() != nullptr ||
+        stmt.as<EvaluateNode>() != nullptr) {
       return;
     }
     if (const auto *ite = stmt.as<IfThenElseNode>()) {
       // A Parallel under control flow is rejected by ScanPtoRegion, so
       // the branches carry plain statements only; branch-local
       // definitions must not leak to later siblings.
-      SetRegionContext();
-      CheckRegionExprDefined(ite->condition, "region-level branch condition");
       {
         std::set<const VarNode *> saved = defs_;
         WalkRegion(ite->then_case, units, lanes, next_unit);
@@ -1814,9 +1404,6 @@ private:
       return;
     }
     if (const auto *while_node = stmt.as<WhileNode>()) {
-      SetRegionContext();
-      CheckRegionExprDefined(while_node->condition,
-                             "region-level while condition");
       std::set<const VarNode *> saved = defs_;
       WalkRegion(while_node->body, units, lanes, next_unit);
       defs_ = std::move(saved);
@@ -1835,11 +1422,6 @@ private:
   // over one of these pointers is a view the lane analysis cannot follow, so
   // every access to it is rejected (see CheckScope).
   std::set<const VarNode *> handle_bind_targets_;
-  // Facts that stay valid around a converting region and must reach its
-  // predicate admission: scalar Binds defined outside it and the enclosing loop
-  // ranges. Restricted to safely re-evaluable Binds, like the region walk.
-  Map<Var, PrimExpr> outer_binds_;
-  std::vector<std::pair<Var, Range>> outer_ranges_;
   // Data Vars of AllocBuffers annotated tirx.volatile (collected
   // function-wide by CollectVolatileAllocs; identity-matched at every
   // access inside a converting region).

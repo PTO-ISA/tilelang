@@ -651,13 +651,11 @@ public:
   void VisitExpr_(const ModNode *) final { MarkUnsupported("Mod"); }
   void VisitExpr_(const FloorDivNode *) final { MarkUnsupported("FloorDiv"); }
   void VisitExpr_(const FloorModNode *) final { MarkUnsupported("FloorMod"); }
-  // Min/Max are admitted here — Verify runs before
-  // LegalizeParallelToPTO, which rewrites them into the Select form before
-  // VectorizeParallelToPTO consumes the unit.
+  // Min/Max lower directly to an ordered compare plus a value select in
+  // VectorizeParallelToPTO.
   void VisitExpr_(const MinNode *op) final { ExprVisitor::VisitExpr_(op); }
   void VisitExpr_(const MaxNode *op) final { ExprVisitor::VisitExpr_(op); }
-  // Select + relational ops (the shape Legalize produces and Vectorize
-  // lowers to vcmp/vcmps + vsel).
+  // Select + relational ops (Vectorize lowers them to vcmp/vcmps + vsel).
   void VisitExpr_(const EQNode *op) final { ExprVisitor::VisitExpr_(op); }
   void VisitExpr_(const NENode *op) final { ExprVisitor::VisitExpr_(op); }
   void VisitExpr_(const LTNode *op) final { ExprVisitor::VisitExpr_(op); }
@@ -895,27 +893,6 @@ PtoRegionScan ScanPtoRegion(const Stmt &region) {
   return scan;
 }
 
-bool IsNoOpStmt(const Stmt &stmt) {
-  // A no-op statement carries no work: an Evaluate of an IntImm constant
-  // (e.g. a simplified identity else store; treating it as "no else"
-  // yields the correct masked-update form), an empty SeqStmt, or a SeqStmt
-  // whose every element is itself a no-op. One shared implementation so
-  // the branch shapes Verify admits are exactly the ones Legalize
-  // rewrites.
-  if (const auto *eval = stmt.as<EvaluateNode>()) {
-    return eval->value.as<IntImmNode>() != nullptr;
-  }
-  if (const auto *seq = stmt.as<SeqStmtNode>()) {
-    for (const Stmt &s : seq->seq) {
-      if (!IsNoOpStmt(s)) {
-        return false;
-      }
-    }
-    return true;
-  }
-  return false;
-}
-
 std::string LaneUseToString(LaneUse use) {
   switch (use) {
   case LaneUse::kUniform:
@@ -1086,8 +1063,8 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
     b = &fmod->b;
     known_op = metadata_mode;
   } else if (const auto *minn = expr.as<MinNode>()) {
-    // Min/Max classify like the comparisons in value mode too;
-    // LegalizeParallelToPTO rewrites them into Select before Vectorize.
+    // Min/Max classify like the comparisons in value mode too; Vectorize
+    // lowers them to an ordered compare plus a value select.
     a = &minn->a;
     b = &minn->b;
     known_op = true;
@@ -1802,57 +1779,6 @@ const RelationalKind *RelationalByName(const char *cmp) {
   return nullptr;
 }
 
-bool IsSafelyReevaluableValue(const PrimExpr &value) {
-  class Checker : public tirx::ExprVisitor {
-  public:
-    bool safe = true;
-
-    // A load observes memory; re-expanding the bind would re-read it at a later
-    // program point. A call may read hidden state or have an effect. Neither is
-    // substitutable, so the bind var stays an opaque SSA snapshot.
-    void VisitExpr_(const tirx::BufferLoadNode *) final { safe = false; }
-    void VisitExpr_(const tirx::CallNode *) final { safe = false; }
-  };
-  Checker checker;
-  checker(value);
-  return checker.safe;
-}
-
-bool IsProvablyTruePredicate(const PrimExpr &predicate,
-                             arith::Analyzer *analyzer,
-                             const Map<Var, PrimExpr> &bind_env) {
-  // Resolve the pass's scalar Bind values first: a `Bind`-defined bool is a
-  // known value to both passes, and Verify already checked those references.
-  class BindSubstituter : public tirx::ExprMutator {
-  public:
-    explicit BindSubstituter(const Map<Var, PrimExpr> &env) : env_(env) {}
-    PrimExpr VisitExpr_(const VarNode *op) final {
-      auto it = env_.find(GetRef<Var>(op));
-      return it != env_.end() ? (*it).second : GetRef<PrimExpr>(op);
-    }
-
-  private:
-    const Map<Var, PrimExpr> &env_;
-  };
-  PrimExpr value = predicate;
-  if (!bind_env.empty()) {
-    // A Bind value may itself reference another bound var; a couple of rounds
-    // resolve the shallow chains these passes admit without a fixpoint search.
-    for (int round = 0; round < 3; ++round) {
-      BindSubstituter substituter(bind_env);
-      PrimExpr next = substituter(std::move(value));
-      if (next.same_as(value)) {
-        break;
-      }
-      value = std::move(next);
-    }
-  }
-  // No explicit Simplify here: CanProve folds the expression itself, and what
-  // decides a range-only predicate is the facts bound into the analyzer (a loop
-  // bound makes `_t < extent` provable), not an extra rewrite.
-  return analyzer->CanProve(value);
-}
-
 // Handle-valued Binds: `Bind(q, A.data)` makes q a pointer the lane analysis
 // cannot follow. Record the target Vars only; resolving their origin was
 // unsound (a handle BufferLoad holds a pointer value, not the storage that
@@ -1874,116 +1800,6 @@ void CollectHandleBindTargets(const Stmt &stmt,
   };
   Collector collector(out);
   collector(stmt);
-}
-
-StorageOrigins CollectStorageOrigins(const Stmt &body,
-                                     const Map<Var, Buffer> &buffer_map,
-                                     bool no_alias,
-                                     const Array<Var> &non_restrict_params) {
-  StorageOrigins origins;
-  origins.no_alias = no_alias;
-  for (const auto &kv : buffer_map) {
-    origins.parameters.insert(kv.second->data.get());
-  }
-  auto add_non_restrict = [&origins, &buffer_map](const Var &var) {
-    if (!var.defined()) {
-      return;
-    }
-    origins.non_restrict.insert(var.get());
-    // The frontend may name the handle parameter or its data Var.
-    if (auto buffer = buffer_map.Get(var)) {
-      origins.non_restrict.insert(buffer.value()->data.get());
-    }
-  };
-  for (const Var &var : non_restrict_params) {
-    add_non_restrict(var);
-  }
-
-  class Collector : public tirx::StmtExprVisitor {
-  public:
-    explicit Collector(StorageOrigins *out) : out_(out) {}
-    void VisitStmt_(const tirx::SBlockNode *op) final {
-      for (const Buffer &buffer : op->alloc_buffers) {
-        out_->allocations.insert(buffer->data.get());
-      }
-      auto it = op->annotations.find(tl::attr::kNonRestrictParams);
-      if (it != op->annotations.end()) {
-        if (const auto *arr = (*it).second.as<ArrayObj>()) {
-          for (const Var &var : Downcast<Array<Var>>((*it).second)) {
-            if (var.defined()) {
-              out_->non_restrict.insert(var.get());
-            }
-          }
-        }
-      }
-      tirx::StmtExprVisitor::VisitStmt_(op);
-    }
-
-    void VisitStmt_(const tirx::AllocBufferNode *op) final {
-      out_->allocations.insert(op->buffer->data.get());
-      tirx::StmtExprVisitor::VisitStmt_(op);
-    }
-
-  private:
-    StorageOrigins *out_;
-  };
-  Collector collector(&origins);
-  collector(body);
-  // Block annotations also name the handle parameter; map them to the data Var
-  // the conflict test compares, the same way the attribute path does.
-  for (const VarNode *var : std::set<const VarNode *>(origins.non_restrict)) {
-    if (auto buffer = buffer_map.Get(GetRef<Var>(var))) {
-      origins.non_restrict.insert(buffer.value()->data.get());
-    }
-  }
-  return origins;
-}
-
-bool MayConflictStorage(const BufferNode *lhs, const BufferNode *rhs,
-                        const StorageOrigins &origins) {
-  const VarNode *lhs_var = lhs->data.get();
-  const VarNode *rhs_var = rhs->data.get();
-  if (lhs_var == rhs_var) {
-    return true;
-  }
-  // Two real allocations are distinct storage by construction.
-  if (origins.allocations.count(lhs_var) != 0 &&
-      origins.allocations.count(rhs_var) != 0) {
-    return false;
-  }
-  // Two parameters are distinct only under an explicit no-alias contract, and
-  // even then a non-restrict parameter may alias any other storage.
-  if (origins.parameters.count(lhs_var) != 0 &&
-      origins.parameters.count(rhs_var) != 0) {
-    if (!origins.no_alias) {
-      return true;
-    }
-    return origins.non_restrict.count(lhs_var) != 0 ||
-           origins.non_restrict.count(rhs_var) != 0;
-  }
-  // An allocation against a parameter, or a pointer with no origin we can name,
-  // stays conservatively conflicting.
-  return true;
-}
-
-bool CollectStores(const Stmt &stmt,
-                   std::vector<const BufferStoreNode *> *out) {
-  if (const auto *store = stmt.as<BufferStoreNode>()) {
-    out->push_back(store);
-    return true;
-  }
-  if (pto::IsNoOpStmt(stmt)) {
-    return true;
-  }
-  if (const auto *seq = stmt.as<SeqStmtNode>()) {
-    for (const Stmt &s : seq->seq) {
-      if (!CollectStores(s, out)) {
-        return false;
-      }
-    }
-    return true;
-  }
-  return false;
 }
 
 } // namespace pto
