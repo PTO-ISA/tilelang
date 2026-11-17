@@ -18,7 +18,7 @@ git rm docs/drafts/pr2-parallel-mask-DELIVERY.md \
 
 ## 当前状态
 
-本地分支为 `codex/pr3900-mask`，代码基线为 `ea571d8fd859f55eb93f500f6e7840888b07a185`。本次提交包含 PR2 mask 改造、回归测试及两份临时文档，保留此前工作区改动。实现范围按《T.Parallel 对接 PTO：基于 mask 的控制流实现方案》第 1.4、3.1 节限定，完成第 3 章对应修改和旧代码清理，按第 4.1、4.3、4.4 节验证；第 4.2 节留待后续专项集成。
+交付分支为 `feat/pto-parallel-mask-control-flow`（原名 `codex/pr3900-mask`），推送目标为 `pto` 远端的 `PTO-ISA/tilelang` 仓库，代码基线为 `ea571d8fd859f55eb93f500f6e7840888b07a185`。本次提交包含 PR2 mask 改造、回归测试及两份临时文档，保留此前工作区改动。实现范围按《T.Parallel 对接 PTO：基于 mask 的控制流实现方案》第 1.4、3.1 节限定，完成第 3 章对应修改和旧代码清理，按第 4.1、4.3、4.4 节验证；第 4.2 节留待后续专项集成。
 
 原始日志、测试脚本、代码差异快照及审计文件保存在本机 `/home/qukelin/projects/local_notes/parallel-mask-delivery-20261116`。下文未注明目录的产物文件名均相对此目录；它们没有随本次代码提交入库。
 
@@ -100,4 +100,4 @@ python3 /home/qukelin/projects/local_notes/parallel-mask-delivery-20261116/audit
 - 全仓 CI、其他设备/CANN、性能量化、CAModel：本轮聚焦 PR2 收尾与已知失败跟踪，不扩展验证范围。
 - 全部 85 项设备回归、重复导出 VPTO/LLVM、PR 424 父版本对照：前轮已有证据；本轮 C++ 可执行 token、成功 PTODSL 和 PTOAS 二进制均已核对，仅重跑主机测试与 15 项代表设备回归。此次没有把历史 85 passed 算入新结果。
 - CI 工具链更新：没有已指定、已发布且包含 UBDSE 规避的 PTOAS 制品；保留现有 CI 配置，交付依赖补丁和实测路径，不能据本地结果宣称 CI 已通过。
-- 远端推送、PR 更新、发布：本次只提交到本地分支，未执行远端操作。
+- PR 创建/更新、发布：本次交付特性分支，正式提交 PR 前须按文首说明删除两份临时文档。
