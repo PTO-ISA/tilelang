@@ -659,12 +659,8 @@ def _unit_predicate(case, func):
         (lambda i: tvm.tirx.Select(i == 0, i < 2, i < 4), "a bool-valued Select has no vreg lowering"),
         (lambda i: tvm.tirx.Min(i < 2, i < 4), "Min/Max of bool operands has no lane-mask lowering"),
         (lambda i: tvm.tirx.Max(i < 2, i < 4), "Min/Max of bool operands has no lane-mask lowering"),
-        (
-            lambda i: tvm.tirx.bitwise_and(i, 1) > 0,
-            "bitwise mask combine `tirx.bitwise_and` requires bool (lane-mask) operands",
-        ),
     ],
-    ids=["bool-lt", "bool-select", "bool-min", "bool-max", "int-bitwise-and"],
+    ids=["bool-lt", "bool-select", "bool-min", "bool-max"],
 )
 def test_invalid_mask_operand_reports_unit(make_condition, reason):
     # Inject at the Verify boundary so earlier simplification cannot fold the operation.

@@ -63,7 +63,11 @@
  * masked store never writes past E.
  */
 
+#include <tvm/ffi/base_details.h>
+#include <tvm/ffi/extra/structural_equal.h>
+#include <tvm/ffi/extra/structural_hash.h>
 #include <tvm/tirx/analysis.h>
+#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
@@ -157,21 +161,9 @@ private:
   }
 
   static bool DiscardableRhs(const PrimExpr &rhs) {
-    // Positive "allowed to discard" set: a Call may disappear
-    // only when it is one of the tl.vmi.* ops this pass actually emits as
-    // a Bind RHS and that is pure/read-only by construction — vload
-    // (read), vbrc, vci, vadd, vmul and vcvt (pure), enumerated from the
-    // ConvertUnit/VmiOp call sites — or the pure tl.access_ptr address
-    // descriptor nested inside a vload operand (already whitelisted as a
-    // pure index intrinsic by IsSupportedAddressExpr). vstore never
-    // appears as a Bind RHS; any other Call — call_extern, other tl.* or
-    // an unknown op — keeps its Bind. Plain UB BufferLoads are
-    // discardable: they are ordinary reads with no write effect (the
-    // scalar "sload" binds). That "ordinary" premise is enforced by
-    // VerifyParallelToPTO, not assumed here: accesses to
-    // tirx.volatile-annotated allocations and volatile_scope attributes
-    // are rejected there, and opaque calls are already excluded
-    // from addresses.
+    // Only discard known read-only VMI calls, their address descriptors
+    // and scalar bit operations. Verify excludes volatile loads and opaque
+    // address computations, so ordinary UB reads are safe to drop too.
     static const std::set<std::string> kDiscardable = {
         "tl.vmi.vload",
         "tl.vmi.vbrc",
@@ -196,6 +188,14 @@ private:
         "tl.vmi.vand",
         "tl.vmi.vor",
         "tl.vmi.vnot",
+        "tl.vmi.pair_get",
+        "tl.vmi.vfloordiv",
+        "tl.vmi.vfloormod",
+        "tl.vmi.vshl",
+        "tl.vmi.vshls",
+        "tl.vmi.vshr",
+        "tl.vmi.vshrs",
+        "tl.vmi.vxor",
         "tl.access_ptr",
     };
     bool discardable = true;
@@ -299,8 +299,23 @@ private:
   // ------------------------------------------------------------------
   // SIMD_VF block entry
   // ------------------------------------------------------------------
+  // AllocBuffer is a flat definition visible to later siblings. Every other
+  // statement restores the owner environment on leaving its lexical scope.
+  Stmt VisitStmt(const Stmt &stmt) final {
+    if (stmt.as<AllocBufferNode>()) {
+      return StmtExprMutator::VisitStmt(stmt);
+    }
+    const size_t allocation_mark = active_allocations_.size();
+    Stmt result = StmtExprMutator::VisitStmt(stmt);
+    active_allocations_.resize(allocation_mark);
+    return result;
+  }
+
   Stmt VisitStmt_(const SBlockNode *op) final {
-    if (op->name_hint != "SIMD_VF") {
+    for (const Buffer &buffer : op->alloc_buffers) {
+      active_allocations_.push_back(buffer);
+    }
+    if (op->name_hint != "SIMD_VF" || !unit_mappings_.empty()) {
       return StmtExprMutator::VisitStmt_(op);
     }
     // Shared region scan: the same implementation Verify uses, so
@@ -320,127 +335,53 @@ private:
         << "[VectorizeParallelToPTO] internal error: parallel units lost "
            "after scan";
 
-    Stmt body = ConvertRegionBody(region, scan);
-    return SBlock(op->iter_vars, op->reads, op->writes, op->name_hint,
-                  std::move(body), op->init, op->alloc_buffers,
-                  op->match_buffers, op->annotations);
-  }
-  // Convert one SIMD_VF region body: mask plan and units.
-  Stmt ConvertRegionBody(const Stmt &region,
-                         const pto_analysis::PtoRegionScan &scan) {
-    // One inverse per unit: the same mapping feeds the lanes read, the
-    // shared-mask decision and the unit conversion below, so a region
-    // with n units inverts n times instead of 2n+1. The inversion is
-    // the expensive part (layout reshape + analyzer proofs); the
-    // mappings are small value structs.
-    std::vector<pto_analysis::PtoInverseMapping> mappings;
-    mappings.reserve(scan.units.size());
-    for (const For &unit : scan.units) {
-      mappings.push_back(pto_analysis::InvertPtoLaneLayout(unit));
-    }
-    // Lanes come from the first unit's layout; all units in one VF
-    // share the same L (Verify enforces the annotation consistency).
-    int64_t lanes = mappings[0].lanes;
-    // A full mask binding per VF, shared by the divisible units. A
-    // region whose units all have non-divisible extents never uses it
-    // (every unit builds its own per-chunk dynamic mask), so the
-    // binding is only emitted when at least one divisible unit needs
-    // it.
+    // Compute each inverse once for both mask planning and conversion.
     bool any_divisible = false;
-    for (const pto_analysis::PtoInverseMapping &mapping : mappings) {
-      if (mapping.tail_lanes == 0) {
-        any_divisible = true;
-        break;
-      }
+    for (const For &unit : scan.units) {
+      auto mapping = pto_analysis::InvertPtoLaneLayout(unit);
+      any_divisible |= mapping.tail_lanes == 0;
+      unit_mappings_.emplace(unit, std::move(mapping));
     }
-    Stmt new_region = region;
+
+    Stmt new_body = region;
     if (any_divisible) {
-      shared_mask_ = Var("mask", DataType::Bool(static_cast<int>(lanes)));
-      PrimExpr mask_value =
-          Call(DataType::Bool(static_cast<int>(lanes)), VmiOp("create_mask"),
-               {IntImm(DataType::Int(32), static_cast<int>(lanes))},
-               {{"size", IntImm(DataType::Int(32), static_cast<int>(lanes))}});
-      // Define the shared mask inside the simdvf scope attr when the
-      // region is wrapped by one: VPTO treats vecscope-region data as
-      // region-local and rejects pset values crossing the boundary.
-      const auto *scope_attr = new_region.as<AttrStmtNode>();
-      if (scope_attr != nullptr && scope_attr->attr_key == "tl.simdvf_scope") {
-        new_region = AttrStmt(
+      // Verify enforces the same lane count across all units in the VF.
+      const int lanes =
+          static_cast<int>(unit_mappings_.at(scan.units.front()).lanes);
+      shared_mask_ = Var("mask", DataType::Bool(lanes));
+      IntImm size(DataType::Int(32), lanes);
+      PrimExpr mask_value = Call(shared_mask_.dtype(), VmiOp("create_mask"),
+                                 {size}, {{"size", size}});
+      // VPTO rejects pset values crossing the vecscope boundary.
+      const auto *scope_attr = new_body.as<AttrStmtNode>();
+      if (scope_attr && scope_attr->attr_key == "tl.simdvf_scope") {
+        new_body = AttrStmt(
             scope_attr->node, scope_attr->attr_key, scope_attr->value,
             SeqStmt::Flatten(Bind(shared_mask_, mask_value), scope_attr->body));
       } else {
-        new_region =
-            SeqStmt::Flatten(Bind(shared_mask_, mask_value), new_region);
+        new_body = SeqStmt::Flatten(Bind(shared_mask_, mask_value), new_body);
       }
     }
-
-    // Convert each sequential unit in order; unit state (bind
-    // maps, counters) is reset per unit; the shared full mask, when
-    // emitted, is visible to every unit.
-    for (size_t i = 0; i < scan.units.size(); ++i) {
-      Stmt converted = ConvertUnit(scan.units[i], mappings[i]);
-      new_region = ReplaceStmt(new_region, scan.units[i], converted);
-    }
-    return new_region;
+    // Visit the owners in lexical order so each unit sees the allocations
+    // in scope at its definition, including those inside the SIMD_VF.
+    new_body = VisitStmt(new_body);
+    unit_mappings_.clear();
+    SBlock block = GetRef<SBlock>(op);
+    block.CopyOnWrite()->body = std::move(new_body);
+    return block;
   }
 
-  // Replace one statement (the unit's For) with its conversion, recursing
-  // through the same wrapper kinds DiscoverUnits understands.
-  Stmt ReplaceStmt(const Stmt &body, const For &target,
-                   const Stmt &replacement) {
-    if (const auto *for_node = body.as<ForNode>()) {
-      if (for_node == target.get()) {
-        return replacement;
-      }
-      Stmt nb = ReplaceStmt(for_node->body, target, replacement);
-      if (nb.same_as(for_node->body)) {
-        return body;
-      }
-      For nf = GetRef<For>(for_node);
-      nf.CopyOnWrite()->body = nb;
-      return nf;
+  Stmt VisitStmt_(const AllocBufferNode *op) final {
+    active_allocations_.push_back(op->buffer);
+    return GetRef<Stmt>(op);
+  }
+
+  Stmt VisitStmt_(const ForNode *op) final {
+    auto it = unit_mappings_.find(GetRef<For>(op));
+    if (it != unit_mappings_.end()) {
+      return ConvertUnit(it->first, it->second);
     }
-    if (const auto *seq = body.as<SeqStmtNode>()) {
-      Array<Stmt> new_seq;
-      bool changed = false;
-      for (const auto &s : seq->seq) {
-        Stmt ns = ReplaceStmt(s, target, replacement);
-        changed |= !ns.same_as(s);
-        new_seq.push_back(ns);
-      }
-      return changed ? SeqStmt::Flatten(new_seq) : body;
-    }
-    if (const auto *attr = body.as<AttrStmtNode>()) {
-      Stmt nb = ReplaceStmt(attr->body, target, replacement);
-      if (nb.same_as(attr->body)) {
-        return body;
-      }
-      return AttrStmt(attr->node, attr->attr_key, attr->value, nb);
-    }
-    if (const auto *block = body.as<SBlockNode>()) {
-      Stmt nb = ReplaceStmt(block->body, target, replacement);
-      if (nb.same_as(block->body)) {
-        return body;
-      }
-      return SBlock(block->iter_vars, block->reads, block->writes,
-                    block->name_hint, nb, block->init, block->alloc_buffers,
-                    block->match_buffers, block->annotations);
-    }
-    if (const auto *realize = body.as<SBlockRealizeNode>()) {
-      // nb is the replaced *body* of the block (a SeqStmt/For/etc.), not an
-      // SBlock: rebuild the block with the new body first.
-      SBlock block = realize->block;
-      Stmt nb = ReplaceStmt(block->body, target, replacement);
-      if (nb.same_as(block->body)) {
-        return body;
-      }
-      SBlock new_block =
-          SBlock(block->iter_vars, block->reads, block->writes,
-                 block->name_hint, nb, block->init, block->alloc_buffers,
-                 block->match_buffers, block->annotations);
-      return SBlockRealize(realize->iter_values, realize->predicate, new_block);
-    }
-    return body;
+    return StmtExprMutator::VisitStmt_(op);
   }
 
   // ------------------------------------------------------------------
@@ -454,6 +395,7 @@ private:
     // Reset per-unit conversion state.
     bind_env_.clear();
     value_map_.clear();
+    floor_.Reset();
     tmp_counter_ = 0;
     // Keep the complete mapping (2D fields included) for the
     // per-access analysis calls in ConvertBody.
@@ -529,6 +471,7 @@ private:
     // unused source binds strand vci/vbrc/vadd/vload chains) before the
     // chunk loop is built.
     Stmt eliminated = DeadBindElim()(SeqStmt::Flatten(unit_stmts));
+    eliminated = ShareFloorDivMod(eliminated);
     Array<Stmt> chunk_seq;
     if (!has_tail) {
       chunk_seq.push_back(std::move(eliminated));
@@ -677,6 +620,177 @@ private:
   // ------------------------------------------------------------------
   // Statement conversion (pre-binds first, then the statement)
   // ------------------------------------------------------------------
+  bool HasLocalAllocation(const Var &data) const {
+    return std::any_of(
+        active_allocations_.begin(), active_allocations_.end(),
+        [&](const Buffer &buffer) { return buffer->data.same_as(data); });
+  }
+
+  bool TrackFloorOperand(const PrimExpr &expr, size_t *valid_from) const {
+    if (const auto *load = expr.as<BufferLoadNode>()) {
+      if (!HasLocalAllocation(load->buffer->data) ||
+          load->predicate.defined()) {
+        return false;
+      }
+      for (const PrimExpr &offset : load->buffer->ElemOffset(load->indices)) {
+        if (SideEffect(offset) != CallEffectKind::kPure) {
+          return false;
+        }
+      }
+      *valid_from = std::max(*valid_from, floor_.unknown_write);
+      auto it = floor_.writes.find(load->buffer->data);
+      if (it != floor_.writes.end()) {
+        *valid_from = std::max(*valid_from, it->second);
+      }
+      return true;
+    }
+    return SideEffect(expr) == CallEffectKind::kPure;
+  }
+
+  static bool SameFloorOperand(const PrimExpr &lhs, const PrimExpr &rhs) {
+    if (const auto *lhs_load = lhs.as<BufferLoadNode>()) {
+      const auto *rhs_load = rhs.as<BufferLoadNode>();
+      // Structural equality can map different Buffer data vars to each other.
+      return rhs_load && lhs_load->buffer.same_as(rhs_load->buffer) &&
+             StructuralEqual()(lhs_load->indices, rhs_load->indices);
+    }
+    return StructuralEqual()(lhs, rhs);
+  }
+
+  struct FloorKey {
+    PrimExpr lhs;
+    PrimExpr rhs;
+
+    bool operator==(const FloorKey &other) const {
+      return SameFloorOperand(lhs, other.lhs) &&
+             SameFloorOperand(rhs, other.rhs);
+    }
+  };
+
+  struct FloorKeyHash {
+    static size_t HashOperand(const PrimExpr &expr) {
+      if (const auto *load = expr.as<BufferLoadNode>()) {
+        return ffi::details::StableHashCombine(ObjectPtrHash()(load->buffer),
+                                               StructuralHash()(load->indices));
+      }
+      return StructuralHash()(expr);
+    }
+
+    size_t operator()(const FloorKey &key) const {
+      return ffi::details::StableHashCombine(HashOperand(key.lhs),
+                                             HashOperand(key.rhs));
+    }
+  };
+
+  struct FloorDivModState {
+    std::vector<Array<Var>> groups;
+    std::unordered_map<FloorKey, size_t, FloorKeyHash> available_groups;
+    std::unordered_map<Var, size_t, ObjectPtrHash, ObjectPtrEqual> writes;
+    size_t unknown_write = 0;
+
+    void Reset() {
+      groups.clear();
+      available_groups.clear();
+      writes.clear();
+      unknown_write = 0;
+    }
+  };
+
+  void TrackFloorResult(const PrimExpr &lhs, const PrimExpr &rhs,
+                        const Var &result) {
+    size_t valid_from = 0;
+    if (!TrackFloorOperand(lhs, &valid_from) ||
+        !TrackFloorOperand(rhs, &valid_from)) {
+      return;
+    }
+    auto [it, inserted] = floor_.available_groups.try_emplace(
+        FloorKey{lhs, rhs}, floor_.groups.size());
+    if (inserted || it->second < valid_from) {
+      it->second = floor_.groups.size();
+      floor_.groups.emplace_back();
+    }
+    floor_.groups[it->second].push_back(result);
+  }
+
+  void InvalidateFloorReads(const Var &data) {
+    // Group indices are append-only. A write invalidates earlier groups
+    // reading this allocation (including views), but never pure SSA operands.
+    if (floor_.available_groups.empty()) {
+      return;
+    }
+    if (HasLocalAllocation(data)) {
+      floor_.writes[data] = floor_.groups.size();
+    } else {
+      floor_.unknown_write = floor_.groups.size();
+    }
+  }
+
+  Stmt ShareFloorDivMod(const Stmt &body) {
+    if (std::none_of(
+            floor_.groups.begin(), floor_.groups.end(),
+            [](const Array<Var> &group) { return group.size() > 1; })) {
+      return body;
+    }
+    using BindMap =
+        std::unordered_map<Var, Bind, ObjectPtrHash, ObjectPtrEqual>;
+    using Replacements =
+        std::unordered_map<Var, Stmt, ObjectPtrHash, ObjectPtrEqual>;
+    BindMap live_floors;
+    PostOrderVisit(body, [&](const ObjectRef &node) {
+      const auto *bind = node.as<BindNode>();
+      const auto *call = bind ? bind->value.as<CallNode>() : nullptr;
+      if (call && (call->op.same_as(VmiOp("vfloordiv")) ||
+                   call->op.same_as(VmiOp("vfloormod")))) {
+        live_floors.emplace(bind->var, GetRef<Bind>(bind));
+      }
+    });
+
+    Replacements replacements;
+    for (const Array<Var> &group : floor_.groups) {
+      std::vector<Bind> binds;
+      bool has_quotient = false;
+      bool has_remainder = false;
+      for (const Var &result : group) {
+        auto it = live_floors.find(result);
+        if (it == live_floors.end()) {
+          continue;
+        }
+        const auto *call = it->second->value.as<CallNode>();
+        has_quotient |= call->op.same_as(VmiOp("vfloordiv"));
+        has_remainder |= call->op.same_as(VmiOp("vfloormod"));
+        binds.push_back(it->second);
+      }
+      if (!has_quotient || !has_remainder) {
+        continue;
+      }
+      const auto *first = binds.front()->value.as<CallNode>();
+      Var pair("divmod_" + std::to_string(tmp_counter_++), first->dtype);
+      Bind compute(pair,
+                   Call(first->dtype, VmiOp("vfloordivmod"), first->args));
+      for (const Bind &bind : binds) {
+        const auto *call = bind->value.as<CallNode>();
+        const bool is_mod = call->op.same_as(VmiOp("vfloormod"));
+        Bind project(bind->var, Call(call->dtype, VmiOp("pair_get"),
+                                     {pair, Integer(is_mod ? 1 : 0)}));
+        replacements.emplace(bind->var, bind.same_as(binds.front())
+                                            ? SeqStmt::Flatten(compute, project)
+                                            : Stmt(project));
+      }
+    }
+    if (replacements.empty()) {
+      return body;
+    }
+    Stmt shared = IRTransform(
+        body, nullptr,
+        ffi::Function::FromTyped([&](const ObjectRef &node) -> ObjectRef {
+          const auto *bind = node.as<BindNode>();
+          auto it = replacements.find(bind->var);
+          return it == replacements.end() ? node : it->second;
+        }),
+        Array<String>{"tirx.Bind"});
+    return DeadBindElim()(shared);
+  }
+
   void ConvertBody(const Stmt &body, Array<Stmt> *out) {
     if (const auto *seq = body.as<SeqStmtNode>()) {
       for (const auto &s : seq->seq) {
@@ -723,6 +837,7 @@ private:
         for (const auto &s : pre) {
           out->push_back(s);
         }
+        InvalidateFloorReads(store->buffer->data);
         // The store writes exactly the lanes the current statement region
         // executes: the root chunk/tail mask, narrowed by every enclosing
         // lane-varying conditional. No destination read-back is needed.
@@ -801,8 +916,11 @@ private:
     Map<Var, PrimExpr> saved_env = bind_env_;
     Map<Var, Var> saved_map = value_map_;
     Var saved_mask = active_mask_;
+    // A shared divmod result must dominate both uses under the same mask.
+    floor_.available_groups.clear();
     active_mask_ = mask;
     ConvertBody(stmt, out);
+    floor_.available_groups.clear();
     active_mask_ = saved_mask;
     bind_env_ = std::move(saved_env);
     value_map_ = std::move(saved_map);
@@ -989,6 +1107,12 @@ private:
     }
     if (const auto *div = expr.as<DivNode>()) {
       return ConvertBinary(div->a, div->b, "vdiv", pre);
+    }
+    if (const auto *div = expr.as<FloorDivNode>()) {
+      return ConvertFloor(div->a, div->b, false, pre);
+    }
+    if (const auto *mod = expr.as<FloorModNode>()) {
+      return ConvertFloor(mod->a, mod->b, true, pre);
     }
     if (const auto *call = expr.as<CallNode>()) {
       Call value = GetRef<Call>(call);
@@ -1409,21 +1533,84 @@ private:
 
   PrimExpr ConvertBitOp(const Call &call, pto_analysis::PtoBitOp op,
                         Array<Stmt> *pre) {
-    ICHECK(op == pto_analysis::PtoBitOp::kReinterpret);
+    using pto_analysis::PtoBitOp;
     PrimExpr value = ConvertExpr(call->args[0], pre);
     const bool vector = value.dtype().lanes() > 1;
     const DataType dtype = call->dtype;
-    if (dtype == call->args[0].dtype()) {
-      return value;
+    if (op == PtoBitOp::kReinterpret) {
+      if (dtype == call->args[0].dtype()) {
+        return value;
+      }
+      if (!vector) {
+        return Call(dtype, call->op, {value}, call->span);
+      }
+      return EmitBind("reinterpret",
+                      Call(VectorDType(dtype, lanes_), VmiOp("vinterpret_cast"),
+                           {value},
+                           {{"to_dtype", StringImm(TvmDtypeName(dtype))}}),
+                      pre);
     }
-    if (!vector) {
-      return Call(dtype, call->op, {value}, call->span);
+    if (op == PtoBitOp::kNot) {
+      if (!vector) {
+        return Call(dtype, call->op, {value}, call->span);
+      }
+      return EmitBind(
+          "vnot",
+          Call(VectorDType(dtype, lanes_), VmiOp("vnot"), {value, active_mask_}),
+          pre);
     }
-    return EmitBind("reinterpret",
-                    Call(VectorDType(dtype, lanes_), VmiOp("vinterpret_cast"),
-                         {value},
-                         {{"to_dtype", StringImm(TvmDtypeName(dtype))}}),
+    PrimExpr rhs = ConvertExpr(call->args[1], pre);
+    const bool rhs_vector = rhs.dtype().lanes() > 1;
+    if (!vector && !rhs_vector) {
+      return Call(dtype, call->op, {value, rhs}, call->span);
+    }
+    if (op == PtoBitOp::kXor) {
+      return EmitBinary(value, rhs, "vxor", pre);
+    }
+    if (op == PtoBitOp::kAnd || op == PtoBitOp::kOr) {
+      return EmitBinary(value, rhs, op == PtoBitOp::kAnd ? "vand" : "vor", pre);
+    }
+    if (rhs_vector) {
+      return EmitBinary(value, rhs,
+                        op == PtoBitOp::kShiftLeft ? "vshl" : "vshr", pre);
+    }
+    const char *name = op == PtoBitOp::kShiftLeft ? "vshls" : "vshrs";
+    return EmitBind(name,
+                    Call(VectorDType(dtype, lanes_), VmiOp(name),
+                         {value, cast(DataType::Int(16), rhs), active_mask_}),
                     pre);
+  }
+
+  PrimExpr ConvertFloor(const PrimExpr &lhs, const PrimExpr &rhs, bool is_mod,
+                        Array<Stmt> *pre) {
+    PrimExpr a = ConvertExpr(lhs, pre);
+    PrimExpr b = ConvertExpr(rhs, pre);
+    if (a.dtype().is_scalar() && b.dtype().is_scalar()) {
+      if (!is_mod) {
+        return floordiv(a, b);
+      }
+      // Match the Ascend SIMD FloorMod result for a runtime zero divisor.
+      DataType dtype = a.dtype();
+      PrimExpr all_ones =
+          dtype.is_uint() ? max_value(dtype) : make_const(dtype, -1);
+      return if_then_else(b == make_zero(dtype), all_ones, floormod(a, b));
+    }
+    int shift = 0;
+    if (is_const_power_of_two_integer(b, &shift)) {
+      if (is_mod) {
+        return EmitBinary(
+            a, make_const(a.dtype().element_of(), (int64_t{1} << shift) - 1),
+            "vand", pre);
+      }
+      return EmitBind("floordiv",
+                      Call(a.dtype(), VmiOp("vshrs"),
+                           {a, IntImm(DataType::Int(16), shift), active_mask_}),
+                      pre);
+    }
+    Var result = Downcast<Var>(
+        EmitBinary(a, b, is_mod ? "vfloormod" : "vfloordiv", pre));
+    TrackFloorResult(lhs, rhs, result);
+    return result;
   }
 
   PrimExpr ConvertBinary(const PrimExpr &lhs, const PrimExpr &rhs,
@@ -1450,6 +1637,13 @@ private:
                        "binary op "
                     << vmi_name;
     }
+    return EmitBinary(a, b, vmi_name, pre);
+  }
+
+  PrimExpr EmitBinary(PrimExpr a, PrimExpr b, const std::string &vmi_name,
+                      Array<Stmt> *pre) {
+    const bool a_vec = a.dtype().lanes() > 1;
+    const bool b_vec = b.dtype().lanes() > 1;
     if (a_vec && !b_vec) {
       b = BroadcastToLanes("brc", b, pre);
     } else if (!a_vec && b_vec) {
@@ -1508,6 +1702,9 @@ private:
   }
 
   arith::Analyzer analyzer_;
+  std::unordered_map<For, pto_analysis::PtoInverseMapping, ObjectPtrHash,
+                     ObjectPtrEqual>
+      unit_mappings_;
   Var shared_mask_; // one full mask per VF, shared by all units
 
   // Per-unit state.
@@ -1533,6 +1730,8 @@ private:
   int tmp_counter_ = 0;
   Map<Var, PrimExpr> bind_env_; // analysis env: original var -> def expr
   Map<Var, Var> value_map_;     // value env: original var -> converted var
+  std::vector<Buffer> active_allocations_;
+  FloorDivModState floor_;
 };
 
 } // namespace

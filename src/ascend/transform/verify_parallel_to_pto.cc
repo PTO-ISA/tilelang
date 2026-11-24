@@ -712,6 +712,18 @@ private:
           }
           return;
         }
+        if (const auto *div = e.as<FloorDivNode>()) {
+          check(div->a);
+          check(div->b);
+          CheckOneOp("vfloordiv", div->dtype, div->a, div->b);
+          return;
+        }
+        if (const auto *mod = e.as<FloorModNode>()) {
+          check(mod->a);
+          check(mod->b);
+          CheckOneOp("vfloormod", mod->dtype, mod->a, mod->b);
+          return;
+        }
         if (const auto *cast = e.as<CastNode>()) {
           check(cast->value);
           return;
@@ -736,7 +748,7 @@ private:
         }
         // Min/Max require numeric operands in either instruction mode, so a
         // bool result has no lane-mask lowering; their operands must still
-        // pass the same type rules here (e.g. the integer-bitwise ban).
+        // pass the same type rules here.
         if (const auto *minn = e.as<MinNode>()) {
           if (minn->dtype.is_bool()) {
             parent_->Fail("type", "Min/Max of bool operands has no "
