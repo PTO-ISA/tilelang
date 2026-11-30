@@ -340,7 +340,7 @@ def test_unsigned_exponent_uses_value_preserving_widen_shift_and_reinterpret():
 @pytest.mark.pto
 @pytest.mark.parametrize(
     "src_dtype,dst_dtype,lanes",
-    [("int8", "uint8", 256), ("uint16", "int16", 128), ("int32", "uint32", 64), ("float32", "uint32", 64)],
+    [("int8", "uint8", 256), ("uint16", "int16", 128), ("int32", "uint32", 64), ("float32", "uint32", 64), ("int32", "float32", 64)],
 )
 def test_reinterpret_preserves_element_width_and_lanes(src_dtype, dst_dtype, lanes):
     mod = vectorized(reinterpret_kernel(src_dtype, dst_dtype, lanes))
@@ -438,14 +438,10 @@ def test_invalid_shift_counts_fail_verification(verify_input, count):
 
 
 @pytest.mark.pto
-@pytest.mark.parametrize("kind", ["signed_to_float", "cross_width"])
-def test_reinterpret_rejects_unsupported_types(verify_input, kind):
+def test_reinterpret_rejects_cross_width(verify_input):
     def make_body(i, payload, index, output):
         op = tvm.ir.Op.get("tirx.reinterpret")
-        if kind == "signed_to_float":
-            value = tvm.tirx.call_intrin("float32", op, index[i])
-        else:
-            value = tvm.tirx.Cast("float32", tvm.tirx.call_intrin("uint16", op, payload[i]))
+        value = tvm.tirx.Cast("float32", tvm.tirx.call_intrin("uint16", op, payload[i]))
         return tvm.tirx.BufferStore(output, value, [i])
 
     mod = replace_unit_body(verify_input, make_body)
