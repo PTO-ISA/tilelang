@@ -159,6 +159,7 @@ private:
         "tl.vmi.vshl",      "tl.vmi.vshr",
         "tl.vmi.vshls",     "tl.vmi.vshrs",
         "tl.vmi.vxor",      "tl.access_ptr",
+        "tl.vmi.vmins",     "tl.vmi.vmaxs",
     };
     bool discardable = true;
     PostOrderVisit(rhs, [&](const ObjectRef &n) {
@@ -1962,6 +1963,18 @@ private:
         ICHECK_EQ(current.dtype().element_of(), step.from)
             << "[VectorizeParallelToPTO] internal error: Cast step expects "
             << step.from << ", got " << current.dtype().element_of();
+        if (step.op == pto_analysis::VectorCastOp::kClampToInt8) {
+          auto bound = [&](const char *op, int value) {
+            return EmitBind(
+                op,
+                Call(current.dtype(), VmiOp(op),
+                     {current, IntImm(step.from, value), mask_var_}),
+                pre);
+          };
+          current = bound("vmaxs", -128);
+          current = bound("vmins", 127);
+          continue;
+        }
         Map<String, ObjectRef> attrs;
         attrs.Set("to_dtype", StringImm(TvmDtypeName(step.to)));
         Call call;
