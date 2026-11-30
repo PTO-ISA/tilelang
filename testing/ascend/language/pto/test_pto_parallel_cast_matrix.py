@@ -459,6 +459,29 @@ def test_uniform_load_cast_stays_scalar():
     assert "pto.cast(" in source
 
 
+@pytest.mark.parametrize("uniform", [False, True], ids=["vector-store", "broadcast"])
+@pytest.mark.pto
+def test_int64_vector_store_is_rejected(uniform):
+    @T.prim_func
+    def main(A: T.Tensor((128,), "int64"), x: T.int64, C: T.Tensor((128,), "int64")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "int64")
+            c = T.alloc_shared((128,), "int64")
+            T.copy(A, a)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    c[i] = x if uniform else a[i]
+            T.copy(c, C)
+
+    pattern = "int64 is not supported for vector stores"
+    _expect_lower_error(main, pattern + (r" \(scalar-to-vector broadcast\)" if uniform else ""))
+
+
+@pytest.mark.pto
+def test_int64_vector_load_is_rejected():
+    _expect_lower_error(_ann_kernel("int64", "int32", 128, {}), "int64 is not supported for vector loads")
+
+
 @pytest.mark.pto
 def test_bind_alias_keeps_vmi_classification():
     source = _lower_source(_alias_kernel("int8", "int32", 128, uniform=False))

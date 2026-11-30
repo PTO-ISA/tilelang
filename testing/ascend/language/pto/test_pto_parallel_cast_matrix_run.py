@@ -365,6 +365,51 @@ def test_scalar_integer_runtime_cast(npu, src, dst):
 
 
 @pytest.mark.pto
+@pytest.mark.parametrize("dtype", ["int64", "uint64"])
+def test_uniform_ub_load_preserves_high_bits(npu, dtype):
+    @T.prim_func
+    def main(S: T.Tensor((32,), dtype), C: T.Tensor((128,), "int32")):
+        with T.Kernel(1):
+            ub = T.alloc_shared((32,), dtype)
+            c = T.alloc_shared((128,), "int32")
+            T.copy(S, ub)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    c[i] = T.cast(T.truncdiv(ub[3], T.Cast(dtype, 2**32)), "int32")
+            T.copy(c, C)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=-1)
+    # All inputs have the same low word. Signed division truncates toward zero.
+    cases = [(7, 0), (5 * 2**32 + 7, 5)]
+    cases.append((-5 * 2**32 + 7, -4) if dtype == "int64" else (2**63 + 7, -(2**31)))
+    for value, expected in cases:
+        src = torch.tensor([0] * 3 + [value] + [0] * 28, dtype=getattr(torch, dtype))
+        out = kernel(src.to(npu)).cpu()
+        assert torch.equal(out, torch.full_like(out, expected))
+
+
+@pytest.mark.pto
+def test_int64_scalar_slot_address(npu):
+    @T.prim_func
+    def main(A: T.Tensor((3, 128), "bfloat16"), x: T.int64, y: T.int64, C: T.Tensor((128,), "bfloat16")):
+        with T.Kernel(1):
+            a = T.alloc_shared((3, 128), "bfloat16")
+            c = T.alloc_shared((128,), "bfloat16")
+            T.copy(A, a)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    counter = x + y
+                    c[i] = a[T.cast(counter % 3, "int32"), i]
+            T.copy(c, C)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=-1)
+    data = torch.arange(3 * 128).reshape(3, 128).to(torch.bfloat16)
+    device_data = data.to(npu)
+    for x, y in [(0, 0), (1, 1), (2**32 - 1, 1), (1, -2), (-(2**63) + 1, -1), (2**63 - 2, 1)]:
+        assert torch.equal(kernel(device_data, x, y).cpu(), data[(x + y) % 3]), (x, y)
+
+
+@pytest.mark.pto
 def test_scalar_integer_literal_cast(npu):
     @T.prim_func
     def main(C: T.Buffer((128,), "int32")):

@@ -268,12 +268,12 @@ private:
             << "`; only UB (shared/shared.dyn) accesses are supported";
         parent_->Fail("memory access", oss.str());
       }
-      if (!pto_analysis::IsSupportedElementDType(buffer->dtype)) {
+      // VerifyAccess checks the vector element width after classifying the
+      // access as lane-uniform or contiguous.
+      if (!pto_analysis::IsSupportedScalarDType(buffer->dtype)) {
         std::ostringstream oss;
         oss << "buffer `" << buffer->name << "` element dtype " << buffer->dtype
-            << " is not supported by the unified element "
-               "addressing (no sub-byte packed types, no "
-               "pre-vectorized elements, no FP64, 8/16/32-bit widths only)";
+            << " is outside the supported PTO buffer dtypes";
         parent_->Fail("dtype", oss.str());
       }
     }
@@ -447,12 +447,13 @@ private:
       // The store value runs the shared compute-value
       // admission (whitelist, cast plans, op types, references, lane
       // classification).
-      CheckComputeValue(op->value, "store value");
+      auto use = CheckComputeValue(op->value, "store value");
       // Store indices get the same unified reference check — the
       // address continuity proof can cancel a common ghost offset and
       // must not double as a definition check.
       CheckDefinedVars(op->indices);
-      VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate);
+      VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate,
+                   /*broadcast=*/use == pto_analysis::LaneUse::kUniform);
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitExpr_(const BufferLoadNode *op) final {
@@ -570,6 +571,12 @@ private:
         std::ostringstream oss;
         oss << what << " cannot be classified: " << why;
         parent_->Fail("expression", oss.str());
+      }
+      if (use == pto_analysis::LaneUse::kUniform &&
+          !pto_analysis::IsSupportedScalarDType(value.dtype())) {
+        std::ostringstream oss;
+        oss << what << " has unsupported scalar dtype " << value.dtype();
+        parent_->Fail("dtype", oss.str());
       }
       return use;
     }
@@ -708,10 +715,9 @@ private:
         }
         return;
       }
-      // Lane-uniform stays scalar by design, so a runtime-valued float
-      // computation here runs on the scalar float ALU inside SIMD_VF.
-      // Compile-time constants fold and integer scalars have no such
-      // premise, so only float-family runtime values are rejected.
+      // SIMD_VF has no scalar float ALU, so uniform float arithmetic
+      // requires foldable operands. For integer scalars, PTOAS and BiSheng
+      // determine the final instruction and execution scope.
       if (pto_analysis::IsFloatFamily(dtype) &&
           (pto_analysis::ContainsRuntimeValue(lhs) ||
            pto_analysis::ContainsRuntimeValue(rhs))) {
@@ -723,12 +729,10 @@ private:
                "gather/scatter milestone for vector write-back";
         parent_->Fail("dtype", oss.str());
       }
-      // Pure scalar op: base dtype legality only (int8 scalar mul is
-      // fine; int24/FP64 still rejected by the base dtype rule).
-      if (!pto_analysis::IsSupportedElementDType(dtype)) {
+      if (!pto_analysis::IsSupportedScalarDType(dtype)) {
         std::ostringstream oss;
         oss << "scalar " << op_name << " on " << dtype
-            << " is not supported by the base element dtype rule";
+            << " has an unsupported scalar dtype";
         parent_->Fail("dtype", oss.str());
       }
     }
@@ -792,7 +796,8 @@ private:
     }
 
     void VerifyAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
-                      bool is_write, const Optional<PrimExpr> &predicate) {
+                      bool is_write, const Optional<PrimExpr> &predicate,
+                      bool broadcast = false) {
       // Predicated accesses have no supported lowering; only
       // absent or provably-true predicates are accepted.
       if (predicate.defined()) {
@@ -816,6 +821,17 @@ private:
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, &analyzer_,
             bind_env_);
+        if (access.pattern == pto_analysis::AccessPattern::kContinuous &&
+            !pto_analysis::IsSupportedElementDType(buffer->dtype)) {
+          std::ostringstream oss;
+          oss << "buffer `" << buffer->name << "` element dtype "
+              << buffer->dtype << " is not supported for vector "
+              << (is_write ? "stores" : "loads");
+          if (broadcast) {
+            oss << " (scalar-to-vector broadcast)";
+          }
+          parent_->Fail("dtype", oss.str());
+        }
         if (access.pattern != pto_analysis::AccessPattern::kContinuous &&
             access.pattern != pto_analysis::AccessPattern::kLaneUniform) {
           std::ostringstream oss;

@@ -180,9 +180,7 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
                                  arith::Analyzer *analyzer,
                                  const Map<Var, PrimExpr> &bind_env = {});
 
-/*! Check whether a dtype is supported by the unified element
- * addressing convention: the buffer element dtype itself must not carry
- * vector lanes and must not be a packed sub-byte type (FP4 etc.).
+/*! A Parallel vector element must have one lane and 8, 16 or 32 bits.
  *
  * E4M3FN and E5M2 are supported element types; the other FP8 variants
  * (float8_e4m3 with its own TIR dtype, E8M0, FNUZ, HiF8) are not, even
@@ -190,6 +188,10 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
  * two dtypes listed in IsSupportedFloat8 take part in the FP8 conversion
  * matrix. */
 bool IsSupportedElementDType(DataType dtype);
+
+/*! Lane-1 scalar dtypes admitted to the PTO backend. PTOAS and BiSheng
+ * determine which operations can execute in the selected scope. */
+bool IsSupportedScalarDType(DataType dtype);
 
 /*! The two FP8 element types the conversion matrix supports: float8_e4m3fn and
  * float8_e5m2. Deliberately narrower than the codegen's FP8 name mapping:

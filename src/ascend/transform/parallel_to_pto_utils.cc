@@ -525,24 +525,17 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
 }
 
 bool IsSupportedElementDType(DataType dtype) {
-  // No packed sub-byte element types (FP4 etc.), no
-  // buffer-element dtypes that already carry vector lanes, and no FP64
-  // (the current PTO codegen has no FP64 scalar-type mapping).
-  if (dtype.bits() < 8 || dtype.lanes() != 1) {
-    // FP4 (e2m1) and every other sub-byte element type land here: an FP4
-    // element is 4 bits wide whether packed or not, so a separate FP4 check
-    // would be unreachable.
-    return false;
-  }
-  // The PTO codegen only maps 8/16/32-bit scalars; unusual widths (int24) and
-  // FP64 (no scalar-type mapping) are rejected for buffers and arithmetic
-  // alike by the width rule below, not just inside Cast planning.
-  if (!dtype.is_bool() && dtype.bits() != 8 && dtype.bits() != 16 &&
-      dtype.bits() != 32) {
+  if (dtype.lanes() != 1 ||
+      (dtype.bits() != 8 && dtype.bits() != 16 && dtype.bits() != 32)) {
     return false;
   }
   return dtype.is_float() || dtype.is_bfloat16() || dtype.is_int() ||
          dtype.is_uint() || dtype.is_bool() || IsSupportedFloat8(dtype);
+}
+
+bool IsSupportedScalarDType(DataType dtype) {
+  return IsSupportedElementDType(dtype) || dtype == DataType::Int(64) ||
+         dtype == DataType::UInt(64);
 }
 
 bool IsSupportedFloat8(DataType dtype) {
@@ -1613,7 +1606,11 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
   if (from.lanes() != 1 || to.lanes() != 1) {
     return reject(pair + ": value casts require lane-1 element operands");
   }
-  if (!IsSupportedElementDType(from) || !IsSupportedElementDType(to)) {
+  if (context.value_kind == CastValueKind::kScalar) {
+    if (!IsSupportedScalarDType(from) || !IsSupportedScalarDType(to)) {
+      return reject(pair + " is outside the supported scalar dtype set");
+    }
+  } else if (!IsSupportedElementDType(from) || !IsSupportedElementDType(to)) {
     return reject(pair + " is outside the supported element dtype set");
   }
 
