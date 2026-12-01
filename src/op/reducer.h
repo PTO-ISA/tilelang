@@ -54,10 +54,10 @@ enum class ReducerV2OpType : int {
 };
 
 /*! \brief Supported accumulator types for PTO SIMD reducers. */
-inline bool IsSupportedPtoReducerDType(ReducerV2OpType op, DataType dtype) {
+inline bool IsSupportedPtoReducerDType(DataType dtype) {
   return dtype == DataType::Float(16) || dtype == DataType::Float(32) ||
-         ((op == ReducerV2OpType::kMax || op == ReducerV2OpType::kMin) &&
-          (dtype == DataType::Int(32) || dtype == DataType::UInt(32)));
+         (dtype.is_scalar() && (dtype.is_int() || dtype.is_uint()) &&
+          (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32));
 }
 
 /*! \brief Parse a reducer combine-op string

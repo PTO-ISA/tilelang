@@ -517,17 +517,34 @@ private:
     pto::AnalyzePtoFinalize(op, reducers_);
     Array<Stmt> out;
     Buffer acc = vf_buffers_.at(op->accumulator->buffer->data);
-    auto value =
+    PrimExpr value =
         EmitBind("partial_snapshot", BufferLoad(acc, {Integer(0)}), &out);
+    const DataType elem = acc->dtype.element_of();
+    // The VMI collectives take 16- or 32-bit integer operands. Extend byte
+    // partials with their original signedness and return the low byte below.
+    if (elem.bits() == 8) {
+      DataType wide = elem.with_bits(16);
+      value = EmitBind("wide_partials",
+                       Call(wide.with_lanes(lanes_), VmiOp("vcvt"), {value},
+                            {{"to_dtype", StringImm(TvmDtypeName(wide))}}),
+                       &out);
+    }
     const char *names[] = {"vcadd", "vcmax", "vcmin"};
     Map<String, ObjectRef> attrs{{"group", Integer(1)}};
-    if (op->op == ReducerV2OpType::kSum)
+    if (op->op == ReducerV2OpType::kSum && elem.is_float())
       attrs.Set("reassoc", Bool(true));
     PrimExpr result = EmitBind("reduced_one",
-                               Call(acc->dtype.element_of(),
+                               Call(value.dtype().element_of(),
                                     VmiOp(names[static_cast<int>(op->op)]),
                                     {value, GetFullMask(lanes_)}, attrs),
                                &out);
+    if (elem.bits() == 8) {
+      result = EmitBind("narrow_result",
+                        Call(elem, VmiOp("vcvt"), {result},
+                             {{"to_dtype", StringImm(TvmDtypeName(elem))},
+                              {"saturate", StringImm("NOSAT")}}),
+                        &out);
+    }
     if (op->seed.defined()) {
       auto seed = ReadRegionValue(
           BufferLoad(op->seed.value()->buffer, {Integer(0)}), &out);

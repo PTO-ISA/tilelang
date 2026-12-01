@@ -46,8 +46,8 @@ int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
          op->plan_steps[0]->value == states.lanes &&
          op->plan_steps[1]->value == 1)
       << "PTO reducer supports only plan_steps=[VL,1]";
-  ICHECK(IsSupportedPtoReducerDType(op->op, acc->dtype))
-      << "PTO reducer requires float16/float32 or int32/uint32 with min/max";
+  ICHECK(IsSupportedPtoReducerDType(acc->dtype))
+      << "Unsupported PTO reducer accumulator dtype " << acc->dtype;
   auto check = [&](const BufferRegion &region) {
     auto b = region->buffer;
     ICHECK(b.scope() == "local")

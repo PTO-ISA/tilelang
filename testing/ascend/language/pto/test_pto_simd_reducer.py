@@ -361,10 +361,58 @@ def test_integer_reducer_result_consumer(mode, operation, monkeypatch):
     assert isinstance(source, tvm.tirx.BufferLoad) and source.buffer.same_as(finalize.buffer)
 
 
-@pytest.mark.parametrize("dtype", ["int32", "uint32"])
-def test_integer_sum_reducer_rejected(dtype):
-    with pytest.raises(Exception, match="PTO reducer requires float16/float32 or int32/uint32 with min/max"):
-        _lower(reducer_kernel(dtype=dtype, op="sum"))
+def integer_reducer_kernel(dtype, op, lanes=128, n=257, seeded=True, uniform=False, point=False):
+    padded = (n + lanes - 1) // lanes * lanes
+
+    @T.prim_func
+    def main(A: T.Tensor((padded,), dtype), Out: T.Tensor((lanes,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((padded,), dtype)
+            out = T.alloc_shared((lanes,), dtype)
+            T.copy(A, a)
+            if point:
+                T.copy(Out, out)
+            with T.SimdVF(lanes=lanes):
+                acc = T.alloc_reducer((1,), dtype, op=op)
+                result = T.alloc_local((1,), dtype)
+                if seeded:
+                    T.reducer_init(acc, a[padded - 1])
+                else:
+                    T.reducer_init(acc)
+                for i in T.Parallel(n):
+                    T.reducer_update(acc[0], a[0 if uniform else i])
+                T.finalize_reducer(acc, result)
+                if point:
+                    out[0] = result[0]
+                else:
+                    for i in T.Parallel(lanes):
+                        out[i] = result[0]
+            T.copy(out, Out)
+
+    return main
+
+
+@pytest.mark.parametrize("dtype", ["int8", "uint8", "int16", "uint16", "int32", "uint32"])
+@pytest.mark.parametrize("op", ["sum", "min", "max"])
+def test_integer_reducer_codegen(dtype, op):
+    source = _lower(integer_reducer_kernel(dtype, op)).kernel_source
+    if op == "sum":
+        assert "pto.vmi.vadd(" in source and "pto.vmi.vcadd(" in source
+        assert "reassoc=True" not in source
+    else:
+        assert f"pto.vmi.vc{op}(" in source
+
+
+@pytest.mark.parametrize("op", ["bitand", "bitor", "bitxor"])
+def test_unsupported_pto_reducer_op(op):
+    with pytest.raises(Exception, match="PTO reducer requires sum/max/min"):
+        _lower(integer_reducer_kernel("int32", op))
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "int64", "uint64"])
+def test_unsupported_reducer_dtype(dtype):
+    with pytest.raises(Exception, match="Unsupported PTO reducer accumulator dtype"):
+        _lower(integer_reducer_kernel(dtype, "sum"))
 
 
 def test_seed_and_one_lane_arithmetic():

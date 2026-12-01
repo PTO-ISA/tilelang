@@ -4,6 +4,7 @@ import pytest
 import torch
 import tilelang
 from testing.ascend.language.pto.test_pto_simd_reducer import (
+    integer_reducer_kernel,
     reducer_2d_consumer,
     reducer_after_serial,
     reducer_kernel,
@@ -174,3 +175,59 @@ def test_finalized_result_after_serial():
     kernel = tilelang.compile(reducer_after_serial(), target="pto")
     kernel(cpu.npu(), out)
     torch.testing.assert_close(out.cpu(), cpu[1].mean().expand_as(cpu[1]), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", ["int8", "uint8", "int16", "uint16", "int32", "uint32"])
+@pytest.mark.parametrize("op", ["sum", "min", "max"])
+@pytest.mark.parametrize("lanes", [64, 128, 256])
+def test_integer_reducer_numerics(dtype, op, lanes):
+    import numpy as np
+
+    n = 2 * lanes + 1
+    size = 3 * lanes
+    dt = np.dtype(dtype)
+    limits = np.iinfo(dt)
+    rng = np.random.default_rng(72)
+    kernel = tilelang.compile(integer_reducer_kernel(dtype, op, lanes, n), target="pto")
+    directed = np.full(size, 7, dtype=dt)
+    random = rng.integers(limits.min + 1, limits.max, size=size, dtype=dt)
+    if op == "sum":
+        directed[0] = directed[-1] = limits.max  # Force wraparound, including the seed.
+    else:
+        # The tail wins in one input, the seed in the other. Padding is never active.
+        extreme = limits.min if op == "min" else limits.max
+        directed[n - 1] = extreme + 1 if op == "min" else extreme - 1
+        directed[n:-1] = extreme
+        random[-1] = extreme
+    operation = {"sum": np.add, "min": np.minimum, "max": np.maximum}[op]
+    for src in (directed, random):
+        expected = operation.reduce(src[:n], dtype=dt, initial=src[-1])
+        out = torch.zeros(lanes, dtype=getattr(torch, dtype)).npu()
+        kernel(torch.from_numpy(src).npu(), out)
+        np.testing.assert_array_equal(out.cpu().numpy(), np.full(lanes, expected, dtype=dt))
+
+
+@pytest.mark.parametrize(
+    "dtype,op,n",
+    [
+        ("int32", "sum", 256),
+        ("uint32", "sum", 65),
+        ("int16", "max", 1),
+        ("uint16", "min", 17),
+        ("int8", "min", 1),
+        ("uint8", "max", 65),
+    ],
+)
+def test_integer_reducer_unseeded_point(dtype, op, n):
+    import numpy as np
+
+    lanes = 128
+    kernel = tilelang.compile(integer_reducer_kernel(dtype, op, lanes, n, seeded=False, uniform=True, point=True), target="pto")
+    padded = (n + lanes - 1) // lanes * lanes
+    value = -19 if dtype.startswith("int") else 193
+    src = np.full(padded, value, dtype=dtype)
+    out = torch.full((lanes,), 42, dtype=getattr(torch, dtype)).npu()
+    kernel(torch.from_numpy(src).npu(), out)
+    expected = np.full(lanes, 42, dtype=dtype)
+    expected[0] = n * value if op == "sum" else value
+    np.testing.assert_array_equal(out.cpu().numpy(), expected)
