@@ -319,6 +319,11 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
   }
 
   PtoInverseMapping common_mapping;
+  SetPtoIndexStorage(&common_mapping, storage.PrivateAllocations(root),
+                     values.results);
+  for (const auto &[var, info] : values.aliases)
+    if (info.IsVmi())
+      common_mapping.vmi_registers.insert(var.get());
   common_mapping.lanes = lanes;
   common_mapping.is_2d = true;
   common_mapping.outer_var = iv;

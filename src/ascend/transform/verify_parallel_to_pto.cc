@@ -154,7 +154,9 @@ private:
   // ------------------------------------------------------------------
   class RegionVisitor : public StmtExprVisitor {
   public:
-    RegionVisitor(VerifyParallelToPTOImpl *parent) : parent_(parent) {}
+    RegionVisitor(VerifyParallelToPTOImpl *parent,
+                  const std::set<const VarNode *> &outer_defs)
+        : parent_(parent), outer_defs_(outer_defs) {}
 
     void VisitStmt_(const EvaluateNode *op) final {
       if (const auto *call_node = op->value.as<CallNode>()) {
@@ -170,7 +172,7 @@ private:
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitStmt_(const BufferStoreNode *op) final {
-      CheckScope(op->buffer);
+      CheckScope(op->buffer, /*is_write=*/true);
       // The base visitor skips BufferStore.predicate
       // (stmt_functor.cc:85); accesses inside it must reach the same
       // admission check (the field sits outside the converting Parallel
@@ -181,7 +183,7 @@ private:
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitExpr_(const BufferLoadNode *op) final {
-      CheckScope(op->buffer);
+      CheckScope(op->buffer, /*is_write=*/false);
       // Same gap for BufferLoad.predicate (expr_functor.cc:36);
       // indices stay with the base visitor.
       if (op->predicate.defined()) {
@@ -275,7 +277,7 @@ private:
     }
 
   private:
-    void CheckScope(const Buffer &buffer) {
+    void CheckScope(const Buffer &buffer, bool is_write) {
       // A buffer declared over a pointer a handle Bind produced (Bind(q,
       // A.data); DeclBuffer(B, data=q)) is a view whose storage the lane
       // analysis cannot follow: q may be an external pointer, a reinterpret
@@ -323,6 +325,22 @@ private:
                "external read-only storage contracts";
         parent_->Fail("memory access", oss.str());
       }
+      if ((scope == "local" || scope == "local.var") &&
+          !parent_->storage_.IsPrivate(buffer->data) &&
+          parent_->storage_.Classify(buffer) == pto::StorageClass::kExternal) {
+        // A captured local is passed to the VF by value. Its updates cannot
+        // define a value for the caller or a subsequent VF.
+        if (is_write && outer_defs_.count(buffer->data.get())) {
+          parent_->Fail(
+              "memory access",
+              "external ordinary storage write: " + std::string(buffer->name) +
+                  " was allocated outside this SIMD_VF");
+        }
+        if (pto_analysis::IsWideScalarIndexDType(buffer->dtype)) {
+          parent_->storage_.CheckStorageV1(buffer);
+          return;
+        }
+      }
       if (!pto_analysis::IsSupportedElementDType(buffer->dtype)) {
         std::ostringstream oss;
         oss << "buffer `" << buffer->name << "` element dtype " << buffer->dtype
@@ -333,6 +351,7 @@ private:
       }
     }
     VerifyParallelToPTOImpl *parent_;
+    const std::set<const VarNode *> &outer_defs_;
   };
 
   // ------------------------------------------------------------------
@@ -1440,9 +1459,9 @@ private:
             parent_->Fail("expression",
                           "buffer `" + std::string(buffer->name) +
                               "` view metadata contains an unsupported "
-                              "call or a non-UB index load");
+                              "call or index load");
           }
-          RegionVisitor metadata_accesses(parent_);
+          RegionVisitor metadata_accesses(parent_, external_defs_);
           metadata_accesses(expr);
           ConditionalIndexedAccessVisitor conditional_accesses(
               parent_, loop_var_, mapping_, external_defs_, bind_env_);
@@ -1676,7 +1695,7 @@ private:
     reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), storage_);
     region_values_.clear();
     // Region-level checks across the whole converting region.
-    RegionVisitor region_visitor(this);
+    RegionVisitor region_visitor(this, saved);
     region_visitor(region);
 
     // Access-predicate admission, with the lexical facts a predicate may rest
@@ -1807,6 +1826,11 @@ private:
         return pto_analysis::PtoInverseMapping();
       }
     }();
+    pto::SetPtoIndexStorage(&mapping, storage_.PrivateAllocations(unit),
+                            reducers_.storage_values);
+    for (const auto &[var, info] : region_values_)
+      if (info.IsVmi())
+        mapping.vmi_registers.insert(var.get());
     if (mapping.lanes != lanes) {
       std::ostringstream oss;
       oss << "layout lanes (" << mapping.lanes

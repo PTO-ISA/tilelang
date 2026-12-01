@@ -1436,15 +1436,23 @@ PrimExpr MakeIndexedMemoryDescriptor(const IndexedMemoryOwner &owner,
                         is_write ? 2 : 1);
 }
 
+void SetPtoIndexStorage(PtoInverseMapping *mapping,
+                        const Array<Buffer> &private_allocations,
+                        const ValueInfoMap &storage_values) {
+  for (const Buffer &buffer : private_allocations)
+    mapping->private_indices.insert(buffer->data.get());
+  for (const auto &[data, info] : storage_values)
+    if (info.IsVmi())
+      mapping->vmi_registers.insert(data.get());
+}
+
 MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
                                  const Array<PrimExpr> &indices, bool is_write,
                                  const Var &loop_var,
                                  const PtoInverseMapping &mapping,
                                  const Map<Var, PrimExpr> &bind_env) {
-  return AnalyzePtoAddress(
-      buffer, indices, is_write, loop_var, mapping.index_expr, mapping.lane_var,
-      mapping.chunk_var, mapping.lanes, mapping.chunk_count,
-      mapping.SerialVar(), mapping.SerialExtent(), bind_env);
+  return AnalyzePtoAddress(buffer, indices, is_write, loop_var, mapping,
+                           bind_env);
 }
 
 namespace {
@@ -1583,10 +1591,7 @@ public:
     Map<Var, PrimExpr> substitutions{{mapping_.lane_var, lane}};
     for (const auto &[symbol, value] : values_) {
       if (!keep_uniform_values ||
-          !IsPtoLaneUniform(
-              value, loop_var_, mapping_.index_expr, mapping_.lane_var,
-              mapping_.chunk_var, mapping_.lanes, mapping_.chunk_count,
-              mapping_.SerialVar(), mapping_.SerialExtent(), bind_env_)) {
+          !IsPtoLaneUniform(value, loop_var_, mapping_, bind_env_)) {
         substitutions.Set(symbol, make_zero(value.dtype()));
       }
     }
@@ -1990,11 +1995,7 @@ PtoOffsetPlanResult TryPlanPtoVersionSlot(
            "version axis";
   }
   const PrimExpr &version = access.source_indices[0];
-  const auto serial = mapping.SerialVar();
-  const int64_t serial_extent = mapping.SerialExtent();
-  if (!IsPtoLaneUniform(version, loop_var, mapping.index_expr, mapping.lane_var,
-                        mapping.chunk_var, mapping.lanes, mapping.chunk_count,
-                        serial, serial_extent, bind_env)) {
+  if (!IsPtoLaneUniform(version, loop_var, mapping, bind_env)) {
     return "indexed access to padded versioned storage requires a "
            "lane-uniform version selector";
   }
@@ -2025,8 +2026,8 @@ PtoOffsetPlanResult TryPlanPtoVersionSlot(
         expr_analyzer.Simplify(cast(slot_extent.dtype(), version) + slot_shift);
     auto proof = analyzer->Clone();
     BindPtoExtent(proof.get(), loop_var, mapping.logical_extent);
-    if (serial) {
-      BindPtoExtent(proof.get(), *serial, serial_extent);
+    if (auto serial = mapping.SerialVar()) {
+      BindPtoExtent(proof.get(), *serial, mapping.SerialExtent());
     }
     if (!proof->CanProve(selected_version >= 0) ||
         !proof->CanProve(selected_version < versions)) {
@@ -2053,8 +2054,7 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(const MemoryAccess &access,
                                           const Map<Var, PrimExpr> &bind_env) {
   if (!IsSupportedAddressExpr(access.original_offset)) {
     throw PtoAnalysisError(
-        "complete indexed offset contains an unsupported call or a non-UB "
-        "index load");
+        "complete indexed offset contains an unsupported call or index load");
   }
   auto versions = buffer_versions.Get(owner.buffer->data);
   if (versions && *versions > 1 &&
