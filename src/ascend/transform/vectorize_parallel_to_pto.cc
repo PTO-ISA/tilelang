@@ -28,9 +28,9 @@
  * unsupported structure is rejected by Verify.
  *
  * Non-divisible extents use a per-chunk mask in the same loop. Continuous
- * vload is unmasked: the caller must provide initialized readable padding
- * for every complete logical vector. Indexed gather and scatter consume
- * the per-chunk mask directly to limit memory accesses to active lanes.
+ * vload is unmasked. FP4 Parallel descriptors describe the active prefix;
+ * inactive lanes can read past a logical row. Indexed gather and scatter
+ * consume the per-chunk mask directly to limit accesses to active lanes.
  */
 
 #include <tvm/tirx/analysis.h>
@@ -421,7 +421,18 @@ private:
              "replaced reducer allocation";
     }
     auto wrap = [&](Stmt inner) {
-      inner = SeqStmt::Flatten(mask_prelude_, inner);
+      Array<Stmt> prelude;
+      for (const Stmt &stmt : mask_prelude_) {
+        const auto *bind = stmt.as<BindNode>();
+        const auto *call = bind ? bind->value.as<CallNode>() : nullptr;
+        if (!call || !call->op.same_as(VmiOp("create_mask")) ||
+            UsesVar(inner, [&](const VarNode *var) {
+              return var == bind->var.get();
+            })) {
+          prelude.push_back(stmt);
+        }
+      }
+      inner = SeqStmt::Flatten(prelude, inner);
       for (const auto &[old, replacement] : vf_buffers_) {
         inner = AttrStmt(
             replacement->data, attr::kVmiAllocKind,
@@ -1105,6 +1116,9 @@ private:
     // Reset per-unit conversion state.
     current_unit_ = loop;
     promoted_.clear();
+    auto packed = pto_analysis::MatchPtoFp4Unit(loop, mapping);
+    fp4_store_mask_ = {};
+    active_extent_ = {};
     for (const Buffer &old : storage_.PrivateAllocations(loop)) {
       storage_.CheckStorageV1(old);
       Buffer b = decl_buffer(old->shape, old->dtype.with_lanes(mapping.lanes),
@@ -1185,29 +1199,51 @@ private:
     }
     With<arith::ConstraintContext> unit_scope(analyzer_, unit_bounds);
 
-    // Decide once from the static extent. A tail-bearing unit keeps the
-    // existing element-wise remaining-mask loop, including its full chunks.
     const bool has_tail = mapping.tail_lanes != 0;
-    Buffer remaining;
     if (has_tail) {
-      remaining =
-          tirx::decl_buffer({IntImm(DataType::Int(32), 1)}, DataType::Int(32),
-                            "remaining", "local.var");
       mask_var_ = Var("mask", DataType::Bool(static_cast<int>(lanes_)));
     } else {
-
       mask_var_ = GetFullMask(lanes_);
     }
 
     Array<Stmt> statements;
+    if (packed && has_tail) {
+      // Both descriptors cover the logical prefix in the compact version slot.
+      // The vload instruction still reads the full width.
+      const PrimExpr width = make_const(chunk.dtype(), lanes_);
+      active_extent_ =
+          min(make_const(chunk.dtype(), mapping.logical_extent) - chunk * width,
+              width);
+    }
+    if (packed && packed->stores_fp4) {
+      const int64_t mask_width = lanes_ / 2;
+      fp4_store_mask_ =
+          has_tail
+              ? EmitBind("fp4_pair_mask",
+                         Call(DataType::Bool(mask_width), VmiOp("create_mask"),
+                              {floordiv(active_extent_, 2)},
+                              {{"size", Integer(mask_width)}}),
+                         &statements)
+              : GetFullMask(mask_width);
+    }
     const Stmt &source = inner.defined() ? inner.value()->body : loop->body;
     floor_groups_.clear();
     available_floor_groups_.clear();
     ConvertBody(source, &statements);
     Stmt converted = DeadBindElim()(SeqStmt::Flatten(statements));
     converted = ShareFloorDivMod(converted);
+    // FP4 pair copies use their own byte mask. Keep the remaining counter
+    // only if a lowered operation consumes the logical tail mask.
+    const bool uses_tail_mask =
+        has_tail && UsesVar(converted, [&](const VarNode *var) {
+          return var == mask_var_.get();
+        });
+    Buffer remaining;
     Array<Stmt> chunk_body;
-    if (has_tail) {
+    if (uses_tail_mask) {
+      remaining =
+          tirx::decl_buffer({IntImm(DataType::Int(32), 1)}, DataType::Int(32),
+                            "remaining", "local.var");
       PrimExpr count = BufferLoad(remaining, {make_zero(DataType::Int(32))});
       chunk_body.push_back(
           Bind(mask_var_, Call(mask_var_.dtype(), VmiOp("create_mask"), {count},
@@ -1222,7 +1258,7 @@ private:
     Stmt body = For(chunk, make_zero(chunk.dtype()),
                     IntImm(chunk.dtype(), mapping.chunk_count),
                     ForKind::kSerial, SeqStmt::Flatten(chunk_body));
-    if (has_tail) {
+    if (uses_tail_mask) {
       Stmt init = BufferStore(remaining,
                               IntImm(DataType::Int(32), mapping.logical_extent),
                               {make_zero(DataType::Int(32))});
@@ -1236,7 +1272,8 @@ private:
                  IntImm(serial_var.dtype(), mapping.SerialExtent()),
                  ForKind::kSerial, body);
     }
-    return has_tail ? SeqStmt::Flatten(AllocBuffer(remaining), body) : body;
+    return uses_tail_mask ? SeqStmt::Flatten(AllocBuffer(remaining), body)
+                          : body;
   }
 
   // Substitute the analysis chunk placeholder with the unified loop's q.
@@ -1668,13 +1705,22 @@ private:
             unit_mapping_.logical_extent == 1 &&
             Info(value).kind == pto::ValueKind::kOneLaneVmi;
         const int64_t extent = point_store ? 1 : lanes_;
-        PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
-                            {ScalarBufferLoad(store->buffer, starts),
-                             Integer(extent), Integer(2)});
+        const bool packed = store->buffer->dtype.is_float4_e2m1fn();
+        PrimExpr ptr =
+            Call(DataType::Handle(), tl::access_ptr(),
+                 {ScalarBufferLoad(store->buffer, starts),
+                  active_extent_.defined() ? active_extent_
+                                           : PrimExpr(Integer(extent)),
+                  Integer(2)});
         Array<PrimExpr> args = {ToVmiWidth(value, extent, &pre), ptr,
                                 Integer(0)};
-        if (!point_store)
+        if (!point_store && packed) {
+          ICHECK(fp4_store_mask_.defined())
+              << "Packed FP4 store has no mask for the current Parallel unit";
+          args.push_back(fp4_store_mask_.value());
+        } else if (!point_store) {
           args.push_back(mask_var_);
+        }
         call = Call(DataType::Void(), VmiOp("vstore"), args);
       } else {
         value = ToVmiWidth(value, lanes_, &pre);
@@ -1793,16 +1839,14 @@ private:
            is_zero(access.original_offset))) {
         Array<PrimExpr> starts = access.start_indices.Map(
             [&](const PrimExpr &index) { return BindChunkToQ(index); });
-        PrimExpr ptr =
-            Call(DataType::Handle(), tl::access_ptr(),
-                 {ScalarBufferLoad(load->buffer, starts),
-                  IntImm(DataType::Int(32), static_cast<int>(lanes_)),
-                  IntImm(DataType::Int(32), 1)});
+        PrimExpr width = Integer(lanes_);
+        PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
+                            {ScalarBufferLoad(load->buffer, starts),
+                             active_extent_.defined() ? active_extent_ : width,
+                             Integer(1)});
         return EmitBind("vload",
                         Call(VectorDType(load->dtype, lanes_), VmiOp("vload"),
-                             {ptr, IntImm(DataType::Int(32), 0)},
-                             {{"size", IntImm(DataType::Int(32),
-                                              static_cast<int>(lanes_))}}),
+                             {ptr, Integer(0)}, {{"size", width}}),
                         pre);
       }
       if (access.pattern == pto_analysis::AccessPattern::kIndexed) {
@@ -2437,6 +2481,8 @@ private:
   pto_analysis::PtoInverseMapping unit_mapping_;
   int64_t lanes_ = 0;
   Var mask_var_;
+  Optional<Var> fp4_store_mask_;
+  PrimExpr active_extent_;
   int tmp_counter_ = 0;
 
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> parameters_;

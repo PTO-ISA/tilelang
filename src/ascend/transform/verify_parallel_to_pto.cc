@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "../../transform/common/attr.h"
+#include "auto_schedule/memory_detector.h"
 #include "buffer_version.h"
 #include "parallel_to_pto_utils.h"
 
@@ -55,6 +56,7 @@ namespace {
 class VerifyParallelToPTOImpl : public StmtExprVisitor {
 public:
   void Verify(const PrimFunc &f) {
+    function_body_ = f->body;
     storage_.Build(f->body);
     storage_.ValidateOwnerUses(f->body);
     // The definition environment starts at function entry with
@@ -73,6 +75,30 @@ public:
   }
 
 private:
+  using BufferSet = std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>;
+
+  const BufferSet &RemappedUbViews() {
+    if (remapped_ub_views_) {
+      return *remapped_ub_views_;
+    }
+    BufferSet &remapped = remapped_ub_views_.emplace();
+    PostOrderVisit(function_body_, [&](const ObjectRef &node) {
+      if (auto block = node.as<SBlock>()) {
+        if (auto layouts = (*block)->annotations.Get(attr::kLayoutMap)) {
+          for (const auto &[buffer, layout] :
+               layouts.value().cast<Map<Buffer, Layout>>()) {
+            if (pto_analysis::IsOrdinaryUbScope(buffer.scope()) &&
+                !layout->IsEqual(
+                    MakeLinearLayout(layout->InputShape()).get())) {
+              remapped.insert(buffer);
+            }
+          }
+        }
+      }
+    });
+    return remapped;
+  }
+
   pto::ParallelStorageQuery storage_;
   For current_unit_;
   pto::PtoReducerStates reducers_;
@@ -273,7 +299,11 @@ private:
         oss << ")";
         parent_->Fail("region", oss.str());
       }
+      bool saved_parallel = in_parallel_;
+      in_parallel_ |= op->kind == ForKind::kParallel &&
+                      !pto_analysis::UsesExplicitSIMD(op->body);
       StmtExprVisitor::VisitStmt_(op);
+      in_parallel_ = saved_parallel;
     }
 
   private:
@@ -341,6 +371,9 @@ private:
           parent_->storage_.CheckStorageV1(buffer);
         }
       }
+      if (buffer->dtype == DataType::Float4E2M1FN() && in_parallel_) {
+        return; // The FP4 unit planner validates the packed accesses together.
+      }
       // VerifyAccess checks vector element width after address classification.
       if (!pto_analysis::IsSupportedScalarDType(buffer->dtype)) {
         std::ostringstream oss;
@@ -351,6 +384,7 @@ private:
     }
     VerifyParallelToPTOImpl *parent_;
     const std::set<const VarNode *> &outer_defs_;
+    bool in_parallel_ = false;
   };
 
   // ------------------------------------------------------------------
@@ -557,9 +591,10 @@ private:
   public:
     UnitVisitor(VerifyParallelToPTOImpl *parent, const Var &loop_var,
                 const pto_analysis::PtoInverseMapping &mapping,
-                const std::set<const VarNode *> &external_defs)
+                const std::set<const VarNode *> &external_defs, bool fp4_unit)
         : parent_(parent), loop_var_(loop_var), mapping_(mapping),
-          external_defs_(external_defs), value_infos_(parent->region_values_) {}
+          fp4_unit_(fp4_unit), value_infos_(parent->region_values_),
+          external_defs_(external_defs) {}
 
     void VisitStmt_(const AttrStmtNode *op) final {
       // Analyze the *whole* metadata expression with the shared
@@ -1432,9 +1467,27 @@ private:
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, bind_env_);
+        // The FP4 unit planner has already checked packed contiguous accesses.
+        const bool packed_continuous =
+            buffer->dtype == DataType::Float4E2M1FN() &&
+            access.pattern == pto_analysis::AccessPattern::kContinuous;
+        if (fp4_unit_ && parent_->RemappedUbViews().count(buffer) &&
+            access.pattern != pto_analysis::AccessPattern::kLaneUniform) {
+          parent_->Fail("layout", "FP4 Parallel access to `" +
+                                      std::string(buffer->name) +
+                                      "` requires a linear UB layout");
+        }
+        if (fp4_unit_ && !packed_continuous &&
+            access.pattern == pto_analysis::AccessPattern::kContinuous) {
+          pto_analysis::CheckPtoFp4ConversionAccess(
+              buffer, indices, is_write, parent_->current_unit_, mapping_,
+              parent_->active_allocations_, parent_->analyzer_,
+              parent_->buffer_versions_, bind_env_);
+        }
         if ((is_write ||
              access.pattern != pto_analysis::AccessPattern::kLaneUniform) &&
-            !pto_analysis::IsSupportedElementDType(buffer->dtype)) {
+            !pto_analysis::IsSupportedElementDType(buffer->dtype) &&
+            !packed_continuous) {
           std::ostringstream oss;
           oss << "buffer `" << buffer->name << "` element dtype "
               << buffer->dtype << " is not supported for vector "
@@ -1495,6 +1548,7 @@ private:
     const Var &loop_var_;
     const pto_analysis::PtoInverseMapping &mapping_;
     Map<Var, PrimExpr> bind_env_;
+    bool fp4_unit_;
     // Classification recorded at each Bind definition
     // (0 = uniform, 1 = varying) for this unit.
     Map<Var, Integer> classified_;
@@ -1521,6 +1575,15 @@ private:
     const size_t allocation_mark = active_allocations_.size();
     StmtExprVisitor::VisitStmt(stmt);
     active_allocations_.resize(allocation_mark);
+  }
+
+  void VisitStmt_(const SeqStmtNode *op) final {
+    const size_t mark = preceding_statements_.size();
+    for (const Stmt &stmt : op->seq) {
+      VisitStmt(stmt);
+      preceding_statements_.push_back(stmt);
+    }
+    preceding_statements_.resize(mark);
   }
 
   // ------------------------------------------------------------------
@@ -1850,6 +1913,25 @@ private:
       Fail("lanes", oss.str());
     }
 
+    bool fp4_unit = false;
+    std::optional<pto_analysis::ScopedPtoLoopBounds> row_scope;
+    try {
+      if (auto packed = pto_analysis::MatchPtoFp4Unit(unit, mapping)) {
+        if (mapping.is_2d) {
+          row_scope.emplace(analyzer_, unit);
+        }
+        fp4_unit = true;
+        auto reads = pto_analysis::CheckPtoFp4Unit(*packed, unit, mapping,
+                                                   active_allocations_,
+                                                   analyzer_, buffer_versions_);
+        for (const auto &read : reads) {
+          VerifyInitializedFp4Read(read);
+        }
+      }
+    } catch (const pto_analysis::PtoAnalysisError &err) {
+      Fail("memory access", err.what());
+    }
+
     // A 2D unit is the outermost For of a two-layer adjacent
     // Parallel nest; the unit visitor runs on the innermost compute body
     // (the layout annotation only sits on the outer For). The
@@ -1868,8 +1950,65 @@ private:
     ConditionalIndexedAccessVisitor conditional_accesses(this, vector_var,
                                                          mapping, defs_);
     conditional_accesses(body_to_verify);
-    UnitVisitor unit_visitor(this, vector_var, mapping, defs_);
+    UnitVisitor unit_visitor(this, vector_var, mapping, defs_, fp4_unit);
     unit_visitor(body_to_verify);
+  }
+
+  void VerifyInitializedFp4Read(const pto_analysis::PtoFp4ReadSpan &read) {
+    if (!HasInitializedFp4Read(read)) {
+      Fail("memory access",
+           "FP4 operation source allocation `" + std::string(read.owner->name) +
+               "` must have an initialized logical "
+               "load range in the same UB allocation and version slot");
+    }
+  }
+
+  bool HasInitializedFp4Read(const pto_analysis::PtoFp4ReadSpan &read) {
+    ascend::MemoryAccessDetector detector(
+        ascend::MemoryAccessDetector::AccessMode::kPhysical);
+    std::vector<Range> writes;
+    for (auto it = preceding_statements_.rbegin();
+         it != preceding_statements_.rend(); ++it) {
+      detector.Analyze(*it);
+      for (const BufferRegion &write : detector.GetMustWriteRegions()) {
+        auto span =
+            pto_analysis::PtoFp4WriteRange(write, read.owner, analyzer_);
+        if (!span) {
+          continue;
+        }
+        PrimExpr end = (*span)->min + (*span)->extent;
+        // The scheduler sees the logical read. Only use producers linked to
+        // it by an overlap, since a write to padding alone may still be live.
+        if (!analyzer_->CanProve((*span)->min < read.end && end > read.begin)) {
+          continue;
+        }
+        if (analyzer_->CanProve((*span)->min <= read.begin &&
+                                end >= read.end)) {
+          return true;
+        }
+        writes.push_back(*span);
+      }
+    }
+    // Extend the covered prefix through adjacent or overlapping writes in
+    // any program order. A gap cannot be filled by a bounding hull.
+    PrimExpr covered = read.begin;
+    while (true) {
+      PrimExpr next = covered;
+      for (const Range &write : writes) {
+        PrimExpr end = write->min + write->extent;
+        if (analyzer_->CanProve(write->min <= next && end > next)) {
+          next = end;
+        }
+      }
+      if (next.same_as(covered)) {
+        break;
+      }
+      if (analyzer_->CanProve(next >= read.end)) {
+        return true;
+      }
+      covered = next;
+    }
+    return false;
   }
 
   // Region-level statements (between/around the Parallel units)
@@ -2218,9 +2357,12 @@ private:
       return;
     }
     if (const auto *seq = stmt.as<SeqStmtNode>()) {
+      const size_t mark = preceding_statements_.size();
       for (const auto &s : seq->seq) {
         WalkRegion(s, units, lanes, next_unit);
+        preceding_statements_.push_back(s);
       }
+      preceding_statements_.resize(mark);
       return;
     }
     if (const auto *attr = stmt.as<AttrStmtNode>()) {
@@ -2430,6 +2572,9 @@ private:
   // (blockIdx, outer/VF-internal binds) and leaked sibling-scope loop
   // vars into every unit.
   std::set<const VarNode *> defs_;
+  std::vector<Stmt> preceding_statements_;
+  Stmt function_body_;
+  std::optional<BufferSet> remapped_ub_views_;
   // Target Vars of the handle-valued Binds seen anywhere in the function
   // (collected function-wide by CollectHandleBindTargets). A buffer declared
   // over one of these pointers is a view the lane analysis cannot follow, so

@@ -11,6 +11,7 @@
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
+#include <algorithm>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -224,7 +225,7 @@ void CheckContinuousStore(const MemoryAccess &access, const Var &loop_var,
                           const Map<Var, PrimExpr> &bind_env,
                           const std::vector<Buffer> &allocations,
                           const Map<Var, int> &buffer_versions,
-                          arith::Analyzer *analyzer) {
+                          arith::Analyzer *analyzer, bool has_fp4_access) {
   const DataType dtype = access.buffer->dtype;
   const int bits = dtype.bits();
   if (!dtype.is_scalar() || dtype.is_bool() ||
@@ -263,10 +264,14 @@ void CheckContinuousStore(const MemoryAccess &access, const Var &loop_var,
         PrimExpr origin = cast(wide, owner->elem_offset) *
                           (owner->dtype.bits() * owner->dtype.lanes());
         PrimExpr within_slot = indexmod(bit_offset - origin, slot_bits);
-        // The access descriptor covers the full vector, including masked
-        // tail lanes. The version layout rewrite cannot remap a span that
-        // crosses the padding between slots.
-        PrimExpr span_bits = make_const(wide, mapping.lanes * bits);
+        // Match the descriptor extent emitted by VectorizeParallelToPTO.
+        PrimExpr span_lanes = make_const(wide, mapping.lanes);
+        if (has_fp4_access && mapping.tail_lanes != 0) {
+          span_lanes = min(make_const(wide, mapping.logical_extent) -
+                               cast(wide, mapping.chunk_var) * span_lanes,
+                           span_lanes);
+        }
+        PrimExpr span_bits = span_lanes * bits;
         if (!analyzer->CanProve(within_slot <= slot_bits - span_bits)) {
           throw PtoAnalysisError("continuous store descriptor does not "
                                  "provably fit within one padded version slot");
@@ -312,6 +317,11 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
                               const ReducerLayoutValues &values) {
   PtoAccessCollector collector(storage, root);
   collector(root->body);
+  const bool has_fp4_access =
+      std::any_of(collector.accesses.begin(), collector.accesses.end(),
+                  [](const PtoAccessCollector::Access &access) {
+                    return access.buffer->dtype.is_float4_e2m1fn();
+                  });
 
   Array<Var> external_vars;
   if (!collector.value_operations.empty()) {
@@ -392,7 +402,7 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
                    IsOrdinaryUbScope(access.buffer.scope())) {
           CheckContinuousStore(analysis, selected_var, mapping, access.bind_env,
                                active_allocations, buffer_versions,
-                               store_proof.get());
+                               store_proof.get(), has_fp4_access);
         }
       } catch (const PtoAnalysisError &err) {
         std::ostringstream oss;

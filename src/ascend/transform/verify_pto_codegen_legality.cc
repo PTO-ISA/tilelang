@@ -23,10 +23,10 @@
  *
  * This pass consumes the final device TIR after LowerDeviceKernelLaunch and
  * the final layout and UB rewrites. It currently checks destination alignment
- * for ordinary explicit-mask VMI stores of b8/b16/b32 data.
+ * for ordinary explicit-mask VMI stores of b8/b16/b32 or packed FP4 data.
  * Ordinary masked stores require provable 32-byte alignment. Stores selected
  * for 1PT_B8/B16/B32 writeback require natural element alignment (1/2/4 bytes):
- * the value must have 1/2/4/8 lanes and the mask must be a recognized
+ * the value must have 1/2/4/8 physical lanes and the mask must be a recognized
  * full-active seed with the same lane count. Bool data is excluded from this
  * check. The checker resolves byte addresses using the Analyzer facts at each
  * access. Shapes, layouts, masks and addresses are never modified. Functions
@@ -65,6 +65,18 @@ using namespace tirx;
 namespace {
 
 constexpr int kOrdinaryMaskedStoreAlignment = 32;
+
+PrimExpr PointerOffsetInBytes(const PrimExpr &offset, DataType dtype) {
+  const DataType int64 = DataType::Int(64);
+  PrimExpr index = Cast(int64, offset);
+  if (dtype.is_float4_e2m1fn()) {
+    // A logical FP4 descriptor over a byte-backed view survives the storage
+    // rewrite. PTO codegen divides its offset by two when forming the pointer.
+    // A descriptor already rewritten to FP4x2 counts bytes.
+    return dtype.is_scalar() ? floordiv(index, IntImm(int64, 2)) : index;
+  }
+  return index * IntImm(int64, dtype.bits() / 8);
+}
 
 enum class StoreMode {
   kOrdinaryMasked,
@@ -680,7 +692,8 @@ private:
         return std::nullopt;
       }
       DataType annotated = call->dtype;
-      if (!annotated.is_scalar() || annotated.is_handle()) {
+      if ((!annotated.is_scalar() && annotated != DataType::Float4E2M1FN(2)) ||
+          annotated.is_handle()) {
         return std::nullopt;
       }
       return annotated;
@@ -696,6 +709,10 @@ private:
     }
     if (n == "float8_e5m2")
       return DataType::Float8E5M2();
+    if (n == "float4_e2m1fn" || n == "float4_e2m1_t" ||
+        n == "float4_e2m1fnx2" || n == "float4_e2m1x2_t") {
+      return DataType::Float4E2M1FN(2);
+    }
     if (n == "int8")
       return DataType::Int(8);
     if (n == "uint8")
@@ -726,7 +743,8 @@ private:
       return std::nullopt;
     }
     DataType dtype = prim->dtype;
-    if (dtype.is_void() || dtype.is_handle() || dtype.lanes() != 1) {
+    if (dtype.is_void() || dtype.is_handle() ||
+        (!dtype.is_scalar() && dtype != DataType::Float4E2M1FN(2))) {
       return std::nullopt;
     }
     return dtype;
@@ -786,7 +804,10 @@ private:
       if (call->op.same_as(builtin::address_of())) {
         if (call->args.size() == 1U) {
           if (const auto *load = call->args[0].as<BufferLoadNode>()) {
-            DataType dtype = load->dtype.element_of();
+            DataType dtype = load->buffer->dtype;
+            if (!dtype.is_float4_e2m1fn()) {
+              dtype = dtype.element_of();
+            }
             if (!dtype.is_void() && !dtype.is_handle()) {
               return dtype;
             }
@@ -834,7 +855,8 @@ private:
     if (elem.is_bool()) {
       return match;
     }
-    const int bits = elem.bits();
+    const bool is_fp4 = elem.is_float4_e2m1fn();
+    const int bits = is_fp4 ? 8 : elem.bits();
     if (bits != 8 && bits != 16 && bits != 32) {
       return match;
     }
@@ -860,7 +882,8 @@ private:
       }
     }
     match.instruction_offset = op->args[2];
-    const int64_t lanes = value_dtype.lanes();
+    const int64_t lanes =
+        is_fp4 ? value_dtype.lanes() / 2 : value_dtype.lanes();
     const bool point_candidate =
         lanes == 1 || lanes == 2 || lanes == 4 || lanes == 8;
     const SeedInfo seed = ClassifyMaskSeed(op->args[3]);
@@ -868,11 +891,10 @@ private:
         seed.mask_lanes == lanes) {
       match.mode = StoreMode::kPointStores;
       match.mode_name = "point";
-      match.required_alignment = bits / 8;
+      match.required_alignment = match.elem_bytes;
     } else {
       match.mode = StoreMode::kOrdinaryMasked;
       match.mode_name = "ordinary masked";
-      match.required_alignment = kOrdinaryMaskedStoreAlignment;
     }
     return match;
   }
@@ -931,10 +953,7 @@ private:
           return base;
         }
         base.offset_bytes = analyzer_.Simplify(
-            base.offset_bytes +
-            Cast(DataType::Int(64),
-                 call->args[2] *
-                     IntImm(DataType::Int(64), dtype.value().bits() / 8)));
+            base.offset_bytes + PointerOffsetInBytes(call->args[2], *dtype));
         return base;
       }
       if (call->op.same_as(builtin::address_of())) {
@@ -956,9 +975,7 @@ private:
         }
         base.offset_bytes = analyzer_.Simplify(
             base.offset_bytes +
-            Cast(DataType::Int(64),
-                 load->indices[0] *
-                     IntImm(DataType::Int(64), load->dtype.bits() / 8)));
+            PointerOffsetInBytes(load->indices[0], load->buffer->dtype));
         return base;
       }
       if (call->op.same_as(tirx::builtin::reinterpret()) &&
@@ -1074,6 +1091,12 @@ private:
     std::unordered_set<const VarNode *> dtype_visiting;
     match.pointer_dtype =
         ResolvePointerElementType(op->args[1], &dtype_visiting);
+    // FP4 instruction offsets count packed pairs even if the descriptor
+    // used logical FP4 indices when forming the pointer.
+    if (match.pointer_dtype && match.pointer_dtype->is_float4_e2m1fn() &&
+        *match.pointer_dtype != DataType::Float4E2M1FN(2)) {
+      match.pointer_dtype = DataType::Float4E2M1FN(2);
+    }
     Proof proof;
     if (match.required_alignment > 1) {
       std::string dtype_error;
@@ -1081,7 +1104,7 @@ private:
         dtype_error = "resulting pointer element type is unavailable";
       } else {
         const DataType ptr_dtype = match.pointer_dtype.value();
-        const int ptr_bits = ptr_dtype.bits();
+        const int ptr_bits = ptr_dtype.bits() * ptr_dtype.lanes();
         if (ptr_bits < 8 || ptr_bits % 8 != 0) {
           dtype_error =
               "resulting pointer element type is not byte-addressable";

@@ -597,6 +597,16 @@ def test_vector_cast_instruction_options(src, dst, options, rounding, saturate):
 
 
 @pytest.mark.pto
+@pytest.mark.parametrize("lanes", [128, 256])
+def test_fp4_to_fp16_cast(lanes):
+    source = _lower_source(_cast_kernel("float4_e2m1fn", "float16", lanes))
+    cast = _one(source, "to_dtype=pto.f16")
+    assert "to_dtype=pto.vmi.bf16x2" in cast
+    assert "to_dtype=pto.bf16" in cast
+    assert f"size=({lanes} // 2)" in _one(source, "pto.vmi.vload(")
+
+
+@pytest.mark.pto
 @pytest.mark.parametrize(
     ("src", "dst", "options", "error"),
     [
