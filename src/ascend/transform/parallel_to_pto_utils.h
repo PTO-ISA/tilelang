@@ -117,6 +117,12 @@ struct MemoryAccess {
  * where p is the per-lane chunk position.
  */
 struct PtoInverseMapping {
+  // Slot zero in a Parallel-owned allocation holds a separate value per lane.
+  std::set<const VarNode *> private_indices;
+  // VMI-backed locals and their region-level Bind aliases have register
+  // semantics even when the source type is a one-element integer.
+  std::set<const VarNode *> vmi_registers;
+
   /*! Lane variable of the enclosing SIMD_VF (analysis placeholder). */
   Var lane_var;
   /*! Chunk position variable (per-lane column index). */
@@ -281,9 +287,7 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(
     arith::Analyzer *analyzer, const Map<Var, int> &buffer_versions = {},
     const Map<Var, PrimExpr> &bind_env = {});
 
-/*! Check whether a dtype is supported by the unified element
- * addressing convention: the buffer element dtype itself must not carry
- * vector lanes and must not be a packed sub-byte type (FP4 etc.).
+/*! A Parallel vector element must have one lane and 8, 16 or 32 bits.
  *
  * E4M3FN and E5M2 are supported element types; the other FP8 variants
  * (float8_e4m3 with its own TIR dtype, E8M0, FNUZ, HiF8) are not, even
@@ -292,6 +296,10 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(
  * matrix. */
 bool IsSupportedElementDType(DataType dtype);
 void CheckBroadcastDType(DataType dtype, const std::string &context);
+
+/*! Lane-1 scalar dtypes admitted to the PTO backend. PTOAS and BiSheng
+ * determine which operations can execute in the selected scope. */
+bool IsSupportedScalarDType(DataType dtype);
 
 /*! The two FP8 element types the conversion matrix supports: float8_e4m3fn and
  * float8_e5m2. Deliberately narrower than the codegen's FP8 name mapping:
@@ -317,6 +325,10 @@ struct ValueInfo {
 
 using ValueInfoMap =
     std::unordered_map<Var, ValueInfo, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+
+void SetPtoIndexStorage(PtoInverseMapping *mapping,
+                        const Array<Buffer> &private_allocations,
+                        const ValueInfoMap &storage_values);
 
 /*! Classify a value emitted by Parallel conversion. Bound variables carry
  * their producer's representation, including one-lane register results. */
