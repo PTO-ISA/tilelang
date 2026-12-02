@@ -227,8 +227,7 @@ void CheckContinuousStore(const MemoryAccess &access, const Var &loop_var,
                           arith::Analyzer *analyzer) {
   const DataType dtype = access.buffer->dtype;
   const int bits = dtype.bits();
-  if (!dtype.is_scalar() || dtype.is_bool() ||
-      (bits != 8 && bits != 16 && bits != 32)) {
+  if (dtype.is_bool() || !IsSupportedStorageElementDType(dtype)) {
     return;
   }
   // Resolve aliases from the whole address, including view metadata, before
@@ -263,11 +262,19 @@ void CheckContinuousStore(const MemoryAccess &access, const Var &loop_var,
         PrimExpr origin = cast(wide, owner->elem_offset) *
                           (owner->dtype.bits() * owner->dtype.lanes());
         PrimExpr within_slot = indexmod(bit_offset - origin, slot_bits);
-        // The access descriptor covers the full vector, including masked
-        // tail lanes. The version layout rewrite cannot remap a span that
-        // crosses the padding between slots.
-        PrimExpr span_bits = make_const(wide, mapping.lanes * bits);
-        if (!analyzer->CanProve(within_slot <= slot_bits - span_bits)) {
+        // Match the descriptor extent emitted by VectorizeParallelToPTO.
+        // Bind chunk_var locally so ActiveLanes simplifies even if the caller
+        // did not bind it in analyzer.
+        auto chunk_proof = analyzer->Clone();
+        chunk_proof->Bind(
+            mapping.chunk_var,
+            Range::FromMinExtent(
+                make_zero(mapping.chunk_var.dtype()),
+                IntImm(mapping.chunk_var.dtype(), mapping.chunk_count)));
+        PrimExpr span_lanes =
+            mapping.ActiveLanes(cast(wide, mapping.chunk_var));
+        PrimExpr span_bits = span_lanes * bits;
+        if (!chunk_proof->CanProve(within_slot <= slot_bits - span_bits)) {
           throw PtoAnalysisError("continuous store descriptor does not "
                                  "provably fit within one padded version slot");
         }

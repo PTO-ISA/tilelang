@@ -49,9 +49,6 @@ namespace pto_analysis = ::tvm::tl::pto;
 
 namespace {
 
-// Collects every handle-valued Bind (a data-pointer alias) of a statement
-// tree, so a converted region can reject uses of those aliases before any
-// scope check consumes the set.
 class VerifyParallelToPTOImpl : public StmtExprVisitor {
 public:
   void Verify(const PrimFunc &f) {
@@ -68,11 +65,38 @@ public:
       defs_.insert(kv.second->data.get());
     }
     CollectVolatileAllocs(f->body);
+    CollectRemappedUbBuffers(f->body);
     pto::CollectHandleBindTargets(f->body, &handle_bind_targets_);
     VisitStmt(f->body);
   }
 
 private:
+  // Layout annotations apply to individual Buffer views.
+  void CollectRemappedUbBuffers(const Stmt &body) {
+    PostOrderVisit(body, [&](const ObjectRef &n) {
+      const auto *block = n.as<SBlockNode>();
+      if (block == nullptr) {
+        return;
+      }
+      auto layouts = block->annotations.Get(attr::kLayoutMap);
+      if (!layouts) {
+        return;
+      }
+      for (const auto &[buffer, layout] : layouts.value().cast<LayoutMap>()) {
+        if (!pto_analysis::IsOrdinaryUbScope(buffer.scope())) {
+          continue;
+        }
+        try {
+          if (!pto_analysis::IsLinearUbLayout(buffer, layout)) {
+            remapped_ub_buffers_.insert(buffer);
+          }
+        } catch (const pto_analysis::PtoAnalysisError &err) {
+          Fail("layout", err.what());
+        }
+      }
+    });
+  }
+
   pto::ParallelStorageQuery storage_;
   For current_unit_;
   pto::PtoReducerStates reducers_;
@@ -273,7 +297,11 @@ private:
         oss << ")";
         parent_->Fail("region", oss.str());
       }
+      bool saved_parallel = in_parallel_;
+      in_parallel_ |= op->kind == ForKind::kParallel &&
+                      !pto_analysis::UsesExplicitSIMD(op->body);
       StmtExprVisitor::VisitStmt_(op);
+      in_parallel_ = saved_parallel;
     }
 
   private:
@@ -341,6 +369,10 @@ private:
           parent_->storage_.CheckStorageV1(buffer);
         }
       }
+      if (buffer->dtype == DataType::Float4E2M1FN() && in_parallel_ &&
+          pto_analysis::IsOrdinaryUbScope(scope)) {
+        return; // Packed UB accesses are checked in the Parallel unit.
+      }
       // VerifyAccess checks vector element width after address classification.
       if (!pto_analysis::IsSupportedScalarDType(buffer->dtype)) {
         std::ostringstream oss;
@@ -351,6 +383,7 @@ private:
     }
     VerifyParallelToPTOImpl *parent_;
     const std::set<const VarNode *> &outer_defs_;
+    bool in_parallel_ = false;
   };
 
   // ------------------------------------------------------------------
@@ -559,7 +592,7 @@ private:
                 const pto_analysis::PtoInverseMapping &mapping,
                 const std::set<const VarNode *> &external_defs)
         : parent_(parent), loop_var_(loop_var), mapping_(mapping),
-          external_defs_(external_defs), value_infos_(parent->region_values_) {}
+          value_infos_(parent->region_values_), external_defs_(external_defs) {}
 
     void VisitStmt_(const AttrStmtNode *op) final {
       // Analyze the *whole* metadata expression with the shared
@@ -739,6 +772,8 @@ private:
       // normalises a predicate away.
       analyzer_.Bind(op->loop_var, Range::FromMinExtent(op->min, op->extent),
                      /*allow_override=*/true);
+      pto_analysis::ScopedPtoLoopBounds parent_bounds(parent_->analyzer_,
+                                                      GetRef<For>(op));
       Map<Var, PrimExpr> saved_env = bind_env_;
       Map<Var, Integer> saved_classified = classified_;
       classified_.Set(op->loop_var, Integer(0));
@@ -755,10 +790,12 @@ private:
       // or a nested conditional whose destinations are lane-varying
       // (lane-uniform stores stay rejected by the store check).
       CheckComputeValue(op->condition, "if condition");
+      ++conditional_depth_;
       CheckConditionalBranch(op->then_case, "then");
       if (op->else_case.defined()) {
         CheckConditionalBranch(op->else_case.value(), "else");
       }
+      --conditional_depth_;
     }
     void VisitStmt_(const WhileNode *) final {
       parent_->Fail("loop structure",
@@ -1108,6 +1145,12 @@ private:
           PrimExpr rel_b;
           const pto::RelationalKind *rel =
               pto::MatchRelational(e, &rel_a, &rel_b);
+          if (rel != nullptr && (rel_a.dtype().is_float4_e2m1fn() ||
+                                 rel_b.dtype().is_float4_e2m1fn())) {
+            parent_->Fail("dtype", "typed FP4 does not support relational "
+                                   "comparisons; convert to bfloat16/float32 "
+                                   "first");
+          }
           if (rel != nullptr && std::string(rel->cmp) != "eq" &&
               std::string(rel->cmp) != "ne" && rel_a.dtype().is_bool() &&
               rel_b.dtype().is_bool()) {
@@ -1127,6 +1170,22 @@ private:
           check(cast->value);
           return;
         }
+        if (e.as<BufferLoadNode>() || e.as<VarNode>() || e.as<IntImmNode>() ||
+            e.as<FloatImmNode>()) {
+          return;
+        }
+        // Any remaining operation (Select, Min/Max, bitwise, unary, etc.)
+        // cannot consume or produce packed FP4 directly.
+        auto reject_fp4_operands = [&](const char *op_desc,
+                                       std::initializer_list<DataType> dtypes) {
+          for (DataType dt : dtypes) {
+            if (dt.is_float4_e2m1fn()) {
+              parent_->Fail("dtype",
+                            std::string("typed FP4 does not support ") +
+                                op_desc);
+            }
+          }
+        };
         // Select, like the relational / boolean nodes of
         // GetBinaryOperands, is expressed by Legalize and Vectorize as
         // vcmp+vsel. Operands recurse through the same check, so lane
@@ -1138,6 +1197,8 @@ private:
             LOG(FATAL) << "[VerifyParallelToPTO] type: a bool-valued "
                           "Select has no vreg lowering";
           }
+          reject_fp4_operands(
+              "Select", {sel->true_value.dtype(), sel->false_value.dtype()});
           check(sel->condition);
           check(sel->true_value);
           check(sel->false_value);
@@ -1158,28 +1219,24 @@ private:
           check(notn->a);
           return;
         }
-        // Min/Max are rewritten to Select by Legalize, but their operands
-        // must still pass the same type rules here.
-        if (const auto *minn = e.as<MinNode>()) {
-          // Legalize rewrites Min/Max to Select, which would introduce a
-          // bool-ordered comparison and a bool-valued Select after Verify.
-          if (minn->dtype.is_bool()) {
+        // Min/Max are rewritten to Select by Legalize, so their operands
+        // follow the same bool/FP4 gate and type rules.
+        auto check_min_max = [&](DataType dtype, const PrimExpr &a,
+                                 const PrimExpr &b) {
+          if (dtype.is_bool()) {
             LOG(FATAL) << "[VerifyParallelToPTO] type: Min/Max of bool "
                           "operands has no lane-mask lowering";
           }
-          check(minn->a);
-          check(minn->b);
+          reject_fp4_operands("Min/Max", {dtype});
+          check(a);
+          check(b);
+        };
+        if (const auto *minn = e.as<MinNode>()) {
+          check_min_max(minn->dtype, minn->a, minn->b);
           return;
         }
         if (const auto *maxn = e.as<MaxNode>()) {
-          // Same gate as Min: Legalize rewrites Max to Select, which would
-          // introduce a bool-ordered compare and a bool-valued Select.
-          if (maxn->dtype.is_bool()) {
-            LOG(FATAL) << "[VerifyParallelToPTO] type: Min/Max of bool "
-                          "operands has no lane-mask lowering";
-          }
-          check(maxn->a);
-          check(maxn->b);
+          check_min_max(maxn->dtype, maxn->a, maxn->b);
           return;
         }
         if (const auto *call = e.as<CallNode>()) {
@@ -1187,24 +1244,22 @@ private:
           if (pto_analysis::GetPtoBitOp(value_call) !=
                   pto_analysis::PtoBitOp::kNone ||
               pto_analysis::GetPtoMaskLogicOp(value_call)) {
+            reject_fp4_operands("bitwise operations", {call->dtype});
             for (const PrimExpr &arg : call->args) {
+              reject_fp4_operands("bitwise operations", {arg.dtype()});
               check(arg);
             }
             return;
           }
           if (pto_analysis::GetPtoUnaryOp(value_call)) {
+            reject_fp4_operands("unary operations",
+                                {call->dtype, call->args[0].dtype()});
             check(call->args[0]);
             CheckUnaryOpType(Downcast<Op>(call->op)->name.c_str(), call->dtype,
                              call->args[0]);
           }
           return;
         }
-        if (const auto *load = e.as<BufferLoadNode>()) {
-          // Index arithmetic is address analysis, not value arithmetic.
-          (void)load;
-          return;
-        }
-        // Vars/constants carry no operation to check.
       };
       check(expr);
     }
@@ -1277,17 +1332,19 @@ private:
         parent_->Fail("dtype", oss.str());
       }
       if (vector_op) {
-        if (a == pto_analysis::LaneUse::kUniform)
-          pto_analysis::CheckBroadcastDType(lhs.dtype(), op_name);
-        if (b == pto_analysis::LaneUse::kUniform)
-          pto_analysis::CheckBroadcastDType(rhs.dtype(), op_name);
-        // The node emits a VMI op: apply the operation matrix.
+        // The node emits a VMI op: apply the operation matrix before checking
+        // scalar-to-vector broadcast so unsupported element dtypes (e.g., FP4
+        // negation lowered as mul by -1) get a clean VerifyParallelToPTO error.
         if (!pto_analysis::IsSupportedVectorBinaryOp(op_name, dtype)) {
           std::ostringstream oss;
           oss << op_name << " on " << dtype
               << " elements is not supported by the VMI operation matrix";
           parent_->Fail("dtype", oss.str());
         }
+        if (a == pto_analysis::LaneUse::kUniform)
+          pto_analysis::CheckBroadcastDType(lhs.dtype(), op_name);
+        if (b == pto_analysis::LaneUse::kUniform)
+          pto_analysis::CheckBroadcastDType(rhs.dtype(), op_name);
         return;
       }
       // SIMD_VF has no scalar float ALU, so uniform float arithmetic
@@ -1397,8 +1454,42 @@ private:
       });
     }
 
+    void VerifyFp4Access(const pto_analysis::MemoryAccess &access,
+                         const Optional<PrimExpr> &predicate) {
+      const Buffer &buffer = access.buffer;
+      if (mapping_.lanes != 128 && mapping_.lanes != 256) {
+        parent_->Fail("memory access",
+                      "typed FP4 pair copy and packed conversions require "
+                      "logical VL=128 or 256");
+      }
+      if (mapping_.logical_extent % 2 != 0) {
+        parent_->Fail("memory access",
+                      "typed FP4 requires an even logical length");
+      }
+      if ((predicate && !is_one(*predicate)) ||
+          (access.is_write && conditional_depth_ > 0)) {
+        parent_->Fail(
+            "memory access",
+            "typed FP4 Parallel requires an unconditional paired copy or "
+            "a direct BF16/FP4 conversion at the UB access");
+      }
+      if (access.pattern != pto_analysis::AccessPattern::kContinuous) {
+        parent_->Fail("memory access", "FP4 access to `" +
+                                           std::string(buffer->name) +
+                                           "` requires contiguous addresses");
+      }
+      pto_analysis::CheckPtoFp4Access(
+          access, loop_var_, mapping_, parent_->active_allocations_,
+          parent_->analyzer_, parent_->buffer_versions_);
+    }
+
     void VerifyAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
                       bool is_write, const Optional<PrimExpr> &predicate) {
+      if (parent_->remapped_ub_buffers_.count(buffer)) {
+        parent_->Fail("layout", "Parallel access to `" +
+                                    std::string(buffer->name) +
+                                    "` requires a linear UB layout");
+      }
       // The predicate *value* is admitted by AdmitPredicates, which runs once
       // per converting region and owns the lexical facts. Only the reference
       // check is repeated here, next to the access it belongs to.
@@ -1430,11 +1521,15 @@ private:
         CheckAddressValues(index);
       }
       try {
+        const bool packed = buffer->dtype == DataType::Float4E2M1FN();
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, bind_env_);
+        if (packed) {
+          VerifyFp4Access(access, predicate);
+        }
         if ((is_write ||
              access.pattern != pto_analysis::AccessPattern::kLaneUniform) &&
-            !pto_analysis::IsSupportedElementDType(buffer->dtype)) {
+            !pto_analysis::IsSupportedStorageElementDType(buffer->dtype)) {
           std::ostringstream oss;
           oss << "buffer `" << buffer->name << "` element dtype "
               << buffer->dtype << " is not supported for vector "
@@ -1486,6 +1581,10 @@ private:
         }
       } catch (const pto_analysis::PtoAnalysisError &err) {
         std::ostringstream oss;
+        if (buffer->dtype.is_float4_e2m1fn() &&
+            std::string_view(err.what()).rfind("FP4 ", 0) != 0) {
+          oss << "FP4 contiguous access to ";
+        }
         oss << "buffer `" << buffer->name << "`: " << err.what();
         parent_->Fail("memory access", oss.str());
       }
@@ -1495,6 +1594,7 @@ private:
     const Var &loop_var_;
     const pto_analysis::PtoInverseMapping &mapping_;
     Map<Var, PrimExpr> bind_env_;
+    int conditional_depth_ = 0;
     // Classification recorded at each Bind definition
     // (0 = uniform, 1 = varying) for this unit.
     Map<Var, Integer> classified_;
@@ -2430,6 +2530,8 @@ private:
   // (blockIdx, outer/VF-internal binds) and leaked sibling-scope loop
   // vars into every unit.
   std::set<const VarNode *> defs_;
+  std::unordered_set<Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      remapped_ub_buffers_;
   // Target Vars of the handle-valued Binds seen anywhere in the function
   // (collected function-wide by CollectHandleBindTargets). A buffer declared
   // over one of these pointers is a view the lane analysis cannot follow, so
