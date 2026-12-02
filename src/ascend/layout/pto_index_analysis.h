@@ -56,11 +56,9 @@ bool IsSupportedAddressExpr(const PrimExpr &expr);
 /*! Ordinary UB scope ("shared" / "shared.dyn") for indexed memory payloads. */
 bool IsOrdinaryUbScope(const std::string &scope);
 
-/*! Integer element type supported for per-lane offsets. */
+/*! Integer widths supported for per-lane element offsets. A uniform scalar
+ * used to compute an address may also be a 64-bit integer. */
 bool IsPtoIndexDType(DataType dtype);
-
-/*! Additional integer width supported for a lane-uniform slot index. */
-bool IsWideScalarIndexDType(DataType dtype);
 
 /*! Pure scalar address arithmetic independent of the parallel unit's values.
  * Preserve these coordinates as scalar expressions, including

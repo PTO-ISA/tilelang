@@ -12,7 +12,10 @@ import test_pto_parallel_gather_scatter as gs
 @pytest.mark.pto
 @pytest.mark.parametrize(
     "payload,index,diagnostic",
-    [("int64", "int32", "element dtype int64"), ("float32", "int64", "element dtype int64")],
+    [
+        ("int64", "int32", "indexed gather/scatter requires an int8/uint8, B16 or B32 payload"),
+        ("float32", "int64", "unsupported dtype in a loaded index expression"),
+    ],
 )
 def test_automatic_indexed_type_limits(payload, index, diagnostic):
     with pytest.raises(Exception, match=diagnostic):
