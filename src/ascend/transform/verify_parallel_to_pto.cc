@@ -336,17 +336,16 @@ private:
               "external ordinary storage write: " + std::string(buffer->name) +
                   " was allocated outside this SIMD_VF");
         }
-        if (pto_analysis::IsWideScalarIndexDType(buffer->dtype)) {
+        if (!pto_analysis::IsSupportedElementDType(buffer->dtype) &&
+            pto_analysis::IsSupportedScalarDType(buffer->dtype)) {
           parent_->storage_.CheckStorageV1(buffer);
-          return;
         }
       }
-      if (!pto_analysis::IsSupportedElementDType(buffer->dtype)) {
+      // VerifyAccess checks vector element width after address classification.
+      if (!pto_analysis::IsSupportedScalarDType(buffer->dtype)) {
         std::ostringstream oss;
         oss << "buffer `" << buffer->name << "` element dtype " << buffer->dtype
-            << " is not supported by the unified element "
-               "addressing (no sub-byte packed types, no "
-               "pre-vectorized elements, no FP64, 8/16/32-bit widths only)";
+            << " is outside the supported PTO buffer dtypes";
         parent_->Fail("dtype", oss.str());
       }
     }
@@ -1031,6 +1030,13 @@ private:
         oss << what << " cannot be classified: " << why;
         parent_->Fail("expression", oss.str());
       }
+      // Boolean predicates have their own mask lowering.
+      if (use == pto_analysis::LaneUse::kUniform && !value.dtype().is_bool() &&
+          !pto_analysis::IsSupportedScalarDType(value.dtype())) {
+        std::ostringstream oss;
+        oss << what << " has unsupported scalar dtype " << value.dtype();
+        parent_->Fail("dtype", oss.str());
+      }
       if (parent_->reducers_.accumulators.empty())
         return use == pto::LaneUse::kVarying
                    ? pto::ValueInfo::Vmi(mapping_.lanes)
@@ -1284,10 +1290,9 @@ private:
         }
         return;
       }
-      // Lane-uniform stays scalar by design, so a runtime-valued float
-      // computation here runs on the scalar float ALU inside SIMD_VF.
-      // Compile-time constants fold and integer scalars have no such
-      // premise, so only float-family runtime values are rejected.
+      // SIMD_VF has no scalar float ALU, so uniform float arithmetic
+      // requires foldable operands. For integer scalars, PTOAS and BiSheng
+      // determine the final instruction and execution scope.
       if (pto_analysis::IsFloatFamily(dtype) &&
           (pto_analysis::ContainsRuntimeValue(lhs) ||
            pto_analysis::ContainsRuntimeValue(rhs))) {
@@ -1299,12 +1304,10 @@ private:
                "gather/scatter milestone for vector write-back";
         parent_->Fail("dtype", oss.str());
       }
-      // Pure scalar op: base dtype legality only (int8 scalar mul is
-      // fine; int24/FP64 still rejected by the base dtype rule).
-      if (!pto_analysis::IsSupportedElementDType(dtype)) {
+      if (!pto_analysis::IsSupportedScalarDType(dtype)) {
         std::ostringstream oss;
         oss << "scalar " << op_name << " on " << dtype
-            << " is not supported by the base element dtype rule";
+            << " has an unsupported scalar dtype";
         parent_->Fail("dtype", oss.str());
       }
     }
@@ -1429,6 +1432,15 @@ private:
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, bind_env_);
+        if ((is_write ||
+             access.pattern != pto_analysis::AccessPattern::kLaneUniform) &&
+            !pto_analysis::IsSupportedElementDType(buffer->dtype)) {
+          std::ostringstream oss;
+          oss << "buffer `" << buffer->name << "` element dtype "
+              << buffer->dtype << " is not supported for vector "
+              << (is_write ? "stores" : "loads");
+          parent_->Fail("dtype", oss.str());
+        }
         if (access.RequiresIndexedInstruction()) {
           Buffer allocation = pto_analysis::FindAllocationOwner(
               parent_->active_allocations_, buffer, "VerifyParallelToPTO");

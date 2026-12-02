@@ -172,10 +172,6 @@ bool IsPtoIndexDType(DataType dtype) {
          (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32);
 }
 
-bool IsWideScalarIndexDType(DataType dtype) {
-  return dtype == DataType::Int(64) || dtype == DataType::UInt(64);
-}
-
 bool IsPtoScalarCoordinate(const PrimExpr &expr, const Var &vector_var,
                            const Map<Var, PrimExpr> &bind_env,
                            const Var &lane_var) {
@@ -199,8 +195,8 @@ static bool IsIndexLoadScope(const Buffer &buffer) {
   const auto &scope = buffer.scope();
   return IsOrdinaryUbScope(scope) ||
          ((scope == "local" || scope == "local.var") &&
-          (IsPtoIndexDType(buffer->dtype) ||
-           IsWideScalarIndexDType(buffer->dtype)));
+          (buffer->dtype.is_int() || buffer->dtype.is_uint()) &&
+          IsSupportedScalarDType(buffer->dtype));
 }
 
 bool IsSupportedAddressExpr(const PrimExpr &expr) {
@@ -328,10 +324,10 @@ private:
   }
 
   PrimExpr MakeSymbol(DataType dtype, bool uniform) {
-    if (!IsSupportedElementDType(dtype) &&
-        !(uniform && IsWideScalarIndexDType(dtype))) {
-      throw PtoAnalysisError(
-          "unsupported element dtype in a loaded index expression");
+    const bool supported = uniform ? IsSupportedScalarDType(dtype)
+                                   : IsSupportedElementDType(dtype);
+    if (!supported) {
+      throw PtoAnalysisError("unsupported dtype in a loaded index expression");
     }
     Var symbol("pto_loaded_index", dtype);
     if (uniform) {
