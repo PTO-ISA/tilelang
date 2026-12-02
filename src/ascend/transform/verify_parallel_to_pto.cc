@@ -723,13 +723,26 @@ private:
                "gather/scatter milestone for vector write-back";
         parent_->Fail("dtype", oss.str());
       }
-      // Pure scalar op: base dtype legality only (int8 scalar mul is
-      // fine; int24/FP64 still rejected by the base dtype rule).
-      if (!pto_analysis::IsSupportedElementDType(dtype)) {
+      // Pure scalar op: the role decides legality. A lane-uniform 64-bit
+      // integer is a legal scalar; bishengir keeps the wide scalar too and lets
+      // the backend scalarize the operation instead of failing it
+      // (hivm-lower-to-loops). PTOAS/BiSheng still pick the instruction and the
+      // execution scope, so the admission is reported once, not per expression.
+      if (!pto_analysis::IsSupportedDType(dtype,
+                                          pto_analysis::DTypeRole::kScalar)) {
         std::ostringstream oss;
         oss << "scalar " << op_name << " on " << dtype
-            << " is not supported by the base element dtype rule";
+            << " is outside the supported scalar dtype set";
         parent_->Fail("dtype", oss.str());
+      }
+      if (pto_analysis::IsWideScalarDType(dtype)) {
+        static thread_local std::set<int> warned_wide_scalar;
+        if (warned_wide_scalar.insert(dtype.bits()).second) {
+          LOG(WARNING) << "[VerifyParallelToPTO] " << dtype
+                       << " is admitted as a lane-uniform scalar (bishengir "
+                          "role admission); it is lowered as scalar arithmetic "
+                          "and may be hoisted out of the SIMD_VF region";
+        }
       }
     }
 
