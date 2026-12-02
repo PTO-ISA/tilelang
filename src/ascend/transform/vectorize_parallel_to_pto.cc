@@ -1467,16 +1467,25 @@ private:
     With<arith::ConstraintContext> unit_scope(analyzer_, unit_bounds);
 
     const bool has_tail = mapping.tail_lanes != 0;
+    // A unit whose whole logical extent lands in a single chunk has a
+    // compile-time active count: emit it as a literal predicate instead of the
+    // rolling `remaining` counter.  The mask then stays a static prefix, which
+    // both the alignment proof and the backend can reason about (an unaligned
+    // prefix store has an exact streaming form).
+    const bool static_single_chunk_tail =
+        has_tail && mapping.chunk_count == 1 && mapping.logical_extent > 0;
     Buffer remaining;
     PrimExpr remaining_count;
     if (has_tail) {
-      remaining =
-          tirx::decl_buffer({IntImm(DataType::Int(32), 1)}, DataType::Int(32),
-                            "remaining", "local.var");
-      remaining_count = BufferLoad(remaining, {make_zero(DataType::Int(32))});
       // Descriptors cover the logical prefix in the compact version slot.
       // The vload instruction still reads the full width.
       active_extent_ = mapping.ActiveLanes(chunk);
+      if (!static_single_chunk_tail) {
+        remaining =
+            tirx::decl_buffer({IntImm(DataType::Int(32), 1)}, DataType::Int(32),
+                              "remaining", "local.var");
+        remaining_count = BufferLoad(remaining, {make_zero(DataType::Int(32))});
+      }
     }
     Array<Stmt> statements;
     const Stmt &source = inner.defined() ? inner.value()->body : loop->body;
@@ -1486,23 +1495,36 @@ private:
     Stmt converted = DeadBindElim()(SeqStmt::Flatten(statements));
     converted = ShareFloorDivMod(converted);
     Array<Stmt> chunk_body;
-    const bool uses_remaining =
+    const bool masked_tail =
         has_tail && (tail_mask_.has_value() || fp4_pair_tail_mask_.has_value());
-    if (uses_remaining) {
+    // A single-chunk tail has no rolling counter: its masks are bound from the
+    // compile-time extent, so only a multi-chunk tail keeps `remaining`.
+    const bool uses_remaining = masked_tail && !static_single_chunk_tail;
+    const PrimExpr active_count =
+        static_single_chunk_tail
+            ? PrimExpr(IntImm(DataType::Int(32), mapping.logical_extent))
+            : remaining_count;
+    if (masked_tail) {
       if (tail_mask_.has_value()) {
         chunk_body.push_back(Bind(
             *tail_mask_,
-            Call((*tail_mask_).dtype(), VmiOp("create_mask"), {remaining_count},
+            Call((*tail_mask_).dtype(), VmiOp("create_mask"), {active_count},
                  {{"size", IntImm(DataType::Int(32), lanes_)}})));
       }
       if (fp4_pair_tail_mask_.has_value()) {
         const int64_t pair_width =
             pto_analysis::PtoPhysicalLanes(DataType::Float4E2M1FN(), lanes_);
-        chunk_body.push_back(
-            Bind(*fp4_pair_tail_mask_,
-                 Call((*fp4_pair_tail_mask_).dtype(), VmiOp("create_mask"),
-                      {floordiv(remaining_count, IntImm(DataType::Int(32), 2))},
-                      {{"size", IntImm(DataType::Int(32), pair_width)}})));
+        const PrimExpr pair_count =
+            static_single_chunk_tail
+                ? PrimExpr(IntImm(DataType::Int(32),
+                                  mapping.logical_extent / 2))
+                : PrimExpr(floordiv(remaining_count,
+                                    IntImm(DataType::Int(32), 2)));
+        chunk_body.push_back(Bind(
+            *fp4_pair_tail_mask_,
+            Call((*fp4_pair_tail_mask_).dtype(), VmiOp("create_mask"),
+                 {pair_count},
+                 {{"size", IntImm(DataType::Int(32), pair_width)}})));
       }
     }
     chunk_body.push_back(converted);
