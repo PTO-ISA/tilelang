@@ -1186,20 +1186,11 @@ private:
     // Decide once from the static extent. A tail-bearing unit keeps the
     // existing element-wise remaining-mask loop, including its full chunks.
     const bool has_tail = mapping.tail_lanes != 0;
-    // A unit whose whole logical extent lands in a single chunk has a
-    // compile-time active count: emit it as a literal predicate instead of the
-    // rolling `remaining` counter.  The mask then stays a static prefix, which
-    // both the alignment proof and the backend can reason about (an unaligned
-    // prefix store has an exact streaming form).
-    const bool static_single_chunk_tail =
-        has_tail && mapping.chunk_count == 1 && mapping.logical_extent > 0;
     Buffer remaining;
-    if (has_tail && !static_single_chunk_tail) {
+    if (has_tail) {
       remaining =
           tirx::decl_buffer({IntImm(DataType::Int(32), 1)}, DataType::Int(32),
                             "remaining", "local.var");
-      mask_var_ = Var("mask", DataType::Bool(static_cast<int>(lanes_)));
-    } else if (static_single_chunk_tail) {
       mask_var_ = Var("mask", DataType::Bool(static_cast<int>(lanes_)));
     } else {
 
@@ -1214,14 +1205,7 @@ private:
     Stmt converted = DeadBindElim()(SeqStmt::Flatten(statements));
     converted = ShareFloorDivMod(converted);
     Array<Stmt> chunk_body;
-    if (static_single_chunk_tail) {
-      chunk_body.push_back(Bind(
-          mask_var_,
-          Call(mask_var_.dtype(), VmiOp("create_mask"),
-               {IntImm(DataType::Int(32), mapping.logical_extent)},
-               {{"size", IntImm(DataType::Int(32), lanes_)}})));
-      chunk_body.push_back(converted);
-    } else if (has_tail) {
+    if (has_tail) {
       PrimExpr count = BufferLoad(remaining, {make_zero(DataType::Int(32))});
       chunk_body.push_back(
           Bind(mask_var_, Call(mask_var_.dtype(), VmiOp("create_mask"), {count},
@@ -1236,7 +1220,7 @@ private:
     Stmt body = For(chunk, make_zero(chunk.dtype()),
                     IntImm(chunk.dtype(), mapping.chunk_count),
                     ForKind::kSerial, SeqStmt::Flatten(chunk_body));
-    if (has_tail && !static_single_chunk_tail) {
+    if (has_tail) {
       Stmt init = BufferStore(remaining,
                               IntImm(DataType::Int(32), mapping.logical_extent),
                               {make_zero(DataType::Int(32))});
@@ -1250,9 +1234,7 @@ private:
                  IntImm(serial_var.dtype(), mapping.SerialExtent()),
                  ForKind::kSerial, body);
     }
-    return (has_tail && !static_single_chunk_tail)
-               ? SeqStmt::Flatten(AllocBuffer(remaining), body)
-               : body;
+    return has_tail ? SeqStmt::Flatten(AllocBuffer(remaining), body) : body;
   }
 
   // Substitute the analysis chunk placeholder with the unified loop's q.
