@@ -291,6 +291,22 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(
  * two dtypes listed in IsSupportedFloat8 take part in the FP8 conversion
  * matrix. */
 bool IsSupportedElementDType(DataType dtype);
+
+/*! The semantic role a dtype is used in.
+ *
+ * Mirrors the per-operand vector/scalar traits of the bishengir HIVM dialect: a
+ * dtype is legal or illegal *for a role*, not globally. ``kElement`` is a
+ * per-lane vector element (8/16/32-bit, one lane). ``kScalar`` additionally
+ * admits a lane-1 64-bit integer, which may name/offset an address or feed
+ * scalar arithmetic but can never be a vector element. */
+enum class DTypeRole { kElement, kScalar };
+
+/*! Role-aware dtype admission: the single place a role is interpreted. */
+bool IsSupportedDType(DataType dtype, DTypeRole role);
+
+/*! A dtype admitted only as a scalar (64-bit integers). */
+bool IsWideScalarDType(DataType dtype);
+
 void CheckBroadcastDType(DataType dtype, const std::string &context);
 
 /*! The two FP8 element types the conversion matrix supports: float8_e4m3fn and

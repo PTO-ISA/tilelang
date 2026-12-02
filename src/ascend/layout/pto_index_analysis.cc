@@ -219,7 +219,15 @@ bool IsSupportedAddressExpr(const PrimExpr &expr) {
       supported = false;
     }
     void VisitExpr_(const BufferLoadNode *op) final {
-      if (!IsOrdinaryUbScope(op->buffer.scope())) {
+      // UB loads are classified here by their lane dependence. Ordinary local
+      // storage (local / local.var) is admitted too: the scheduler's
+      // multi-buffer version counter lives there and only selects an address.
+      // Ownership is Verify's job: it rejects a Parallel-private local used as
+      // an index (see VerifyParallelToPTO), so a per-lane value can never reach
+      // this structural filter.
+      const std::string &scope = op->buffer.scope();
+      if (!IsOrdinaryUbScope(scope) && scope != "local" &&
+          scope != "local.var") {
         supported = false;
         return;
       }
@@ -311,9 +319,13 @@ private:
   }
 
   PrimExpr MakeSymbol(DataType dtype, bool uniform) {
-    if (!IsSupportedElementDType(dtype)) {
-      throw PtoAnalysisError(
-          "unsupported element dtype in a loaded index expression");
+    // A lane-uniform loaded index (the scheduler's int64 write_counter) only
+    // selects an address, so 64-bit integers are admitted there. A lane-varying
+    // loaded index still has to be a real vector element type.
+    const bool supported = IsSupportedDType(
+        dtype, uniform ? DTypeRole::kScalar : DTypeRole::kElement);
+    if (!supported) {
+      throw PtoAnalysisError("unsupported dtype in a loaded index expression");
     }
     Var symbol("pto_loaded_index", dtype);
     if (uniform) {

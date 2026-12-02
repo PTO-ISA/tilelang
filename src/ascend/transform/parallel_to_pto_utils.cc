@@ -2120,6 +2120,26 @@ bool IsSupportedElementDType(DataType dtype) {
          dtype.is_uint() || dtype.is_bool() || IsSupportedFloat8(dtype);
 }
 
+bool IsSupportedDType(DataType dtype, DTypeRole role) {
+  if (role == DTypeRole::kElement) {
+    return IsSupportedElementDType(dtype);
+  }
+  if (dtype.lanes() != 1) {
+    return false;
+  }
+  // 64-bit integers take part in address/index arithmetic (the multi-buffer
+  // write_counter is an int64 local.var) and in lane-uniform scalar arithmetic.
+  // They are deliberately NOT elements: lane-wise load/store/broadcast of a
+  // 64-bit type stays rejected by IsSupportedElementDType.
+  return IsSupportedElementDType(dtype) || dtype == DataType::Int(64) ||
+         dtype == DataType::UInt(64);
+}
+
+bool IsWideScalarDType(DataType dtype) {
+  return IsSupportedDType(dtype, DTypeRole::kScalar) &&
+         !IsSupportedElementDType(dtype);
+}
+
 bool IsSupportedFloat8(DataType dtype) {
   // Only these two take part in the FP8 conversion matrix. float8_e4m3 is a
   // distinct TIR dtype from float8_e4m3fn and is not admitted by name
@@ -3555,13 +3575,19 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
   }
   // Dtype legality is a precondition for every action plan,
   // including identity — unsupported types (int24/FP64/...) must not slip
-  // through the same-type fast path.  The Parallel value path is
-  // element-wise, so both sides must be lane-1 elements.
+  // through the same-type fast path. The role is authoritative here: a scalar
+  // cast admits the 64-bit scalar set, a VMI cast requires element operands.
   if (from.lanes() != 1 || to.lanes() != 1) {
     return reject(pair + ": value casts require lane-1 element operands");
   }
-  if (!IsSupportedElementDType(from) || !IsSupportedElementDType(to)) {
-    return reject(pair + " is outside the supported element dtype set");
+  const DTypeRole dtype_role = context.value_kind == CastValueKind::kScalar
+                                   ? DTypeRole::kScalar
+                                   : DTypeRole::kElement;
+  if (!IsSupportedDType(from, dtype_role) ||
+      !IsSupportedDType(to, dtype_role)) {
+    return reject(context.value_kind == CastValueKind::kScalar
+                      ? pair + " is outside the supported scalar dtype set"
+                      : pair + " is outside the supported element dtype set");
   }
 
   // Attributes are parsed for every Cast, not just the FP8 ones: the

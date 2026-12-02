@@ -323,7 +323,17 @@ private:
                "external read-only storage contracts";
         parent_->Fail("memory access", oss.str());
       }
-      if (!pto_analysis::IsSupportedElementDType(buffer->dtype)) {
+      // UB buffers are vector elements and keep the 8/16/32-bit element rule.
+      // Ordinary local storage also carries scalar addresses (the multi-buffer
+      // write_counter is an int64 local.var that only selects a slot), so it is
+      // admitted by the scalar rule instead; a Parallel-private local array is
+      // still held to the element rule by VerifyUnit, and a lane-continuous
+      // access to any buffer is checked again in VerifyAccess.
+      const bool element_buffer = scope == "shared" || scope == "shared.dyn";
+      const bool dtype_supported = pto_analysis::IsSupportedDType(
+          buffer->dtype, element_buffer ? pto_analysis::DTypeRole::kElement
+                                        : pto_analysis::DTypeRole::kScalar);
+      if (!dtype_supported) {
         std::ostringstream oss;
         oss << "buffer `" << buffer->name << "` element dtype " << buffer->dtype
             << " is not supported by the unified element "
@@ -1280,13 +1290,26 @@ private:
                "gather/scatter milestone for vector write-back";
         parent_->Fail("dtype", oss.str());
       }
-      // Pure scalar op: base dtype legality only (int8 scalar mul is
-      // fine; int24/FP64 still rejected by the base dtype rule).
-      if (!pto_analysis::IsSupportedElementDType(dtype)) {
+      // Pure scalar op: the role decides legality. A lane-uniform 64-bit
+      // integer is a legal scalar; bishengir keeps the wide scalar too and lets
+      // the backend scalarize the operation instead of failing it
+      // (hivm-lower-to-loops). PTOAS/BiSheng still pick the instruction and the
+      // execution scope, so the admission is reported once, not per expression.
+      if (!pto_analysis::IsSupportedDType(dtype,
+                                          pto_analysis::DTypeRole::kScalar)) {
         std::ostringstream oss;
         oss << "scalar " << op_name << " on " << dtype
-            << " is not supported by the base element dtype rule";
+            << " is outside the supported scalar dtype set";
         parent_->Fail("dtype", oss.str());
+      }
+      if (pto_analysis::IsWideScalarDType(dtype)) {
+        static thread_local std::set<int> warned_wide_scalar;
+        if (warned_wide_scalar.insert(dtype.bits()).second) {
+          LOG(WARNING) << "[VerifyParallelToPTO] " << dtype
+                       << " is admitted as a lane-uniform scalar (bishengir "
+                          "role admission); it is lowered as scalar arithmetic "
+                          "and may be hoisted out of the SIMD_VF region";
+        }
       }
     }
 
@@ -1406,10 +1429,44 @@ private:
       }
       for (const PrimExpr &index : indices) {
         CheckAddressValues(index);
+        // local / local.var reads are admitted in an address expression (the
+        // scheduler's multi-buffer version counter lives there), but only for
+        // storage owned by an outer scope. A Parallel-private local value is
+        // per-lane by definition and needs the gather/scatter path.
+        PreOrderVisit(index, [&](const ObjectRef &node) {
+          const auto *load = node.as<BufferLoadNode>();
+          if (load == nullptr) {
+            return true;
+          }
+          const std::string &load_scope = load->buffer.scope();
+          if ((load_scope == "local" || load_scope == "local.var") &&
+              parent_->storage_.IsPrivate(load->buffer->data)) {
+            parent_->Fail(
+                "memory access",
+                "buffer `" + std::string(load->buffer->name) +
+                    "` is a Parallel-private local value used as an address "
+                    "index; only outer-scope read-only local storage may "
+                    "select an address (per-lane indices need gather/scatter)");
+          }
+          return false;
+        });
       }
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, bind_env_);
+        // A lane-continuous access is a real vector load/store: keep the
+        // 8/16/32-bit element rule here, after the access is classified, so a
+        // scalar-only dtype (the int64 version counter admitted by CheckScope)
+        // can never become a vector element.
+        if (access.pattern == pto_analysis::AccessPattern::kContinuous &&
+            !pto_analysis::IsSupportedElementDType(buffer->dtype)) {
+          std::ostringstream oss;
+          oss << "buffer `" << buffer->name << "` element dtype "
+              << buffer->dtype << " is not supported for vector "
+              << (is_write ? "stores" : "loads")
+              << " (8/16/32-bit elements only)";
+          parent_->Fail("dtype", oss.str());
+        }
         if (access.RequiresIndexedInstruction()) {
           Buffer allocation = pto_analysis::FindAllocationOwner(
               parent_->active_allocations_, buffer, "VerifyParallelToPTO");
