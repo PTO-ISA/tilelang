@@ -111,6 +111,9 @@ struct SeedInfo {
   bool recognized = false;
   bool full_active = false;
   int64_t mask_lanes = 0;
+  // Compile-time active lane count of a `tl.vmi.create_mask` prefix predicate;
+  // -1 when the count is not a constant.
+  int64_t active_lanes = -1;
 };
 
 struct Proof {
@@ -575,20 +578,30 @@ private:
   // Follow immutable SSA aliases iteratively: the length of a plain alias
   // chain is not a recursion-depth budget.  A visited set detects cycles.
   std::optional<int64_t> ResolveMaskActiveCount(const PrimExpr &expr) const {
+    // Peel the value aliases and the scalar casts the frontend inserts for a
+    // literal lane count (`create_mask(T.int32(4), size=128)`).
     PrimExpr current = expr;
     std::unordered_set<const VarNode *> seen;
-    while (const auto *var = current.as<VarNode>()) {
-      if (!seen.insert(var).second) {
-        return std::nullopt;
+    for (int guard = 0; guard < 8; ++guard) {
+      if (const auto *var = current.as<VarNode>()) {
+        if (!seen.insert(var).second) {
+          return std::nullopt;
+        }
+        auto it = value_defs_.find(var);
+        if (it == value_defs_.end()) {
+          return std::nullopt;
+        }
+        current = it->second;
+        continue;
       }
-      auto it = value_defs_.find(var);
-      if (it == value_defs_.end()) {
-        return std::nullopt;
+      if (const auto *cast = current.as<CastNode>()) {
+        current = cast->value;
+        continue;
       }
-      current = it->second;
-    }
-    if (const auto *imm = current.as<IntImmNode>()) {
-      return imm->value;
+      if (const auto *imm = current.as<IntImmNode>()) {
+        return imm->value;
+      }
+      return std::nullopt;
     }
     return std::nullopt;
   }
@@ -643,6 +656,9 @@ private:
       info.recognized = true;
       if (!call->args.empty()) {
         std::optional<int64_t> active = ResolveMaskActiveCount(call->args[0]);
+        if (active.has_value()) {
+          info.active_lanes = *active;
+        }
         info.full_active = active.has_value() && *active >= info.mask_lanes;
       }
       return info;
@@ -864,10 +880,20 @@ private:
     const bool point_candidate =
         lanes == 1 || lanes == 2 || lanes == 4 || lanes == 8;
     const SeedInfo seed = ClassifyMaskSeed(op->args[3]);
+    // A `create_mask` predicate activates lanes [0, k): the store writes a
+    // contiguous low-bit prefix, for which the backend has an exact unaligned
+    // form (init_align / vstus / vstas). Such a store therefore only needs the
+    // element width, the same as a point store.
+    const bool static_prefix = seed.recognized && seed.active_lanes > 0 &&
+                               seed.active_lanes <= lanes;
     if (point_candidate && seed.recognized && seed.full_active &&
         seed.mask_lanes == lanes) {
       match.mode = StoreMode::kPointStores;
       match.mode_name = "point";
+      match.required_alignment = bits / 8;
+    } else if (static_prefix) {
+      match.mode = StoreMode::kOrdinaryMasked;
+      match.mode_name = "prefix stream";
       match.required_alignment = bits / 8;
     } else {
       match.mode = StoreMode::kOrdinaryMasked;
