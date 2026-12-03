@@ -539,3 +539,29 @@ def test_b16_explicit_source_index_narrowing(kind, npu):
         expected[index[:150]] = x[:150]
     index[150:] = -1
     _run(f"explicit_narrow_{kind}", gs.explicit_narrow_index_kernel(kind), [x, index.to(torch.int32), output], expected, npu)
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("owner_dtype,count,dtype", gs.PACKED_READS)
+def test_cross_width_gather_numerics(owner_dtype, count, dtype, npu):
+    # Use distinct adjacent bytes, including both nibbles of the packed FP4 input.
+    access_type = getattr(torch, dtype)
+    offsets = torch.arange(256 * access_type.itemsize)
+    raw = (offsets * 37 + offsets // 256 * 13 + 11).to(torch.uint8)
+    storage_type = torch.int8 if owner_dtype == "float4_e2m1fn" else getattr(torch, owner_dtype)
+    expected = raw.view(access_type)[1::2].contiguous()
+    _run(
+        "packed_" + owner_dtype + "_" + dtype,
+        gs.packed_gather(owner_dtype, count, dtype, True),
+        [raw.view(storage_type), torch.zeros_like(expected)],
+        expected,
+        npu,
+    )
+
+
+@pytest.mark.pto
+def test_cross_width_gather_padded_slot_numerics(npu):
+    rows = torch.arange(4)[:, None] * 53
+    raw = (rows + torch.arange(544)[None, :] * 37 + 11).to(torch.uint8)
+    expected = raw.view(torch.uint16)[:, 1:256:2].contiguous()
+    _run("packed_version_gather", gs.packed_version_gather(), [raw, torch.zeros_like(expected)], expected, npu)

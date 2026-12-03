@@ -1445,9 +1445,9 @@ private:
           Buffer allocation = pto_analysis::FindAllocationOwner(
               parent_->active_allocations_, buffer, "VerifyParallelToPTO");
           pto_analysis::IndexedMemoryOwner owner =
-              pto_analysis::CheckIndexedMemoryOwner(buffer, allocation,
-                                                    parent_->analyzer_,
-                                                    "VerifyParallelToPTO");
+              pto_analysis::CheckIndexedMemoryOwner(
+                  buffer, allocation, is_write, parent_->analyzer_,
+                  "VerifyParallelToPTO");
           pto_analysis::PtoIndexedAccessPlan plan =
               pto_analysis::PlanPtoIndexedAccess(
                   access, owner, loop_var_, mapping_, parent_->analyzer_,

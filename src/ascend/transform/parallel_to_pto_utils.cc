@@ -1306,17 +1306,75 @@ IndexedMemoryOwner CheckIndexedAllocationStorage(arith::Analyzer *analyzer,
   return {owner, origin, CheckOwnerCapacity(analyzer, owner, op_name, span)};
 }
 
-void CheckIndexedTypedView(arith::Analyzer *analyzer, const Buffer &view,
-                           const Buffer &owner, const PrimExpr &typed_extent,
-                           const std::string &op_name, const Span &span) {
-  DataType owner_dtype = owner->dtype;
-  DataType access_dtype = view->dtype;
-  if (!owner_dtype.is_scalar() || owner_dtype.bits() < 8 ||
-      owner_dtype.bits() % 8 != 0 || !access_dtype.is_scalar() ||
-      access_dtype.bits() < 8 || access_dtype.bits() % 8 != 0) {
+namespace {
+
+bool IsByteAddressableIndexedType(DataType dtype) {
+  return dtype.is_scalar() && !dtype.is_bool() && !dtype.is_float4_e2m1fn() &&
+         (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32);
+}
+
+void CheckInt64ProductBound(arith::Analyzer *analyzer, const PrimExpr &value,
+                            int64_t factor, const std::string &op_name,
+                            const Span &span) {
+  int64_t bound = analyzer->const_int_bound(value)->max_value;
+  if (bound == arith::ConstIntBound::kPosInf ||
+      bound > std::numeric_limits<int64_t>::max() / factor) {
+    Fail(op_name + " cannot represent the owner bit capacity within int64 when "
+                   "changing the descriptor element type",
+         span);
+  }
+}
+
+PrimExpr ExtentInAccessUnits(const PrimExpr &extent, int owner_bits,
+                             int access_bits) {
+  arith::Analyzer simplify;
+  return simplify.Simplify(floordiv(extent * owner_bits, access_bits));
+}
+
+} // namespace
+
+PrimExpr ConvertIndexedCapacity(arith::Analyzer *analyzer,
+                                const PrimExpr &owner_extent,
+                                DataType owner_dtype, DataType access_dtype,
+                                const std::string &op_name, const Span &span,
+                                bool allow_packed_fp4) {
+  if ((!IsByteAddressableIndexedType(owner_dtype) &&
+       !(allow_packed_fp4 && owner_dtype.is_scalar() &&
+         owner_dtype.is_float4_e2m1fn())) ||
+      !IsByteAddressableIndexedType(access_dtype)) {
     Fail(op_name + " supports dtype-changing indexed views only for scalar "
                    "byte-addressable storage types",
          span);
+  }
+  const int owner_bits = owner_dtype.bits();
+  const int access_bits = access_dtype.bits();
+  CheckInt64ProductBound(analyzer, owner_extent, owner_bits, op_name, span);
+  if (!analyzer->CanProveEqual(floormod(owner_extent * owner_bits, access_bits),
+                               0)) {
+    Fail(op_name +
+             " cannot convert the whole-owner capacity to the access element "
+             "type without truncating bits",
+         span);
+  }
+  PrimExpr extent = ExtentInAccessUnits(owner_extent, owner_bits, access_bits);
+  if (!analyzer->CanProve(extent > 0)) {
+    Fail(op_name +
+             " cannot prove a positive whole-owner capacity in the access "
+             "element type",
+         span);
+  }
+  return extent;
+}
+
+void CheckIndexedTypedView(arith::Analyzer *analyzer, const Buffer &view,
+                           const Buffer &owner, const PrimExpr &typed_extent,
+                           const std::string &op_name, const Span &span,
+                           bool allow_strided) {
+  DataType owner_dtype = owner->dtype;
+  DataType access_dtype = view->dtype;
+  if (!owner_dtype.is_scalar() || !access_dtype.is_scalar() ||
+      access_dtype.bits() < 8 || access_dtype.bits() % 8 != 0) {
+    Fail(op_name + " requires a scalar, byte-addressable indexed view", span);
   }
   int64_t access_bytes = access_dtype.bits() / 8;
   if (owner->data_alignment % access_bytes != 0) {
@@ -1338,9 +1396,9 @@ void CheckIndexedTypedView(arith::Analyzer *analyzer, const Buffer &view,
   }
   PrimExpr origin64 = WidenToInt64(view_origin[0]);
   auto tight = OwnerTightReason(analyzer, view);
-  if (tight && owner_dtype.bits() == access_dtype.bits() &&
+  if (tight && (allow_strided || owner_dtype.bits() == access_dtype.bits()) &&
       !view->strides.empty()) {
-    // Prove the physical footprint in owner elements. Debit each axis from
+    // Prove the physical footprint in access elements. Debit each axis from
     // the remaining capacity only after proving the product fits.
     auto range_error = [&]() {
       Fail(op_name + " dtype-changing view range is not provably contained in "
@@ -1394,7 +1452,7 @@ void CheckIndexedTypedView(arith::Analyzer *analyzer, const Buffer &view,
 }
 
 IndexedMemoryOwner CheckIndexedMemoryOwner(const Buffer &source,
-                                           const Buffer &owner,
+                                           const Buffer &owner, bool is_write,
                                            arith::Analyzer *analyzer,
                                            const std::string &context,
                                            const Span &span) {
@@ -1405,35 +1463,55 @@ IndexedMemoryOwner CheckIndexedMemoryOwner(const Buffer &source,
     return storage;
   }
   if (source->dtype.bits() != owner->dtype.bits()) {
-    Fail(context + " requires the indexed view and allocation owner to have "
-                   "the same element width",
-         span);
+    if (is_write) {
+      Fail(context + " requires the indexed scatter view and allocation owner "
+                     "to have the same element width",
+           span);
+    }
+    storage.extent = ConvertIndexedCapacity(
+        analyzer, storage.extent, owner->dtype, source->dtype, context, span,
+        /*allow_packed_fp4=*/true);
   }
-  CheckIndexedTypedView(analyzer, source, owner, storage.extent, context, span);
-  return DescribeIndexedMemoryOwner(source, owner);
+  CheckIndexedTypedView(analyzer, source, owner, storage.extent, context, span,
+                        /*allow_strided=*/true);
+  return storage;
 }
 
 IndexedMemoryOwner DescribeIndexedMemoryOwner(const Buffer &source,
                                               const Buffer &owner) {
-  Buffer descriptor = owner;
-  if (source->dtype != owner->dtype) {
-    // Same-width views preserve the allocation's strides and version axis.
-    descriptor.CopyOnWrite()->dtype = source->dtype;
+  PrimExpr extent = DescribeOwnerExtent(owner);
+  if (source->dtype.bits() != owner->dtype.bits()) {
+    extent =
+        ExtentInAccessUnits(extent, owner->dtype.bits(), source->dtype.bits());
   }
-  return {descriptor, owner.OffsetOf(BufferZeros(owner))[0],
-          DescribeOwnerExtent(owner)};
+  return {owner, owner.OffsetOf(BufferZeros(owner))[0], extent};
 }
 
 PrimExpr MakeIndexedMemoryDescriptor(const IndexedMemoryOwner &owner,
-                                     bool is_write,
+                                     DataType access_dtype, bool is_write,
                                      const Optional<PrimExpr> &version,
                                      const Optional<PrimExpr> &extent) {
-  Array<PrimExpr> starts = BufferZeros(owner.buffer);
+  Buffer descriptor = owner.buffer;
+  PrimExpr length = extent.value_or(owner.extent);
+  if (access_dtype.bits() != descriptor->dtype.bits()) {
+    // Slot padding is applied later using the bit offset of this pointer.
+    // Express both the compact slot origin and its extent in gather elements.
+    descriptor = Buffer(descriptor->data, access_dtype, {owner.extent}, {},
+                        make_zero(owner.origin.dtype()), descriptor->name,
+                        descriptor->data_alignment, descriptor->offset_factor,
+                        descriptor->buffer_type, {}, descriptor->span);
+    PrimExpr start = version ? cast(length.dtype(), version.value()) * length
+                             : make_zero(length.dtype());
+    return MakeDescriptor(descriptor, {start}, length, is_write ? 2 : 1);
+  }
+  if (access_dtype != descriptor->dtype) {
+    descriptor.CopyOnWrite()->dtype = access_dtype;
+  }
+  Array<PrimExpr> starts = BufferZeros(descriptor);
   if (version) {
     starts.Set(0, version.value());
   }
-  return MakeDescriptor(owner.buffer, starts, extent.value_or(owner.extent),
-                        is_write ? 2 : 1);
+  return MakeDescriptor(descriptor, starts, length, is_write ? 2 : 1);
 }
 
 void SetPtoIndexStorage(PtoInverseMapping *mapping,
@@ -2062,7 +2140,12 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(const MemoryAccess &access,
     arith::Analyzer expr_analyzer;
     PrimExpr slot_extent =
         expr_analyzer.Simplify(floordiv(owner.extent, *versions));
-    int elements_per_alignment = 256 / owner.buffer->dtype.bits();
+    if (access.buffer->dtype.bits() != owner.buffer->dtype.bits() &&
+        !analyzer->CanProveEqual(floormod(owner.extent, *versions), 0)) {
+      throw PtoAnalysisError("indexed view cannot represent a whole element at "
+                             "a version slot boundary");
+    }
+    int elements_per_alignment = 256 / access.buffer->dtype.bits();
     const bool padded = !analyzer->CanProveEqual(
         floormod(slot_extent, elements_per_alignment), 0);
     // Padding requires a slot descriptor. For aligned B8/B16, try a slot
