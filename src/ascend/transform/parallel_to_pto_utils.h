@@ -295,6 +295,24 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(
  * two dtypes listed in IsSupportedFloat8 take part in the FP8 conversion
  * matrix. */
 bool IsSupportedElementDType(DataType dtype);
+
+/*! The semantic role a dtype is used in.
+ *
+ * Mirrors the per-operand vector/scalar traits of the bishengir HIVM dialect: a
+ * dtype is legal or illegal *for a role*, not globally. ``kElement`` is a
+ * per-lane vector element; ``kScalar`` additionally admits a lane-1 64-bit
+ * integer, which may name or offset an address or feed lane-uniform arithmetic
+ * but can never become a vector element. */
+enum class DTypeRole { kElement, kScalar };
+
+/*! Role-aware dtype admission: the single place a role is interpreted. Use this
+ * form at policy call sites (verification, index analysis, cast planning) so
+ * the applied rule is visible at the call and cannot be picked by accident. */
+bool IsSupportedDType(DataType dtype, DTypeRole role);
+
+/*! A dtype admitted only as a scalar: the 64-bit integers. */
+bool IsWideScalarDType(DataType dtype);
+
 void CheckBroadcastDType(DataType dtype, const std::string &context);
 
 /*! Lane-1 scalar dtypes admitted to the PTO backend. PTOAS and BiSheng

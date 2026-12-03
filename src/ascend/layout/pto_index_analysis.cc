@@ -196,7 +196,7 @@ static bool IsIndexLoadScope(const Buffer &buffer) {
   return IsOrdinaryUbScope(scope) ||
          ((scope == "local" || scope == "local.var") &&
           (buffer->dtype.is_int() || buffer->dtype.is_uint()) &&
-          IsSupportedScalarDType(buffer->dtype));
+          IsSupportedDType(buffer->dtype, DTypeRole::kScalar));
 }
 
 bool IsSupportedAddressExpr(const PrimExpr &expr) {
@@ -324,8 +324,8 @@ private:
   }
 
   PrimExpr MakeSymbol(DataType dtype, bool uniform) {
-    const bool supported = uniform ? IsSupportedScalarDType(dtype)
-                                   : IsSupportedElementDType(dtype);
+    const bool supported = IsSupportedDType(
+        dtype, uniform ? DTypeRole::kScalar : DTypeRole::kElement);
     if (!supported) {
       throw PtoAnalysisError("unsupported dtype in a loaded index expression");
     }

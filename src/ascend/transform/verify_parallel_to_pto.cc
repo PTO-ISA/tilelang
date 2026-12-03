@@ -336,13 +336,16 @@ private:
               "external ordinary storage write: " + std::string(buffer->name) +
                   " was allocated outside this SIMD_VF");
         }
-        if (!pto_analysis::IsSupportedElementDType(buffer->dtype) &&
-            pto_analysis::IsSupportedScalarDType(buffer->dtype)) {
+        // A captured local keeps its value across the VF boundary; only a
+        // scalar-only dtype (the scheduler's 64-bit slot counter) needs the
+        // storage-v1 contract here, so ask the role directly.
+        if (pto_analysis::IsWideScalarDType(buffer->dtype)) {
           parent_->storage_.CheckStorageV1(buffer);
         }
       }
       // VerifyAccess checks vector element width after address classification.
-      if (!pto_analysis::IsSupportedScalarDType(buffer->dtype)) {
+      if (!pto_analysis::IsSupportedDType(buffer->dtype,
+                                          pto_analysis::DTypeRole::kScalar)) {
         std::ostringstream oss;
         oss << "buffer `" << buffer->name << "` element dtype " << buffer->dtype
             << " is outside the supported PTO buffer dtypes";
@@ -1032,7 +1035,8 @@ private:
       }
       // Boolean predicates have their own mask lowering.
       if (use == pto_analysis::LaneUse::kUniform && !value.dtype().is_bool() &&
-          !pto_analysis::IsSupportedScalarDType(value.dtype())) {
+          !pto_analysis::IsSupportedDType(value.dtype(),
+                                          pto_analysis::DTypeRole::kScalar)) {
         std::ostringstream oss;
         oss << what << " has unsupported scalar dtype " << value.dtype();
         parent_->Fail("dtype", oss.str());
@@ -1304,7 +1308,8 @@ private:
                "gather/scatter milestone for vector write-back";
         parent_->Fail("dtype", oss.str());
       }
-      if (!pto_analysis::IsSupportedScalarDType(dtype)) {
+      if (!pto_analysis::IsSupportedDType(dtype,
+                                          pto_analysis::DTypeRole::kScalar)) {
         std::ostringstream oss;
         oss << "scalar " << op_name << " on " << dtype
             << " has an unsupported scalar dtype";
@@ -1434,7 +1439,8 @@ private:
             buffer, indices, is_write, loop_var_, mapping_, bind_env_);
         if ((is_write ||
              access.pattern != pto_analysis::AccessPattern::kLaneUniform) &&
-            !pto_analysis::IsSupportedElementDType(buffer->dtype)) {
+            !pto_analysis::IsSupportedDType(
+                buffer->dtype, pto_analysis::DTypeRole::kElement)) {
           std::ostringstream oss;
           oss << "buffer `" << buffer->name << "` element dtype "
               << buffer->dtype << " is not supported for vector "
@@ -1736,7 +1742,8 @@ private:
     current_unit_ = unit;
     for (const Buffer &buffer : storage_.PrivateAllocations(unit)) {
       storage_.CheckStorageV1(buffer);
-      ICHECK(pto_analysis::IsSupportedElementDType(buffer->dtype) &&
+      ICHECK(pto_analysis::IsSupportedDType(
+                 buffer->dtype, pto_analysis::DTypeRole::kElement) &&
              !buffer->dtype.is_bool())
           << "PTO Parallel unsupported private allocation dtype "
           << buffer->dtype << " for " << buffer->name;
