@@ -1,12 +1,424 @@
-"""Automatic PTO Parallel lowering for byte carriers and stride-two pairs."""
+"""Automatic PTO Parallel lowering for packed FP4, byte carriers, and stride-two pairs."""
 
 import pytest
 
 import tilelang.ascend.language as T
 from tilelang.ascend.target import normalize_pto_target
+from tilelang.layout import Layout
 
 from test_pto_parallel_gather_scatter import ascend_transform, binding_values, calls, indexed_kernel, lower_case, tvm
 from test_pto_parallel_indexed_control_flow import replace_unit_body
+from test_pto_vmi_memory_access import _capture_rewrite_input
+
+
+FP4 = "float4_e2m1fn"
+
+
+def fp4_pair_copy_kernel(extent, *, src_start=0, dst_start=0, src_size=512, dst_size=512, initialized=None, src_view=None, init_split=None):
+    if initialized is None:
+        initialized = src_size
+
+    @T.prim_func
+    def main(A: T.Tensor((initialized,), FP4), Z: T.Tensor((dst_size,), FP4), C: T.Tensor((dst_size,), FP4)):
+        with T.Kernel(1):
+            x = T.alloc_shared((src_size,), FP4)
+            y = T.alloc_shared((dst_size,), FP4)
+            if init_split is None:
+                T.copy(A, x[:initialized])
+            else:
+                first_end, second_start = init_split
+                T.copy(A[:first_end], x[:first_end])
+                T.copy(A[second_start:], x[second_start:initialized])
+            T.copy(Z, y)
+            if src_view is not None:
+                src = tvm.tirx.decl_buffer((src_view,), FP4, data=x.data, scope="shared.dyn")
+            else:
+                src = x
+            with T.SimdVF(lanes=256):
+                for i in T.Parallel(extent):
+                    y[dst_start + i] = src[src_start + i]
+            T.copy(y, C)
+
+    return main
+
+
+def fp4_unsupported_kernel(kind):
+    output_dtype = "float8_e4m3fn" if kind == "cast" else FP4
+
+    @T.prim_func
+    def main(A: T.Tensor((512,), FP4), C: T.Tensor((512,), output_dtype)):
+        with T.Kernel(1):
+            x = T.alloc_shared((512,), FP4)
+            y = T.alloc_shared((512,), output_dtype)
+            T.copy(A, x)
+            with T.SimdVF(lanes=256):
+                for i in T.Parallel(256):
+                    if kind == "predicated":
+                        if i % 2 == 0:
+                            y[i] = x[i]
+                    elif kind == "stride":
+                        y[2 * i] = x[i]
+                    elif kind == "overlap":
+                        x[i + 64] = x[i]
+                    else:
+                        y[i] = T.Cast(output_dtype, x[i])
+            if kind == "overlap":
+                T.copy(x, C)
+            else:
+                T.copy(y, C)
+
+    return main
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("dst_dtype", [FP4, "bfloat16"])
+def test_fp4_parallel_resolves_bind_load_alias(dst_dtype):
+    @T.prim_func
+    def main(A: T.Tensor((256,), FP4), Z: T.Tensor((256,), dst_dtype), C: T.Tensor((256,), dst_dtype)):
+        with T.Kernel(1):
+            x = T.alloc_shared((256,), FP4)
+            y = T.alloc_shared((256,), dst_dtype)
+            T.copy(A, x)
+            T.copy(Z, y)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(200):
+                    value = T.bind(x[i])
+                    if dst_dtype == FP4:
+                        y[i] = value
+                    else:
+                        y[i] = T.cast(value, dst_dtype)
+            T.copy(y, C)
+
+    _, captured = lower_case(f"fp4_bind_alias_{dst_dtype}", main)
+    vectorized = captured["VectorizeParallelToPTO_after"]
+    (load,) = calls(vectorized, "tl.vmi.vload")
+    (store,) = calls(vectorized, "tl.vmi.vstore")
+    assert str(load.dtype) == "float4_e2m1fnx128"
+    assert str(store.args[0].dtype) == f"{dst_dtype}x128"
+
+
+@pytest.mark.pto
+def test_fp4_pair_copy_descriptor_units_and_store_mask():
+    with _capture_rewrite_input() as rewrite:
+        _, captured = lower_case("fp4_pair_copy_406", fp4_pair_copy_kernel(406))
+    vectorized = captured["VectorizeParallelToPTO_after"]
+    (load,) = calls(vectorized, "tl.vmi.vload")
+    (store,) = calls(vectorized, "tl.vmi.vstore")
+    (mask,) = calls(vectorized, "tl.vmi.create_mask")
+    assert str(load.dtype) == "float4_e2m1fnx256"
+    assert binding_values(vectorized)[store.args[0]].same_as(load)
+    assert str(store.args[3].dtype) == "boolx128"
+    assert binding_values(vectorized)[store.args[3]].same_as(mask)
+
+    before = rewrite["module"]
+    after = ascend_transform.RewriteFp4ToFp4x2()(before)
+    analyzer = tvm.arith.Analyzer()
+    for mod, dtype, width in ((before, FP4, 256), (after, f"{FP4}x2", 128)):
+        definitions = binding_values(mod)
+        for op, ptr_pos, rw_mask in (("vload", 0, 1), ("vstore", 1, 2)):
+            (operation,) = calls(mod, f"tl.vmi.{op}")
+            assert int(operation.args[ptr_pos + 1]) == 0
+            pointer = operation.args[ptr_pos]
+            ptr = definitions.get(pointer, pointer)
+            assert ptr.op.name == "tirx.tvm_access_ptr"
+            assert str(ptr.args[0].dtype) == dtype
+            assert int(ptr.args[4]) == rw_mask
+            offset = ptr.args[2]
+            (chunk,) = tvm.tirx.analysis.undefined_vars(offset)
+            for index in range(2):
+                subst = {chunk: tvm.tirx.IntImm(chunk.dtype, index)}
+                chunk_offset = tvm.tirx.stmt_functor.substitute(offset, subst)
+                assert int(analyzer.simplify(chunk_offset)) == index * width
+                chunk_extent = tvm.tirx.stmt_functor.substitute(ptr.args[3], subst)
+                active = 150 * width // 256 if index == 1 else width
+                assert int(analyzer.simplify(chunk_extent)) == active
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize(
+    "extent,offsets,reason",
+    [
+        pytest.param(407, {}, "even.*length", id="odd-extent"),
+        pytest.param(406, {"src_start": 1}, "even.*start", id="odd-source"),
+        pytest.param(406, {"dst_start": 1}, "even.*start", id="odd-destination"),
+        pytest.param(
+            256,
+            {"src_start": 2, "src_size": 576, "init_split": (254, 256)},
+            "initialized",
+            id="gap-between-initializers",
+        ),
+        pytest.param(254, {"src_start": 2, "init_split": (64, 128)}, "initialized", id="gap-in-active-tail"),
+        pytest.param(406, {"src_view": 404}, "in-bounds logical range", id="short-logical-view"),
+    ],
+)
+def test_fp4_pair_copy_rejects_incomplete_or_unreadable_pairs(extent, offsets, reason):
+    with pytest.raises(tvm.error.TVMError, match=rf"(?is)FP4.*(?:{reason})"):
+        lower_case("fp4_pair_copy_rejected", fp4_pair_copy_kernel(extent, **offsets))
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize(
+    "extent,options",
+    [
+        pytest.param(406, {"src_size": 406}, id="tight-source"),
+        pytest.param(406, {"initialized": 448}, id="uninitialized-tail"),
+        pytest.param(254, {"src_start": 2, "initialized": 256}, id="unaligned-inactive-pair"),
+    ],
+)
+def test_fp4_pair_copy_tail_allows_source_overread(extent, options):
+    artifact, _ = lower_case(
+        "fp4_pair_copy_tail_source_overread",
+        fp4_pair_copy_kernel(extent, **options),
+    )
+    assert "pto.vmi.vload(" in artifact.kernel_source
+
+
+@pytest.mark.pto
+def test_fp4_narrowing_rejects_no_saturation():
+    @T.prim_func
+    def main(A: T.Tensor((128,), "bfloat16"), C: T.Tensor((128,), FP4)):
+        with T.Kernel(1):
+            x = T.alloc_shared((128,), "bfloat16")
+            y = T.alloc_shared((128,), FP4)
+            T.copy(A, x)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    y[i] = T.cast(x[i], FP4, round="rn", sat=False)
+            T.copy(y, C)
+
+    with pytest.raises(tvm.error.TVMError, match=r"(?is)FP4.*sat=False"):
+        lower_case("fp4_nonsaturating_cast", main)
+
+
+@pytest.mark.pto
+def test_fp4_tail_cast_allows_unpadded_bf16_source():
+    @T.prim_func
+    def main(A: T.Tensor((200,), "bfloat16"), Z: T.Tensor((224,), FP4), C: T.Tensor((224,), FP4)):
+        with T.Kernel(1):
+            x = T.alloc_shared((200,), "bfloat16")
+            y = T.alloc_shared((224,), FP4)
+            T.copy(A, x)
+            T.copy(Z, y)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(200):
+                    y[i] = T.cast(x[i], FP4)
+            T.copy(y, C)
+
+    artifact, _ = lower_case("fp4_tail_cast_unpadded_source", main)
+    assert "pto.vmi.vcvt(" in artifact.kernel_source
+
+
+@pytest.mark.pto
+def test_fp4_tail_cast_accepts_equal_width_bf16_source_view():
+    @T.prim_func
+    def main(
+        A: T.Tensor((256,), "int16"),
+        Z: T.Tensor((224,), FP4),
+        C: T.Tensor((224,), FP4),
+    ):
+        with T.Kernel(1):
+            raw = T.alloc_shared((256,), "int16")
+            y = T.alloc_shared((224,), FP4)
+            source = tvm.tirx.decl_buffer((256,), "bfloat16", data=raw.data, scope="shared.dyn")
+            T.copy(A, raw)
+            T.copy(Z, y)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(200):
+                    y[i] = T.cast(source[i], FP4)
+            T.copy(y, C)
+
+    artifact, _ = lower_case("fp4_tail_cast_equal_width_source_view", main)
+    assert "pto.vmi.vcvt(" in artifact.kernel_source
+
+
+@pytest.mark.pto
+def test_fp4_tail_cast_accepts_equal_width_bf16_destination_view():
+    @T.prim_func
+    def main(
+        A: T.Tensor((256,), FP4),
+        Z: T.Tensor((208,), "uint16"),
+        C: T.Tensor((208,), "uint16"),
+    ):
+        with T.Kernel(1):
+            x = T.alloc_shared((256,), FP4)
+            raw = T.alloc_shared((208,), "uint16")
+            destination = tvm.tirx.decl_buffer((208,), "bfloat16", data=raw.data, scope="shared.dyn")
+            T.copy(A, x)
+            T.copy(Z, raw)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(200):
+                    destination[i] = T.cast(x[i], "bfloat16")
+            T.copy(raw, C)
+
+    artifact, _ = lower_case("fp4_tail_cast_equal_width_destination_view", main)
+    assert "pto.vmi.vcvt(" in artifact.kernel_source
+
+
+@pytest.mark.pto
+def test_fp4_pair_copy_checks_alias_element_offset():
+    @T.prim_func
+    def main(A: T.Tensor((512,), FP4), C: T.Tensor((256,), FP4)):
+        with T.Kernel(1):
+            x = T.alloc_shared((512,), FP4)
+            y = T.alloc_shared((256,), FP4)
+            view = tvm.tirx.decl_buffer((256,), FP4, data=x.data, elem_offset=1, scope="shared.dyn")
+            T.copy(A, x)
+            with T.SimdVF(lanes=256):
+                for i in T.Parallel(256):
+                    y[i] = view[i]
+            T.copy(y, C)
+
+    with pytest.raises(tvm.error.TVMError, match=r"(?is)FP4.*even.*start"):
+        lower_case("fp4_pair_copy_odd_alias_offset", main)
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("kind,reason", [("predicated", "pair"), ("stride", "contiguous"), ("cast", "BF16"), ("overlap", "overlap")])
+def test_fp4_parallel_rejects_non_pair_copy(kind, reason):
+    with pytest.raises(tvm.error.TVMError, match=rf"(?is)FP4.*{reason}"):
+        lower_case(f"fp4_{kind}_rejected", fp4_unsupported_kernel(kind))
+
+
+@pytest.mark.pto
+def test_fp4_copy_accepts_select_with_short_physical_source():
+    @T.prim_func
+    def main(A: T.Tensor((320,), FP4), C: T.Tensor((256,), FP4)):
+        with T.Kernel(1):
+            x = T.alloc_shared((320,), FP4)
+            y = T.alloc_shared((256,), FP4)
+            T.copy(A, x)
+            with T.SimdVF(lanes=256):
+                for q in T.serial(2):
+                    for i in T.Parallel(256):
+                        y[i] = x[T.Select(q == 0, 64, 0) + i]
+            T.copy(y, C)
+
+    lower_case("fp4_select_source", main)
+
+
+@pytest.mark.pto
+def test_fp4_copy_tail_allows_physical_read_across_rows():
+    @T.prim_func
+    def main(A: T.Tensor((4, 256), FP4), C: T.Tensor((256,), FP4)):
+        with T.Kernel(1):
+            x = T.alloc_shared((4, 256), FP4)
+            y = T.alloc_shared((256,), FP4)
+            T.copy(A, x)
+            T.copy(C, y)
+            with T.SimdVF(lanes=256):
+                for i in T.Parallel(254):
+                    y[i] = x[0, i + 2]
+            T.copy(y, C)
+
+    artifact, _ = lower_case("fp4_cross_row_read", main)
+    assert "pto.vmi.vload(" in artifact.kernel_source
+
+
+@pytest.mark.pto
+def test_fp4_2d_tail_allows_physical_read_across_rows():
+    @T.prim_func
+    def main(A: T.Tensor((4, 256), FP4), Z: T.Tensor((2, 256), "bfloat16"), C: T.Tensor((2, 256), "bfloat16")):
+        with T.Kernel(1):
+            x = T.alloc_shared((4, 256), FP4)
+            y = T.alloc_shared((2, 256), "bfloat16")
+            T.copy(A, x)
+            T.copy(Z, y)
+            with T.SimdVF(lanes=128):
+                for row, col in T.Parallel(2, 200):
+                    # The physical load fits the allocation and crosses a row.
+                    y[row, col] = T.cast(x[row, col + 56], "bfloat16")
+            T.copy(y, C)
+
+    artifact, _ = lower_case("fp4_2d_cross_row_read", main)
+    assert "pto.vmi.vload(" in artifact.kernel_source
+
+
+@pytest.mark.pto
+def test_fp4_2d_copy_rejects_cross_row_overlap():
+    @T.prim_func
+    def main(A: T.Tensor((3, 256), FP4), C: T.Tensor((3, 256), FP4)):
+        with T.Kernel(1):
+            x = T.alloc_shared((3, 256), FP4)
+            T.copy(A, x)
+            with T.SimdVF(lanes=128):
+                for row, col in T.Parallel(2, 200):
+                    x[row + 1, col] = x[row, col]
+            T.copy(x, C)
+
+    with pytest.raises(tvm.error.TVMError, match=r"FP4.*overlap.*ordering dependency"):
+        lower_case("fp4_2d_copy_cross_row_overlap", main)
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("src_dtype,dst_dtype,remap_src", [(FP4, FP4, True), ("bfloat16", FP4, True), (FP4, "bfloat16", False)])
+def test_fp4_copy_rejects_nonidentity_ub_layout(src_dtype, dst_dtype, remap_src):
+    @T.prim_func
+    def main(A: T.Tensor((512,), src_dtype), C: T.Tensor((256,), dst_dtype)):
+        with T.Kernel(1):
+            x = T.alloc_shared((512,), src_dtype)
+            y = T.alloc_shared((256,), dst_dtype)
+            if remap_src:
+                T.annotate_layout({x: Layout((512,), lambda i: i ^ 32)})
+            else:
+                T.annotate_layout({y: Layout((256,), lambda i: i ^ 32)})
+            T.copy(A, x)
+            with T.SimdVF(lanes=256):
+                for i in T.Parallel(256):
+                    y[i] = T.cast(x[i], dst_dtype)
+            T.copy(y, C)
+
+    with pytest.raises(tvm.error.TVMError, match=r"(?is)FP4.*layout"):
+        lower_case("fp4_nonidentity_layout", main)
+
+
+@pytest.mark.pto
+def test_fp4_cast_accepts_linear_destination_with_remapped_view():
+    @T.prim_func
+    def main(A: T.Tensor((256,), FP4), C: T.Tensor((256,), "bfloat16")):
+        with T.Kernel(1):
+            x = T.alloc_shared((256,), FP4)
+            y = T.alloc_shared((256,), "bfloat16")
+            bits = T.view(y, dtype="uint16")
+            T.annotate_layout({bits: Layout((256,), lambda i: i ^ 32)})
+            T.copy(A, x)
+            with T.SimdVF(lanes=256):
+                for i in T.Parallel(256):
+                    y[i] = T.cast(x[i], "bfloat16")
+            T.copy(y, C)
+
+    lower_case("fp4_linear_destination_with_remapped_view", main)
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("parallel_2d", [False, True])
+@pytest.mark.parametrize("short_destination", [False, True], ids=["bf16-source-offset", "bf16-short-destination"])
+def test_fp4_conversion_active_row_bounds(parallel_2d, short_destination):
+    src_dtype, dst_dtype = (FP4, "bfloat16") if short_destination else ("bfloat16", FP4)
+    offset = 0 if short_destination else 8
+    src_width = 128 + offset
+    dst_width = 112 if short_destination else 128
+
+    @T.prim_func
+    def main(A: T.Tensor((2, src_width), src_dtype), C: T.Tensor((2, dst_width), dst_dtype)):
+        with T.Kernel(1):
+            x = T.alloc_shared((2, src_width), src_dtype)
+            y = T.alloc_shared((2, dst_width), dst_dtype)
+            T.copy(A, x)
+            with T.SimdVF(lanes=128):
+                if parallel_2d:
+                    for r, i in T.Parallel(2, 128):
+                        y[r, i] = T.cast(x[r, i + offset], dst_dtype)
+                else:
+                    for r in T.serial(2):
+                        for i in T.Parallel(128):
+                            y[r, i] = T.cast(x[r, i + offset], dst_dtype)
+            T.copy(y, C)
+
+    if short_destination:
+        with pytest.raises(tvm.error.TVMError, match="destination.*in-bounds logical range"):
+            lower_case("fp4_short_destination", main)
+    else:
+        lower_case("fp4_bf16_source_offset", main)
 
 
 def scale_bits_kernel(extent):

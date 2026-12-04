@@ -180,6 +180,40 @@ struct PtoInverseMapping {
  * missing, has an unsupported shape, or cannot be inverted. */
 PtoInverseMapping InvertPtoLaneLayout(const For &loop);
 
+/*! One store with optional bindings. FP4 values occur at a direct
+ * load-to-cast or cast-to-store boundary, or in a bit-preserving pair copy. */
+struct PtoFp4Unit {
+  BufferStore store;
+  std::vector<BufferLoad> loads;
+  bool stores_fp4 = false;
+};
+
+std::optional<PtoFp4Unit> MatchPtoFp4Unit(const For &loop,
+                                          const PtoInverseMapping &mapping);
+
+/*! Active logical read range in allocation elements. */
+struct PtoFp4ReadSpan {
+  Buffer owner;
+  PrimExpr begin;
+  PrimExpr end;
+};
+
+std::vector<PtoFp4ReadSpan> CheckPtoFp4Unit(
+    const PtoFp4Unit &unit, const For &loop, const PtoInverseMapping &mapping,
+    const std::vector<Buffer> &active_allocations, arith::Analyzer *analyzer,
+    const Map<Var, int> &buffer_versions);
+
+/*! Check continuous accesses on the unpacked side of an FP4 conversion. */
+void CheckPtoFp4ConversionAccess(
+    const Buffer &buffer, const Array<PrimExpr> &indices, bool is_write,
+    const For &loop, const PtoInverseMapping &mapping,
+    const std::vector<Buffer> &active_allocations, arith::Analyzer *analyzer,
+    const Map<Var, int> &buffer_versions, const Map<Var, PrimExpr> &bind_env);
+
+/*! Flatten a definite write to a dense interval in the owner's elements. */
+Optional<Range> PtoFp4WriteRange(const BufferRegion &write, const Buffer &owner,
+                                 arith::Analyzer *analyzer);
+
 /*! Classify one buffer access (load or store indices) against the inverse
  * mapping. \p indices are the buffer indices in the original loop body
  * expressed over the loop variable; \p loop_var is the original parallel

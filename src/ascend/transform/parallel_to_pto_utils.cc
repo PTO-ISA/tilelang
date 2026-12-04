@@ -1455,6 +1455,330 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
                            bind_env);
 }
 
+std::optional<PtoFp4Unit> MatchPtoFp4Unit(const For &loop,
+                                          const PtoInverseMapping &mapping) {
+  const DataType fp4 = DataType::Float4E2M1FN();
+  std::vector<PrimExpr> fp4_values;
+  std::vector<PrimExpr> cast_inputs;
+  std::unordered_set<BufferLoad, ObjectPtrHash, ObjectPtrEqual> allowed_loads;
+  Map<Var, PrimExpr> bind_values;
+  bool has_fp4_store = false;
+  PostOrderVisit(loop->body, [&](const ObjectRef &node) {
+    if (auto expr = node.as<PrimExpr>();
+        expr && expr->dtype().is_float4_e2m1fn()) {
+      fp4_values.push_back(*expr);
+    } else if (const auto *store = node.as<BufferStoreNode>()) {
+      has_fp4_store |= store->buffer->dtype.is_float4_e2m1fn();
+    } else if (const auto *bind = node.as<BindNode>()) {
+      bind_values.Set(bind->var, bind->value);
+    }
+    if (const auto *cast = node.as<CastNode>();
+        cast && cast->value.dtype() == fp4) {
+      cast_inputs.push_back(cast->value);
+    }
+  });
+  if (fp4_values.empty() && !has_fp4_store) {
+    return std::nullopt;
+  }
+  auto resolve_bind = [&](PrimExpr value) {
+    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> visited;
+    while (const auto *var_node = value.as<VarNode>()) {
+      Var var = GetRef<Var>(var_node);
+      auto alias = bind_values.Get(var);
+      if (!alias || !visited.insert(var).second) {
+        break;
+      }
+      value = alias.value();
+    }
+    return value;
+  };
+  for (const PrimExpr &input : cast_inputs) {
+    if (auto load = resolve_bind(input).as<BufferLoad>()) {
+      allowed_loads.insert(*load);
+    }
+  }
+  Stmt body = loop->body;
+  if (mapping.is_2d) {
+    if (!mapping.select_inner) {
+      throw PtoAnalysisError(
+          "typed FP4 nested Parallel requires the contiguous inner dimension "
+          "to be vectorized");
+    }
+    body = Downcast<For>(body)->body;
+  }
+  auto reject = [] {
+    throw PtoAnalysisError(
+        "typed FP4 Parallel requires an unconditional paired copy or "
+        "a direct BF16/FP4 conversion at the UB access");
+  };
+
+  PtoFp4Unit unit;
+  // Check statement shape separately so repeated occurrences of a shared
+  // store node still count as multiple stores.
+  std::function<void(const Stmt &)> match = [&](const Stmt &stmt) {
+    if (const auto *seq = stmt.as<SeqStmtNode>()) {
+      for (const Stmt &child : seq->seq) {
+        match(child);
+      }
+    } else if (const auto *store = stmt.as<BufferStoreNode>()) {
+      if (unit.store.defined() ||
+          (store->predicate && !is_one(*store->predicate))) {
+        reject();
+      }
+      unit.store = GetRef<BufferStore>(store);
+    } else if (!stmt.as<BindNode>() && !IsNoOpStmt(stmt)) {
+      reject();
+    }
+  };
+  match(body);
+  if (!unit.store.defined()) {
+    reject();
+  }
+  unit.stores_fp4 = unit.store->buffer->dtype == fp4;
+  PrimExpr store_value = resolve_bind(unit.store->value);
+  auto copy_load = store_value.as<BufferLoad>();
+  const bool is_copy =
+      unit.stores_fp4 && copy_load && copy_load->dtype() == fp4;
+  if (unit.stores_fp4 && !is_copy && !store_value.as<CastNode>()) {
+    reject();
+  }
+  if (is_copy) {
+    allowed_loads.insert(*copy_load);
+  }
+  std::unordered_set<BufferLoad, ObjectPtrHash, ObjectPtrEqual> seen_loads;
+  for (const PrimExpr &value : fp4_values) {
+    PrimExpr resolved_value = resolve_bind(value);
+    if (auto load = resolved_value.as<BufferLoad>()) {
+      if (((*load)->predicate && !is_one(*(*load)->predicate)) ||
+          !allowed_loads.count(*load)) {
+        reject();
+      }
+      if (seen_loads.insert(*load).second) {
+        unit.loads.push_back(*load);
+      }
+    } else if (!unit.stores_fp4 || !resolved_value.same_as(store_value)) {
+      reject();
+    }
+  }
+  if (mapping.lanes != 128 && mapping.lanes != 256) {
+    throw PtoAnalysisError("typed FP4 pair copy and packed conversions "
+                           "require logical VL=128 or 256");
+  }
+  if (mapping.logical_extent % 2 != 0) {
+    throw PtoAnalysisError("typed FP4 requires an even logical length");
+  }
+  return unit;
+}
+
+namespace {
+
+struct PtoFp4Access {
+  Buffer owner;
+  PrimExpr begin;
+};
+
+PtoFp4Access CheckPtoFp4Access(const Buffer &buffer,
+                               const Array<PrimExpr> &indices, bool is_write,
+                               const For &loop,
+                               const PtoInverseMapping &mapping,
+                               const std::vector<Buffer> &active_allocations,
+                               arith::Analyzer *analyzer,
+                               const Map<Var, int> &buffer_versions,
+                               const Map<Var, PrimExpr> &bind_env = {}) {
+  const bool packed = buffer->dtype.is_float4_e2m1fn();
+  const PrimExpr length = IntImm(DataType::Int(64), mapping.logical_extent);
+  const std::string context =
+      std::string(is_write ? "FP4-related destination" : "FP4-related source") +
+      " buffer `" + std::string(buffer->name) + "`";
+  ValidateUbBuffer(buffer, context, buffer->span);
+  Buffer owner = FindAllocationOwner(active_allocations, buffer, context);
+  IndexedMemoryOwner allocation =
+      CheckIndexedAllocationStorage(analyzer, owner, context, owner->span);
+  if (owner->dtype != buffer->dtype) {
+    if (packed || owner->dtype.bits() != buffer->dtype.bits()) {
+      throw PtoAnalysisError(context +
+                             " requires an equal-width allocation view");
+    }
+    CheckIndexedTypedView(analyzer, buffer, owner, allocation.extent, context,
+                          buffer->span);
+  }
+  auto versions = buffer_versions.Get(owner->data);
+  bool versioned = versions && *versions > 1;
+  const bool leading_version =
+      versioned && owner->shape.size() > 1 &&
+      analyzer->CanProveEqual(owner->shape[0], *versions);
+  if (buffer->shape.empty()) {
+    throw PtoAnalysisError(context + " requires a contiguous row");
+  }
+  PrimExpr pitch = leading_version ? floordiv(allocation.extent, *versions)
+                                   : allocation.extent;
+  if (packed && !analyzer->CanProveEqual(floormod(pitch, 2), 0)) {
+    throw PtoAnalysisError(
+        context + " requires an even allocation size or version pitch");
+  }
+  const auto strides = PtoBufferStrides(buffer, analyzer);
+  for (size_t axis = 0; axis + 1 < strides.size(); ++axis) {
+    if (packed && !analyzer->CanProveEqual(floormod(strides[axis], 2), 0)) {
+      throw PtoAnalysisError(context +
+                             " requires even row and version pitches");
+    }
+  }
+  MemoryAccess access;
+  const Var &iter = mapping.is_2d ? mapping.inner_var : loop->loop_var;
+  try {
+    access =
+        AnalyzeBufferAccess(buffer, indices, is_write, iter, mapping, bind_env);
+    if (access.pattern != AccessPattern::kContinuous) {
+      throw PtoAnalysisError(AccessPatternToString(access.pattern) +
+                             " access pattern");
+    }
+  } catch (const PtoAnalysisError &err) {
+    throw PtoAnalysisError(context +
+                           " requires contiguous addresses: " + err.what());
+  }
+  if (!IsSafelyReevaluableValue(access.original_offset) ||
+      !IsSafelyReevaluableValue(buffer->elem_offset)) {
+    throw PtoAnalysisError(context + " requires a stable scalar origin");
+  }
+  PrimExpr zero = make_zero(iter.dtype());
+  PrimExpr begin = analyzer->Simplify(
+      WidenToInt64(SubstituteVar(access.original_offset, iter.get(), zero)));
+  if (packed && !analyzer->CanProveEqual(floormod(begin, 2), 0)) {
+    std::ostringstream message;
+    message << context << " requires an even logical start, got " << begin;
+    throw PtoAnalysisError(message.str());
+  }
+  for (size_t axis = 0; axis < buffer->shape.size(); ++axis) {
+    const PrimExpr &index = access.source_indices[axis];
+    PrimExpr start = WidenToInt64(SubstituteVar(index, iter.get(), zero));
+    PrimExpr actual = axis + 1 == buffer->shape.size() ? length : Integer(1);
+    PrimExpr expected =
+        axis + 1 == buffer->shape.size() ? start + WidenToInt64(iter) : start;
+    if (!analyzer->CanProveEqual(WidenToInt64(index), expected) ||
+        !analyzer->CanProve(start >= 0) ||
+        !analyzer->CanProve(start + actual <=
+                            WidenToInt64(buffer->shape[axis]))) {
+      throw PtoAnalysisError(context +
+                             " requires a contiguous in-bounds logical range");
+    }
+  }
+  PrimExpr slot_begin = make_zero(begin.dtype());
+  if (leading_version) {
+    slot_begin = analyzer->Simplify(floordiv(begin, pitch) * pitch);
+  } else if (versioned) {
+    // A count-only annotation on a flat owner gives no manual slot pitch.
+    throw PtoAnalysisError(context + " cannot prove the manual version pitch");
+  }
+  PrimExpr slot_end = analyzer->Simplify(slot_begin + pitch);
+  if (!analyzer->CanProve(slot_begin >= 0 && slot_end <= allocation.extent) ||
+      !analyzer->CanProve(begin >= slot_begin && begin + length <= slot_end)) {
+    throw PtoAnalysisError(context +
+                           " requires a readable, in-bounds version slot");
+  }
+  if (is_write && mapping.is_2d) {
+    const Var &row = mapping.outer_var;
+    Var other_row("fp4_other_row", row.dtype());
+    auto proof = analyzer->Clone();
+    proof->Bind(other_row,
+                Range::FromMinExtent(make_zero(row.dtype()), loop->extent));
+    PrimExpr other_begin = SubstituteVar(begin, row.get(), other_row);
+    if (!proof->CanProve(row == other_row || begin + length <= other_begin ||
+                         other_begin + length <= begin)) {
+      throw PtoAnalysisError(context + " requires disjoint destination rows");
+    }
+  }
+  return {owner, begin};
+}
+
+} // namespace
+
+std::vector<PtoFp4ReadSpan> CheckPtoFp4Unit(
+    const PtoFp4Unit &unit, const For &loop, const PtoInverseMapping &mapping,
+    const std::vector<Buffer> &active_allocations, arith::Analyzer *analyzer,
+    const Map<Var, int> &buffer_versions) {
+  const PrimExpr length = IntImm(DataType::Int(64), mapping.logical_extent);
+  std::vector<PtoFp4ReadSpan> reads;
+  std::optional<PtoFp4Access> destination;
+  if (unit.stores_fp4) {
+    destination = CheckPtoFp4Access(unit.store->buffer, unit.store->indices,
+                                    true, loop, mapping, active_allocations,
+                                    analyzer, buffer_versions);
+  }
+  for (const BufferLoad &load : unit.loads) {
+    PtoFp4Access src =
+        CheckPtoFp4Access(load->buffer, load->indices, false, loop, mapping,
+                          active_allocations, analyzer, buffer_versions);
+    if (destination && src.owner->data.same_as(destination->owner->data) &&
+        !analyzer->CanProveEqual(src.begin, destination->begin)) {
+      // A different iteration of the kept dimension can write the row this
+      // iteration reads. Check all row pairs for copies within one allocation.
+      PrimExpr write_begin = destination->begin;
+      std::unique_ptr<arith::Analyzer> row_proof;
+      if (mapping.is_2d) {
+        const Var &row = mapping.outer_var;
+        Var write_row("fp4_write_row", row.dtype());
+        row_proof = analyzer->Clone();
+        row_proof->Bind(write_row, Range::FromMinExtent(make_zero(row.dtype()),
+                                                        loop->extent));
+        write_begin = SubstituteVar(write_begin, row.get(), write_row);
+      }
+      arith::Analyzer *proof = row_proof ? row_proof.get() : analyzer;
+      if (!proof->CanProve(src.begin + length <= write_begin ||
+                           write_begin + length <= src.begin)) {
+        throw PtoAnalysisError(
+            "typed FP4 source and destination overlap with a possible "
+            "ordering dependency");
+      }
+    }
+    // Unaligned pair loads require initialization only for the active range.
+    if (!analyzer->CanProveEqual(floormod(src.begin, 64), 0)) {
+      reads.push_back({src.owner, src.begin, src.begin + length});
+    }
+  }
+  return reads;
+}
+
+void CheckPtoFp4ConversionAccess(
+    const Buffer &buffer, const Array<PrimExpr> &indices, bool is_write,
+    const For &loop, const PtoInverseMapping &mapping,
+    const std::vector<Buffer> &active_allocations, arith::Analyzer *analyzer,
+    const Map<Var, int> &buffer_versions, const Map<Var, PrimExpr> &bind_env) {
+  CheckPtoFp4Access(buffer, indices, is_write, loop, mapping,
+                    active_allocations, analyzer, buffer_versions, bind_env);
+}
+
+Optional<Range> PtoFp4WriteRange(const BufferRegion &write, const Buffer &owner,
+                                 arith::Analyzer *analyzer) {
+  const Buffer &buffer = write->buffer;
+  if (!buffer->data.same_as(owner->data) ||
+      buffer->dtype.bits() * buffer->dtype.lanes() !=
+          owner->dtype.bits() * owner->dtype.lanes() ||
+      !buffer->axis_separators.empty() || write->region.empty()) {
+    return std::nullopt;
+  }
+  Array<PrimExpr> starts;
+  PrimExpr count = IntImm(DataType::Int(64), 1);
+  auto strides = PtoBufferStrides(buffer, analyzer);
+  for (size_t d = write->region.size(); d-- > 0;) {
+    const Range &axis = write->region[d];
+    if (!IsSafelyReevaluableValue(axis->min) ||
+        !IsSafelyReevaluableValue(axis->extent) ||
+        !IsSafelyReevaluableValue(strides[d]) ||
+        !analyzer->CanProve(axis->extent > 0) ||
+        !(analyzer->CanProveEqual(axis->extent, 1) ||
+          analyzer->CanProveEqual(WidenToInt64(strides[d]), count))) {
+      return std::nullopt;
+    }
+    starts.insert(starts.begin(), axis->min);
+    count = analyzer->Simplify(count * WidenToInt64(axis->extent));
+  }
+  PrimExpr offset = buffer->ElemOffset(starts)[0];
+  if (!IsSafelyReevaluableValue(offset)) {
+    return std::nullopt;
+  }
+  return Range::FromMinExtent(WidenToInt64(offset), count);
+}
+
 namespace {
 
 Optional<PrimExpr> IntegerWideningInput(const PrimExpr &expr) {
@@ -3372,11 +3696,10 @@ Optional<CastPlan> PlanScalarValueCast(const CastNode *cast,
   return reject(pair + ": no scalar conversion exists for this dtype pair");
 }
 
-Optional<CastPlan> PlanVectorValueCast(const CastNode *cast,
-                                       const CastAttributes &attrs,
-                                       const std::string &round_token,
-                                       const std::string &pair,
-                                       std::string *reason) {
+Optional<CastPlan>
+PlanVectorValueCast(const CastNode *cast, const CastContext &context,
+                    const CastAttributes &attrs, const std::string &round_token,
+                    const std::string &pair, std::string *reason) {
   const DataType from = cast->value.dtype();
   const DataType to = cast->dtype;
   auto reject = [&](const std::string &why) {
@@ -3385,6 +3708,34 @@ Optional<CastPlan> PlanVectorValueCast(const CastNode *cast,
     }
     return Optional<CastPlan>();
   };
+  if (from.is_float4_e2m1fn() || to.is_float4_e2m1fn()) {
+    VectorCastPlan plan;
+    if (context.logical_lanes != 128 && context.logical_lanes != 256) {
+      return reject(pair + ": packed FP4 requires logical VL=128 or 256");
+    }
+    if (from.is_float4_e2m1fn() &&
+        (to.is_bfloat16() || to.is_float16() || to == DataType::Float(32))) {
+      if (attrs.has_round_key || attrs.has_sat) {
+        return reject(pair + ": widening packed FP4 is exact");
+      }
+      plan.steps.push_back(
+          {VectorCastOp::kNonIntegerConvert, from, to, "", ""});
+      return CastPlan{plan};
+    }
+    if (from.is_bfloat16() && to.is_float4_e2m1fn()) {
+      if (!attrs.sat) {
+        return reject(pair + ": packed FP4 does not support sat=False");
+      }
+      const std::string token = attrs.has_round_mode ? round_token : "R";
+      if (token == "H") {
+        return reject(pair + ": unsupported rounding mode for packed FP4");
+      }
+      plan.steps.push_back(
+          {VectorCastOp::kNonIntegerConvert, from, to, token, ""});
+      return CastPlan{plan};
+    }
+    return reject(pair + ": packed FP4 supports conversions through BF16");
+  }
   if (from == to) {
     std::string why;
     if (!ValidateIdentityCastAttributes(attrs, pair, &why)) {
@@ -3557,7 +3908,8 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
     if (!IsSupportedScalarDType(from) || !IsSupportedScalarDType(to)) {
       return reject(pair + " is outside the supported scalar dtype set");
     }
-  } else if (!IsSupportedElementDType(from) || !IsSupportedElementDType(to)) {
+  } else if ((!IsSupportedElementDType(from) && !from.is_float4_e2m1fn()) ||
+             (!IsSupportedElementDType(to) && !to.is_float4_e2m1fn())) {
     return reject(pair + " is outside the supported element dtype set");
   }
 
@@ -3584,7 +3936,7 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
   if (context.value_kind == CastValueKind::kScalar) {
     return PlanScalarValueCast(cast, attrs, pair, reason);
   }
-  return PlanVectorValueCast(cast, attrs, round_token, pair, reason);
+  return PlanVectorValueCast(cast, context, attrs, round_token, pair, reason);
 }
 
 std::optional<std::string> FindUnsupportedExprNode(const PrimExpr &expr) {
