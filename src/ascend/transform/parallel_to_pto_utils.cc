@@ -616,6 +616,8 @@ std::string AccessPatternToString(AccessPattern pattern) {
     return "continuous";
   case AccessPattern::kLaneUniform:
     return "lane-uniform";
+  case AccessPattern::kGroupedRead:
+    return "grouped read";
   case AccessPattern::kIndexed:
     return "indexed";
   default:
@@ -1550,7 +1552,16 @@ PrimExpr MakeIndexedMemoryDescriptor(const IndexedMemoryOwner &owner,
 
 void SetPtoIndexStorage(PtoInverseMapping *mapping,
                         const Array<Buffer> &private_allocations,
-                        const ValueInfoMap &storage_values) {
+                        const ValueInfoMap &storage_values,
+                        const std::vector<Buffer> &allocations,
+                        const Map<Var, int> &buffer_versions) {
+  arith::Analyzer analyzer;
+  for (const Buffer &owner : allocations) {
+    auto versions = buffer_versions.Get(owner->data);
+    if (versions && *versions > 1 && !owner->shape.empty() &&
+        analyzer.CanProveEqual(owner->shape[0], *versions))
+      mapping->versioned_owners.Set(owner->data, owner);
+  }
   for (const Buffer &buffer : private_allocations)
     mapping->private_indices.insert(buffer->data.get());
   for (const auto &[data, info] : storage_values)
@@ -1824,7 +1835,8 @@ bool CanGenerateUint16Offsets(const PrimExpr &offset,
     } else if (auto var = expr.as<Var>()) {
       // The direct uint16 VCI path represents a single vectorized axis.
       // A fused source coordinate must go through its quotient or remainder.
-      if (bind_env.count(*var) || (mapping.fused && mapping.coordinates.count(*var))) {
+      if (bind_env.count(*var) ||
+          (mapping.fused && mapping.coordinates.count(*var))) {
         return false;
       }
     } else if (const auto *select = expr.as<SelectNode>()) {

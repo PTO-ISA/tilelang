@@ -534,6 +534,10 @@ private:
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, bind_env_);
+        if (access.pattern == pto_analysis::AccessPattern::kGroupedRead) {
+          FailAccess(buffer, indices, is_write,
+                     "grouped read inside conditional");
+        }
         if (access.RequiresIndexedInstruction()) {
           FailAccess(buffer, indices, is_write,
                      pto_analysis::AccessPatternToString(access.pattern) +
@@ -1845,7 +1849,8 @@ private:
       }
     }();
     pto::SetPtoIndexStorage(&mapping, storage_.PrivateAllocations(unit),
-                            reducers_.storage_values);
+                            reducers_.storage_values, active_allocations_,
+                            buffer_versions_);
     for (const auto &[var, info] : region_values_)
       if (info.IsVmi())
         mapping.vmi_registers.insert(var.get());

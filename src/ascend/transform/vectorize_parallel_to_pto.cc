@@ -1026,7 +1026,8 @@ private:
         For unit = GetRef<For>(loop);
         auto mapping = pto::InvertPtoLaneLayout(unit);
         pto::SetPtoIndexStorage(&mapping, storage_.PrivateAllocations(unit),
-                                reducers_.storage_values);
+                                reducers_.storage_values, active_allocations_,
+                                buffer_versions_);
         result = ConvertUnit(unit, mapping);
         Array<Stmt> declarations;
         for (const auto &old : storage_.PrivateAllocations(unit))
@@ -1397,7 +1398,12 @@ private:
       for (const Buffer &owner : active_allocations_) {
         if (owner->data.same_as(buffer->data)) {
           Buffer flat = owner.GetFlattenedBuffer();
-          PrimExpr offset = ConvertScalarExpr(buffer->ElemOffset(indices)[0]);
+          // A view origin can contain a pure coordinate Bind. Expand it
+          // before selecting the chunk's lane-zero address.
+          auto address = pto::ResolveIndexAliases(
+              buffer->ElemOffset(indices)[0], bind_env_);
+          ICHECK(address.defined());
+          PrimExpr offset = ConvertScalarExpr(*address);
           if (flat->dtype != buffer->dtype) {
             // Scalar and continuous accesses keep the view's element units
             // when it reinterprets the allocation.
@@ -1892,6 +1898,25 @@ private:
                              {ptr, IntImm(DataType::Int(32), 0)},
                              {{"size", IntImm(DataType::Int(32),
                                               static_cast<int>(lanes_))}}),
+                        pre);
+      }
+      if (access.pattern == pto_analysis::AccessPattern::kGroupedRead) {
+        Integer batch(access.grouped_slots);
+        auto starts = access.start_indices.Map(
+            [&](const PrimExpr &index) { return BindChunkToQ(index); });
+        PrimExpr ptr =
+            Call(DataType::Handle(), tl::access_ptr(),
+                 {ScalarBufferLoad(load->buffer, starts), batch, Integer(1)});
+        PrimExpr slots = EmitBind(
+            "group_slots",
+            Call(VectorDType(load->dtype, access.grouped_slots), VmiOp("vload"),
+                 {ptr, Integer(0)},
+                 {{"size", batch}, {"group", batch}, {"stride", Integer(1)}}),
+            pre);
+        return EmitBind("group_broadcast",
+                        Call(VectorDType(load->dtype, lanes_), VmiOp("vbrc"),
+                             {slots},
+                             {{"size", Integer(lanes_)}, {"group", batch}}),
                         pre);
       }
       if (access.pattern == pto_analysis::AccessPattern::kIndexed) {

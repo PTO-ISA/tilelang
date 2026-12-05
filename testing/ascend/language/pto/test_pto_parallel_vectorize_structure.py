@@ -1160,3 +1160,39 @@ def test_2d_complete_flat_chunks_or_single_axis(rows, bind_index):
         assert _REMAINING not in _buffers(mod)
     else:
         assert 3 in extents and _REMAINING in _buffers(mod)
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("versioned", [False, True], ids=["offset-bind", "padded-versions"])
+def test_grouped_load_uses_physical_slot_addresses(versioned):
+    tir = tvm.tirx
+    extent = 384 if versioned else 256
+    coeff = tir.decl_buffer((2, 6) if versioned else (8,), "float32", name="coeff", scope="shared")
+    out = tir.decl_buffer((extent,), "float32", name="out", scope="shared")
+    i = tir.Var("i", "int32")
+    if versioned:
+        group = i // 32
+        body = tir.BufferStore(out, coeff[group // 6, group % 6], [i])
+    else:
+        group = tir.Var("group", "int32")
+        view = tir.decl_buffer((1,), "float32", data=coeff.data, elem_offset=group)
+        body = tir.SeqStmt([tir.Bind(group, i // 32), tir.BufferStore(out, view[0], [i])])
+    loop = tir.For(i, 0, extent, tir.ForKind.PARALLEL, body)
+    scope = tir.AttrStmt("simdvf", "tl.simdvf_scope", 1, loop)
+    block = tir.SBlock([], [], [], "SIMD_VF", scope, alloc_buffers=[coeff, out], annotations={"tl.simdvf_lanes": tir.IntImm("int64", 128)})
+    body = tir.AttrStmt({coeff.data: 2}, "tl.buffer_version", 1, block) if versioned else block
+    target = normalize_pto_target("pto")
+    mod = tvm.IRModule({"main": tir.PrimFunc([], body).with_attr("target", target)})
+    with target:
+        mod = ascend_transform.AscendLayoutInference()(mod)
+        if versioned:
+            # The middle four slots straddle the padding. The indexed fallback
+            # also needs a uniform version selector, which this input lacks.
+            with pytest.raises(Exception, match="lane-uniform version selector"):
+                ascend_transform.VerifyParallelToPTO()(mod)
+        else:
+            mod = ascend_transform.VectorizeParallelToPTO()(ascend_transform.VerifyParallelToPTO()(mod))
+            (load,) = _vmi_calls(mod)["tl.vmi.vload"]
+            (chunk,) = _collect(mod, lambda node: isinstance(node, tir.For))
+            (index,) = load.args[0].args[0].indices
+            assert tvm.arith.Analyzer().can_prove_equal(index, chunk.loop_var * 4)

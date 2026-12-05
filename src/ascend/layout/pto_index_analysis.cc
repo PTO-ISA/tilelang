@@ -183,8 +183,8 @@ bool IsPtoScalarCoordinate(const PrimExpr &expr, const Var &vector_var,
     } else if (const auto *op = node.as<VarNode>()) {
       Var var = GetRef<Var>(op);
       scalar &= var.dtype().lanes() == 1 && !var.same_as(vector_var) &&
-                !var.same_as(mapping.lane_var) && !mapping.coordinates.count(var) &&
-                !bind_env.count(var);
+                !var.same_as(mapping.lane_var) &&
+                !mapping.coordinates.count(var) && !bind_env.count(var);
     }
   });
   return scalar;
@@ -263,14 +263,53 @@ public:
     return analyzer_.CanProveEqual(value, AtLaneZero(value));
   }
 
-  AccessPattern Classify(const PrimExpr &offset) {
-    PrimExpr value = VisitExpr(offset);
+  AccessPattern Classify(MemoryAccess *access) {
+    PrimExpr value = VisitExpr(access->original_offset);
     PrimExpr start = AtLaneZero(value);
     if (analyzer_.CanProveEqual(value, start + mapping_.lane_var)) {
       return AccessPattern::kContinuous;
     }
-    return analyzer_.CanProveEqual(value, start) ? AccessPattern::kLaneUniform
-                                                 : AccessPattern::kIndexed;
+    if (analyzer_.CanProveEqual(value, start))
+      return AccessPattern::kLaneUniform;
+    const Buffer &buffer = access->buffer;
+    if (!access->is_write && mapping_.tail_lanes == 0 &&
+        buffer->dtype == DataType::Float(32) &&
+        IsOrdinaryUbScope(buffer.scope())) {
+      // Slot loads are unmasked. Prove that every participating logical index
+      // is in the view and that the physical offset covers consecutive slots.
+      for (int batch : {2, 4, 8}) {
+        const int64_t width = mapping_.lanes / batch;
+        if (width <= 1 || mapping_.lanes % batch != 0 ||
+            !analyzer_.CanProveEqual(
+                value, start + floordiv(mapping_.lane_var, Integer(width))))
+          continue;
+        for (size_t axis = 0; axis < access->source_indices.size(); ++axis) {
+          PrimExpr index = VisitExpr(access->source_indices[axis]);
+          if (!analyzer_.CanProve(index >= 0 && index < buffer->shape[axis]))
+            return AccessPattern::kIndexed;
+        }
+        if (auto owner = mapping_.versioned_owners.Get(buffer->data)) {
+          // The version layout pass aligns each compact slot to 32 bytes.
+          // A contiguous slot load cannot span the padding it inserts.
+          const auto wide = DataType::Int(64);
+          const int owner_bits =
+              (*owner)->dtype.bits() * (*owner)->dtype.lanes();
+          PrimExpr slot_bits = make_const(wide, owner_bits);
+          for (size_t axis = 1; axis < (*owner)->shape.size(); ++axis)
+            slot_bits = slot_bits * cast(wide, (*owner)->shape[axis]);
+          if (!analyzer_.CanProveEqual(floormod(slot_bits, 256), 0)) {
+            PrimExpr bit_start = cast(wide, start) * buffer->dtype.bits() -
+                                 cast(wide, (*owner)->elem_offset) * owner_bits;
+            if (!analyzer_.CanProve(floormod(bit_start, slot_bits) <=
+                                    slot_bits - batch * buffer->dtype.bits()))
+              return AccessPattern::kIndexed;
+          }
+        }
+        access->grouped_slots = batch;
+        return AccessPattern::kGroupedRead;
+      }
+    }
+    return AccessPattern::kIndexed;
   }
 
 private:
@@ -521,8 +560,7 @@ Array<PrimExpr> CheckPtoIndexedOffsetExpr(const PrimExpr &offset,
                                           const PtoInverseMapping &mapping,
                                           const Map<Var, PrimExpr> &bind_env) {
   LoadedValueProof proof(vector_var, mapping, bind_env);
-  IndexedExprCheck checker(vector_var, mapping,
-                           bind_env, proof);
+  IndexedExprCheck checker(vector_var, mapping, bind_env, proof);
   return checker.Check(offset);
 }
 
@@ -579,7 +617,7 @@ MemoryAccess AnalyzePtoAddress(const Buffer &buffer,
   result.original_offset = offset(resolved);
 
   LoadedValueProof proof(vector_var, mapping, bind_env);
-  result.pattern = proof.Classify(result.original_offset);
+  result.pattern = proof.Classify(&result);
   if (!result.RequiresIndexedInstruction()) {
     return result;
   }
