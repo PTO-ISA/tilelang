@@ -649,6 +649,10 @@ public:
     // logical iteration contributes once, including when its input is a
     // lane-private local. Finalization combines the entire lane domain.
     for (const auto &[buffer, bounds] : pto_reducer_bounds_) {
+      if (auto projection = pto_reducer_layouts_.Get(buffer)) {
+        layout_map.Set(buffer, projection.value());
+        continue;
+      }
       layout_map.Set(buffer, PartialFragment::FullyReplicated(
                                  buffer->shape, bounds->extent, bounds));
     }
@@ -914,8 +918,9 @@ private:
     if (InsidePtoSimdVF() && op->op.same_as(FinalizeReducerV2Op::Get())) {
       auto finalize =
           Downcast<FinalizeReducerV2Op>(ParseOperator(GetRef<Call>(op)));
-      pto_simd_ctx_stack_.back().values.results[finalize->dst->data] =
-          pto::ValueInfo::Vmi(1);
+      if (finalize->dst.scope() == "local")
+        pto_simd_ctx_stack_.back().values.results[finalize->dst->data] =
+            pto::ValueInfo::Vmi(1);
       pto_reducer_bounds_.Set(finalize->reducer, CurrentPtoLaneBounds());
       return;
     }
@@ -1094,11 +1099,39 @@ private:
       if (InsidePtoSimdVF() && !pto::UsesExplicitSIMD(op->body)) {
         // PTO lane layouts depend only on the nest and its lexical environment.
         For root = GetRef<For>(op);
-        pto_loop_layouts_.Set(root, pto::InferPtoParallelLayout(
-                                        root, CurrentPtoLaneBounds(),
-                                        active_allocations_, buffer_versions_,
-                                        &analyzer_, pto_storage_,
-                                        pto_simd_ctx_stack_.back().values));
+        Fragment layout = pto::InferPtoParallelLayout(
+            root, CurrentPtoLaneBounds(), active_allocations_, buffer_versions_,
+            &analyzer_, pto_storage_, pto_simd_ctx_stack_.back().values);
+        pto_loop_layouts_.Set(root, layout);
+        PostOrderVisit(root->body, [&](const ObjectRef &node) {
+          const auto *call = node.as<CallNode>();
+          if (!call || !call->op.same_as(reducer_update()))
+            return;
+          auto update = ParseReducerUpdate(call);
+          const auto &buffer = update.reducer;
+          if (buffer->shape.size() == 1 && is_one(buffer->shape[0]))
+            return;
+          For annotated = root;
+          annotated.CopyOnWrite()->annotations.Set(attr::kPtoParallelLoopLayout,
+                                                   layout);
+          auto mapping = pto::InvertPtoLaneLayout(annotated);
+          ICHECK(mapping.is_2d && buffer->shape.size() == 1 &&
+                 analyzer_.CanProveEqual(buffer->shape[0],
+                                         Integer(mapping.outer_extent)) &&
+                 update.indices.size() == 1 &&
+                 analyzer_.CanProveEqual(update.indices[0], mapping.outer_var))
+              << "PTO multi-output reducer requires acc[g] in Parallel(G, S)";
+          const int64_t combine = mapping.select_inner ? mapping.lanes : 1;
+          const int64_t batch = mapping.lanes / combine;
+          auto g = InputPlaceholder(0);
+          auto partial =
+              PartialFragment(buffer->shape, {floordiv(g, Integer(batch))},
+                              floormod(g, Integer(batch)) * Integer(combine) +
+                                  ReplicationPlaceholder(),
+                              Integer(combine), Integer(combine), std::nullopt,
+                              CurrentPtoLaneBounds());
+          pto_reducer_layouts_.Set(buffer, partial);
+        });
         return;
       }
 
@@ -1555,6 +1588,7 @@ private:
   // generic layout worklist.
   Map<For, Fragment> pto_loop_layouts_;
   Map<Buffer, Range> pto_reducer_bounds_;
+  Map<Buffer, PartialFragment> pto_reducer_layouts_;
   // Per-infer-list flag: this op was collected inside a PTO SIMD_VF block.
   std::vector<bool> in_pto_simd_vf_vec_;
   // Lane bounds [0, L) captured when the op was collected (valid only when

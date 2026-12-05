@@ -355,21 +355,23 @@ struct ReducerLayoutValues {
 WidthAdaptation PlanWidthAdaptation(const ValueInfo &value, int64_t lanes);
 
 struct PtoReducerStates {
+  Map<Var, int> buffer_versions;
   int64_t lanes{0};
   Map<Var, Buffer> accumulators;
+  Map<Var, Integer> outputs_per_slot;
   Array<PtoFinalizeReducerOp> finalizes;
   ValueInfoMap storage_values;
 };
 PtoReducerStates CollectReducerStates(const SBlock &vf,
-                                      const ParallelStorageQuery &storage);
+                                      const ParallelStorageQuery &storage,
+                                      const Map<Var, int> &versions);
 int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
                            const PtoReducerStates &states);
-Optional<Buffer> AnalyzeReducerAccess(const PtoReducerStates &states,
-                                      const Buffer &buffer,
-                                      const Array<PrimExpr> &indices,
-                                      const ParallelStorageQuery &storage,
-                                      arith::Analyzer *analyzer,
-                                      const Map<Var, PrimExpr> &bind_env = {});
+Optional<PrimExpr> AnalyzeReducerAccess(
+    const PtoReducerStates &states, const Buffer &buffer,
+    const Array<PrimExpr> &indices, const ParallelStorageQuery &storage,
+    const PtoInverseMapping &mapping, arith::Analyzer *analyzer,
+    const Map<Var, PrimExpr> &bind_env = {});
 
 /*! Value category of one value-Cast position.  The kind is supplied by the
  * caller (Verify from AnalyzeLaneUse, Vectorize from the converted input

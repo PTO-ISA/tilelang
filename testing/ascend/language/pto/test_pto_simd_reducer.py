@@ -746,3 +746,28 @@ def test_finalize_regions_checked(monkeypatch, damage, match):
     changed = tvm.IRModule({g: f.with_body(ir_transform(f.body, None, rewrite)) for g, f in mod.functions.items()})
     with pytest.raises(Exception, match=match):
         ascend.VerifyParallelToPTO()(changed)
+
+
+def row_reducer(groups, width, lanes=128, op="sum", seed=7):
+    # Transpose the source for the outer-axis case so loads are contiguous.
+    outer = groups >= lanes
+    size = groups * width
+
+    @T.prim_func
+    def main(A: T.Tensor((size,), "float32"), Out: T.Tensor((groups,), "float32")):
+        with T.Kernel(1):
+            src = T.alloc_shared((size,), "float32")
+            result = T.alloc_shared((groups,), "float32")
+            out = T.alloc_shared((groups,), "float32")
+            T.copy(A, src)
+            with T.SimdVF(lanes=lanes):
+                acc = T.alloc_reducer((groups,), "float32", op=op)
+                T.reducer_init(acc, T.float32(seed))
+                for g, j in T.Parallel(groups, width):
+                    T.reducer_update(acc[g], src[j * groups + g if outer else g * width + j])
+                T.finalize_reducer(acc, result)
+                for g in T.Parallel(groups):
+                    out[g] = result[g] * T.float32(2)
+            T.copy(out, Out)
+
+    return main

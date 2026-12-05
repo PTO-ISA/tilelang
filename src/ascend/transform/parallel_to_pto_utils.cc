@@ -14,6 +14,7 @@
 
 #include "../../layout/utils.h"
 #include "../../op/utils.h"
+#include "../layout/pto_index_analysis.h"
 #include "span_utils.h"
 
 #include <cstring>
@@ -35,6 +36,11 @@ using ffi::Array;
 using ffi::GetRef;
 using ffi::Map;
 
+namespace {
+int PtoVersionPrefix(const BufferRegion &region, arith::Analyzer *analyzer,
+                     const Map<Var, int> &buffer_versions);
+} // namespace
+
 int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
                            const PtoReducerStates &states) {
   auto acc = op->accumulator->buffer;
@@ -42,38 +48,59 @@ int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
       << "PTO finalize accumulator missing from tl.pto.reducer_states";
   ICHECK(states.lanes == 64 || states.lanes == 128 || states.lanes == 256)
       << "PTO reducer requires VL 64/128/256";
-  ICHECK(op->plan_steps.size() == 2 &&
-         op->plan_steps[0]->value == states.lanes &&
-         op->plan_steps[1]->value == 1)
-      << "PTO reducer supports only plan_steps=[VL,1]";
+  ICHECK(acc.scope() == "local" && acc->shape.size() == 1 &&
+         acc->shape[0].as<IntImmNode>() &&
+         acc->shape[0].as<IntImmNode>()->value > 0);
+  bool single = is_one(acc->shape[0]);
+  bool full = op->plan_steps.size() == 2 &&
+              op->plan_steps[0]->value == states.lanes &&
+              op->plan_steps[1]->value == 1;
+  ICHECK(full || (!single && op->plan_steps.empty()))
+      << "PTO scalar reducer supports only plan_steps=[VL,1]; multi-output "
+         "reducers may also have an empty plan";
   ICHECK(IsSupportedPtoReducerDType(acc->dtype))
       << "Unsupported PTO reducer accumulator dtype " << acc->dtype;
-  auto check = [&](const BufferRegion &region) {
-    auto b = region->buffer;
-    ICHECK(b.scope() == "local")
-        << "PTO reducer requires ordinary local storage";
-    ICHECK(b->shape.size() == 1 && is_one(b->shape[0]) &&
-           region->region.size() == 1 && is_zero(region->region[0]->min) &&
-           is_one(region->region[0]->extent))
-        << "PTO reducer requires a single local slot region";
+  auto check = [&](const BufferRegion &region, PrimExpr extent) {
+    const Buffer &b = region->buffer;
+    arith::Analyzer analyzer;
+    int axis = b.scope() == "local" ? 0
+                                    : PtoVersionPrefix(region, &analyzer,
+                                                       states.buffer_versions);
+    ICHECK(b->shape.size() == size_t(axis + 1) &&
+           region->region.size() == b->shape.size() &&
+           is_zero(region->region[axis]->min) &&
+           analyzer.CanProveEqual(b->shape[axis], extent) &&
+           analyzer.CanProveEqual(region->region[axis]->extent, extent) &&
+           b->axis_separators.empty() && is_zero(b->elem_offset) &&
+           (b->strides.empty() ||
+            (b->strides.size() == b->shape.size() && is_one(b->strides[axis]))))
+        << "PTO reducer requires a full compact region (single local slot for "
+           "scalar results)";
     ICHECK_EQ(b->dtype, acc->dtype) << "PTO reducer dtype mismatch";
   };
-  check(op->accumulator);
-  check(op->result);
+  const Buffer &result = op->result->buffer;
+  ICHECK((single && result.scope() == "local") || result.scope() == "shared" ||
+         result.scope() == "shared.dyn")
+      << "PTO multi-output reducer requires a UB destination";
+  check(op->accumulator, acc->shape[0]);
+  check(op->result, acc->shape[0]);
   ICHECK(!acc->data.same_as(op->result->buffer->data))
       << "PTO reducer result must be independent";
   if (op->seed.defined()) {
-    check(op->seed.value());
+    ICHECK(op->seed.value()->buffer.scope() == "local");
+    check(op->seed.value(), Integer(1));
     auto seed = op->seed.value()->buffer->data;
     ICHECK(!seed.same_as(acc->data) && !seed.same_as(op->result->buffer->data))
         << "PTO reducer seed must be independent";
   }
-  return 1;
+  return full ? 1 : states.lanes;
 }
 
 PtoReducerStates CollectReducerStates(const SBlock &vf,
-                                      const ParallelStorageQuery &storage) {
+                                      const ParallelStorageQuery &storage,
+                                      const Map<Var, int> &versions) {
   PtoReducerStates states;
+  states.buffer_versions = versions;
   if (auto lanes = vf->annotations.Get("tl.simdvf_lanes"))
     states.lanes = Downcast<IntImm>(lanes.value())->value;
   if (auto metadata = vf->annotations.Get(attr::kPtoReducerStates)) {
@@ -89,13 +116,13 @@ PtoReducerStates CollectReducerStates(const SBlock &vf,
         owned |= a->data.same_as(data);
       ICHECK(owned) << "PTO reducer metadata allocation must belong to its VF";
       ICHECK(!states.accumulators.count(data)) << "duplicate PTO reducer state";
-      storage.CheckStorageV1(b);
+      ICHECK(b.scope() == "local" && b->dtype.is_scalar() &&
+             b->shape.size() == 1);
       states.accumulators.Set(data, b);
       states.storage_values[data] = ValueInfo::Vmi(states.lanes);
     }
   }
   auto check_owned = [&](const Buffer &buffer) {
-    storage.CheckStorageV1(buffer);
     const auto &allocation = storage.Allocation(buffer->data);
     bool owned = false;
     for (const auto &b : vf->alloc_buffers)
@@ -115,9 +142,21 @@ PtoReducerStates CollectReducerStates(const SBlock &vf,
         auto op =
             Downcast<PtoFinalizeReducerOp>(ParseOperator(GetRef<Call>(call)));
         int64_t lanes = AnalyzePtoFinalize(op, states);
-        states.storage_values[op->result->buffer->data] = ValueInfo::Vmi(lanes);
+        states.outputs_per_slot.Set(op->accumulator->buffer->data,
+                                    Integer(lanes));
+        if (op->result->buffer.scope() == "local") {
+          states.storage_values[op->result->buffer->data] =
+              ValueInfo::Vmi(lanes);
+          check_owned(op->result->buffer);
+        } else {
+          const Buffer &dst = op->result->buffer;
+          const Buffer &allocation = storage.Allocation(dst->data);
+          ICHECK(allocation->dtype == dst->dtype &&
+                 allocation.scope() == dst.scope() &&
+                 ffi::StructuralEqual()(allocation->shape, dst->shape))
+              << "PTO result allocation mismatch";
+        }
         check_owned(op->accumulator->buffer);
-        check_owned(op->result->buffer);
         if (op->seed.defined())
           check_owned(op->seed.value()->buffer);
         states.finalizes.push_back(op);
@@ -127,19 +166,34 @@ PtoReducerStates CollectReducerStates(const SBlock &vf,
   return states;
 }
 
-Optional<Buffer> AnalyzeReducerAccess(const PtoReducerStates &states,
-                                      const Buffer &buffer,
-                                      const Array<PrimExpr> &indices,
-                                      const ParallelStorageQuery &storage,
-                                      arith::Analyzer *analyzer,
-                                      const Map<Var, PrimExpr> &bind_env) {
+Optional<PrimExpr> AnalyzeReducerAccess(const PtoReducerStates &states,
+                                        const Buffer &buffer,
+                                        const Array<PrimExpr> &indices,
+                                        const ParallelStorageQuery &storage,
+                                        const PtoInverseMapping &mapping,
+                                        arith::Analyzer *analyzer,
+                                        const Map<Var, PrimExpr> &bind_env) {
   auto found = states.accumulators.Get(buffer->data);
   if (!found.has_value())
     return std::nullopt;
-  storage.CheckStorageV1(buffer);
-  auto slot = storage.ResolveSlot(buffer, indices, analyzer, bind_env);
-  ICHECK_EQ(slot.slot, 0) << "PTO reducer slot must be zero";
-  return found.value();
+  if (is_one(found.value()->shape[0])) {
+    storage.ResolveSlot(buffer, indices, analyzer, bind_env);
+    return Integer(0);
+  }
+  ICHECK(buffer.same_as(found.value()) ||
+         ffi::StructuralEqual()(buffer, found.value()))
+      << "PTO reducer access does not match its allocation";
+  ICHECK(
+      mapping.is_2d && indices.size() == 1 &&
+      analyzer->CanProveEqual(buffer->shape[0], Integer(mapping.outer_extent)));
+  auto output = ResolveIndexAliases(indices[0], bind_env);
+  ICHECK(output && analyzer->CanProveEqual(output.value(), mapping.outer_var))
+      << "PTO multi-output reducer update must project onto the output "
+         "coordinate";
+  int64_t batch = states.outputs_per_slot.at(buffer->data)->value;
+  ICHECK_EQ(batch, mapping.select_inner ? 1 : mapping.lanes)
+      << "PTO reducer update layout does not match finalize";
+  return mapping.select_inner ? mapping.outer_var : mapping.chunk_var;
 }
 
 ScopedPtoLoopBounds::ScopedPtoLoopBounds(arith::Analyzer *&analyzer,

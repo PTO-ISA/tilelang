@@ -231,3 +231,15 @@ def test_integer_reducer_unseeded_point(dtype, op, n):
     expected = np.full(lanes, 42, dtype=dtype)
     expected[0] = n * value if op == "sum" else value
     np.testing.assert_array_equal(out.cpu().numpy(), expected)
+
+
+@pytest.mark.parametrize("groups,width", [(3, 257), (5, 30), (130, 32)])
+def test_multi_output_reducer(groups, width):
+    from testing.ascend.language.pto.test_pto_simd_reducer import row_reducer
+
+    cpu = torch.arange(groups * width, dtype=torch.float32).reshape(groups, width) % 13
+    src = cpu.T.contiguous() if groups >= 128 else cpu
+    kernel = tilelang.compile(row_reducer(groups, width), target="pto")
+    out = torch.full((groups,), float("nan")).npu()
+    kernel(src.flatten().npu(), out)
+    torch.testing.assert_close(out.cpu(), 2 * (cpu.sum(1) + 7), rtol=0, atol=0)
