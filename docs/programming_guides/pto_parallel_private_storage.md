@@ -120,8 +120,8 @@ PTO SIMD reducers support FP16 and FP32 for sum, max and min, and int32
 and uint32 for max and min. Integer comparisons follow the accumulator
 signedness and preserve the selected value in the result slot.
 
-In a PTO SIMD VF, each active logical iteration contributes once to the single
-output `acc[0]`, including when the contribution comes from a lane-private
+For a single-output PTO SIMD reducer, each active logical iteration contributes
+once to `acc[0]`, including when the contribution comes from a lane-private
 local. Each lane holds a partial initialized to the reduction identity. A tail
 update preserves inactive partials. Finalization combines the full VF width
 (VL 64, 128 or 256), applies any captured seed once and writes an independent
@@ -136,6 +136,12 @@ FP16. A store to a single UB element preserves the result dtype.
 A region-level `if` or `while` requires a scalar predicate. Its body can write
 the result to UB. To compare the one-lane VMI result directly, place the
 comparison inside a subsequent Parallel.
+
+In `T.SimdVF`, finalize a multi-output reducer into a one-dimensional UB
+buffer with the same shape and dtype as the reducer. After
+`T.finalize_reducer(acc, dst_ub)`, a subsequent `T.Parallel` can load
+`dst_ub[g]` using its own layout. A single-output reducer can also publish
+to a local buffer.
 
 ## Validation
 

@@ -28,9 +28,9 @@
  * unsupported structure is rejected by Verify.
  *
  * Non-divisible extents use a per-chunk mask in the same loop. Continuous
- * vload is unmasked: the caller must provide initialized readable padding
- * for every complete logical vector. Indexed gather and scatter consume
- * the per-chunk mask directly to limit memory accesses to active lanes.
+ * vload reads a full vector under the backend tail-read contract. Inactive
+ * lanes must not affect valid results or stores. Indexed gather and scatter
+ * consume the per-chunk mask directly to limit memory accesses to active lanes.
  */
 
 #include <tvm/tirx/analysis.h>
