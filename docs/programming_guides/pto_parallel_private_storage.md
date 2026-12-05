@@ -87,7 +87,7 @@ also applies outside Parallel. SIMT backing storage and VMI vector arrays use
 their existing codegen paths.
 
 Each VMI data slot starts with a typed SSA value from `pto.vmi.vreg(lanes,
-dtype)` (PTOAS !424). Each element of a data array gets its own value. Its
+dtype)`. Each element of a data array gets its own value. Its
 lanes initially have unspecified contents. A conditional assignment can carry
 these lanes through a vector select. Every lane observed by the program must
 have been assigned before it is read. For example, two one-sided assignments
@@ -159,6 +159,13 @@ errors for both allocation forms.
 
 Related regression suites cover Parallel structure/verification, pipeline
 routing, early unrolling, explicit VMI value provenance and the cast matrix.
-Record the TileLang commit, loaded Python/native paths, PTOAS revision and
-artifact hashes with the results; use separate build and cache directories
-when testing a different TileLang checkout.
+
+## Serial indices in VMI register arrays
+
+A statically bounded serial loop can select a slot in a marked VMI register
+array. TileLang emits one PTODSL buffer of logical vector registers, with
+the declared slot count, dtype and lane width. Init, update and finalize
+loops use the same array. Each read captures the value at that statement.
+
+Device execution requires PTOAS to promote indexed accesses in the vector
+scope to register values.
