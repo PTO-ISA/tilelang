@@ -2037,7 +2037,7 @@ private:
       return current;
     }
     if (pto_analysis::IsPtoScalarCoordinate(expr, loop_var_, bind_env_,
-                                            unit_mapping_.lane_var)) {
+                                            unit_mapping_)) {
       return ConvertScalarExpr(expr);
     }
     if (const auto *andn = expr.as<AndNode>()) {

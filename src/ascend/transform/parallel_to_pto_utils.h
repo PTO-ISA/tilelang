@@ -151,6 +151,13 @@ struct PtoInverseMapping {
   // ------------------------------------------------------------------
   /*! True when the unit is a 2D nest. */
   bool is_2d = false;
+  bool fused = false;
+  /*! Source loop coordinates expressed over the local chunk, lane and kept
+   * axis. Kept axes remain ordinary serial variables. */
+  Map<Var, PrimExpr> coordinates;
+
+  PrimExpr MapCoordinates(const PrimExpr &expr) const;
+  void BindDomain(arith::Analyzer *analyzer) const;
   /*! Original loop vars of the nest (i = outer, j = inner). */
   Var outer_var;
   Var inner_var;
@@ -162,7 +169,7 @@ struct PtoInverseMapping {
 
   /*! The original loop variable kept as a serial loop in a 2D unit. */
   Optional<Var> SerialVar() const {
-    if (!is_2d) {
+    if (!is_2d || fused) {
       return {};
     }
     return select_inner ? outer_var : inner_var;
@@ -170,7 +177,7 @@ struct PtoInverseMapping {
 
   /*! Extent of the kept serial loop, or zero for a 1D unit. */
   int64_t SerialExtent() const {
-    return is_2d ? (select_inner ? outer_extent : inner_extent) : 0;
+    return SerialVar() ? (select_inner ? outer_extent : inner_extent) : 0;
   }
 };
 

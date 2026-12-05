@@ -59,6 +59,9 @@ public:
   PtoAccessCollector(const pto::ParallelStorageQuery &storage, const For &root)
       : storage_(storage), root_(root) {}
   bool IsMemory(const Buffer &b, const Array<PrimExpr> &indices) {
+    if (b.scope() == "local.reducer") {
+      return false;
+    }
     auto kind = storage_.Classify(b, root_);
     if (kind == pto::StorageClass::kPrivate ||
         kind == pto::StorageClass::kExternal) {
@@ -238,9 +241,9 @@ void CheckContinuousStore(const MemoryAccess &access, const Var &loop_var,
     throw PtoAnalysisError("continuous store start is not provably "
                            "32-byte aligned");
   }
-  PrimExpr lane_zero = SubstituteVar(mapping.index_expr, mapping.lane_var.get(),
-                                     make_zero(mapping.lane_var.dtype()));
-  PrimExpr start = SubstituteVar(*offset, loop_var.get(), lane_zero);
+  PrimExpr start =
+      SubstituteVar(mapping.MapCoordinates(*offset), mapping.lane_var.get(),
+                    make_zero(mapping.lane_var.dtype()));
   const DataType wide = DataType::Int(64);
   PrimExpr bit_offset = cast(wide, start) * bits;
 
@@ -363,6 +366,7 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
     mapping.tail_lanes = selected_extent % lanes;
     mapping.index_expr = inverse;
     mapping.select_inner = select_inner;
+    mapping.coordinates.Set(selected_var, inverse);
     auto store_proof = analyzer->Clone();
     const Var &kept_var = select_inner ? iv : jv;
     store_proof->Bind(kept_var, Range(make_zero(kept_var.dtype()),
