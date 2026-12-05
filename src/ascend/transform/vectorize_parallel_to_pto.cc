@@ -542,11 +542,11 @@ private:
                          &out);
       }
       const char *names[] = {"vcadd", "vcmax", "vcmin"};
-      Map<String, ObjectRef> attrs{{"group", Integer(1)}};
+      Map<String, ObjectRef> attrs{{"group", Integer(batch)}};
       if (op->op == ReducerV2OpType::kSum && elem.is_float())
         attrs.Set("reassoc", Bool(true));
       result = EmitBind("reduced_one",
-                        Call(value.dtype().element_of(),
+                        Call(value.dtype().with_lanes(batch),
                              VmiOp(names[static_cast<int>(op->op)]),
                              {value, GetFullMask(lanes_)}, attrs),
                         &out);
@@ -582,7 +582,11 @@ private:
     PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
                         {BufferLoad(dst, indices), Integer(batch), Integer(2)});
     Array<PrimExpr> args{result, ptr, Integer(0)};
-    if (batch > 1) {
+    Map<String, ObjectRef> store_attrs;
+    if (batch > 1 && !op->plan_steps.empty()) {
+      store_attrs.Set("group", Integer(batch));
+      store_attrs.Set("stride", Integer(1));
+    } else if (batch > 1) {
       auto mask = EmitBind("output_mask",
                            Call(DataType::Bool(batch), VmiOp("create_mask"),
                                 {op->result->region.back()->extent - start},
@@ -590,7 +594,8 @@ private:
                            &out);
       args.push_back(mask);
     }
-    out.push_back(Evaluate(Call(DataType::Void(), VmiOp("vstore"), args)));
+    out.push_back(
+        Evaluate(Call(DataType::Void(), VmiOp("vstore"), args, store_attrs)));
     return For(q, Integer(0), acc->shape[0], ForKind::kSerial,
                SeqStmt::Flatten(out));
   }

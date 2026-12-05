@@ -41,6 +41,15 @@ int PtoVersionPrefix(const BufferRegion &region, arith::Analyzer *analyzer,
                      const Map<Var, int> &buffer_versions);
 } // namespace
 
+// Compact FP32 collective results can be published with a slot store.
+bool CanGroupPtoReducer(DataType dtype, int64_t lanes, int64_t width,
+                        int64_t outputs) {
+  if (dtype != DataType::Float(32) || width <= 1 || lanes % width != 0)
+    return false;
+  int64_t batch = lanes / width;
+  return (batch == 2 || batch == 4 || batch == 8) && outputs % batch == 0;
+}
+
 int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
                            const PtoReducerStates &states) {
   auto acc = op->accumulator->buffer;
@@ -55,7 +64,11 @@ int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
   bool full = op->plan_steps.size() == 2 &&
               op->plan_steps[0]->value == states.lanes &&
               op->plan_steps[1]->value == 1;
-  ICHECK(full || (!single && op->plan_steps.empty()))
+  bool grouped =
+      !single && op->plan_steps.size() == 2 && op->plan_steps[1]->value == 1 &&
+      CanGroupPtoReducer(acc->dtype, states.lanes, op->plan_steps[0]->value,
+                         *as_const_int(acc->shape[0]));
+  ICHECK(full || grouped || (!single && op->plan_steps.empty()))
       << "PTO scalar reducer supports only plan_steps=[VL,1]; multi-output "
          "reducers may also have an empty plan";
   ICHECK(IsSupportedPtoReducerDType(acc->dtype))
@@ -93,7 +106,8 @@ int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
     ICHECK(!seed.same_as(acc->data) && !seed.same_as(op->result->buffer->data))
         << "PTO reducer seed must be independent";
   }
-  return full ? 1 : states.lanes;
+  return op->plan_steps.empty() ? states.lanes
+                                : states.lanes / op->plan_steps[0]->value;
 }
 
 PtoReducerStates CollectReducerStates(const SBlock &vf,
@@ -191,6 +205,12 @@ Optional<PrimExpr> AnalyzeReducerAccess(const PtoReducerStates &states,
       << "PTO multi-output reducer update must project onto the output "
          "coordinate";
   int64_t batch = states.outputs_per_slot.at(buffer->data)->value;
+  if (mapping.fused) {
+    ICHECK(CanGroupPtoReducer(buffer->dtype, mapping.lanes,
+                              mapping.inner_extent, mapping.outer_extent) &&
+           batch == mapping.lanes / mapping.inner_extent);
+    return mapping.chunk_var;
+  }
   ICHECK_EQ(batch, mapping.select_inner ? 1 : mapping.lanes)
       << "PTO reducer update layout does not match finalize";
   return mapping.select_inner ? mapping.outer_var : mapping.chunk_var;

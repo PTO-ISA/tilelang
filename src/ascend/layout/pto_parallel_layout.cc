@@ -60,7 +60,10 @@ public:
       : storage_(storage), root_(root) {}
   bool IsMemory(const Buffer &b, const Array<PrimExpr> &indices) {
     if (b.scope() == "local.reducer") {
-      has_reducer = true;
+      auto projection = indices.size() == 1
+                            ? ResolveIndexAliases(indices[0], bind_env_)
+                            : Optional<PrimExpr>();
+      reducers.push_back({b, projection, conditional_});
       return false;
     }
     auto kind = storage_.Classify(b, root_);
@@ -87,7 +90,12 @@ public:
     Map<Var, PrimExpr> bind_env;
     Optional<Var> binding;
   };
-  bool has_reducer = false;
+  struct Contribution {
+    Buffer buffer;
+    Optional<PrimExpr> index;
+    bool conditional;
+  };
+  std::vector<Contribution> reducers;
   std::vector<Access> accesses;
   Array<PrimExpr> serial_bounds;
 
@@ -382,11 +390,23 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
     const bool select_inner = axes != ParallelAxes::kOuter;
     Candidate candidate;
     if (fused &&
-        (collector.has_reducer || M > std::numeric_limits<int32_t>::max() / N ||
-         M * N % lanes != 0)) {
+        (M > std::numeric_limits<int32_t>::max() / N || M * N % lanes != 0)) {
       candidate.rejection_reason =
           "fused layout requires complete supported chunks";
       return candidate;
+    }
+    if (fused) {
+      for (const auto &update : collector.reducers) {
+        if (update.conditional || !update.index ||
+            !analyzer->CanProveEqual(update.index.value(), iv) ||
+            update.buffer->shape.size() != 1 ||
+            !analyzer->CanProveEqual(update.buffer->shape[0], Integer(M)) ||
+            !CanGroupPtoReducer(update.buffer->dtype, lanes, N, M)) {
+          candidate.rejection_reason =
+              "unsupported grouped reducer projection or finalize";
+          return candidate;
+        }
+      }
     }
     const int64_t selected_extent = fused ? M * N : (select_inner ? N : M);
     const Var &selected_var = select_inner ? jv : iv;

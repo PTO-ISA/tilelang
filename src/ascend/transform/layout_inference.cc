@@ -1121,7 +1121,9 @@ private:
                  update.indices.size() == 1 &&
                  analyzer_.CanProveEqual(update.indices[0], mapping.outer_var))
               << "PTO multi-output reducer requires acc[g] in Parallel(G, S)";
-          const int64_t combine = mapping.select_inner ? mapping.lanes : 1;
+          const int64_t combine =
+              mapping.fused ? mapping.inner_extent
+                            : (mapping.select_inner ? mapping.lanes : 1);
           const int64_t batch = mapping.lanes / combine;
           auto g = InputPlaceholder(0);
           auto partial =

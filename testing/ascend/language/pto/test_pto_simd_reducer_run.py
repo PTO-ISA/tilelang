@@ -243,3 +243,21 @@ def test_multi_output_reducer(groups, width):
     out = torch.full((groups,), float("nan")).npu()
     kernel(src.flatten().npu(), out)
     torch.testing.assert_close(out.cpu(), 2 * (cpu.sum(1) + 7), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("groups,lanes", [(4, 128), (8, 128), (16, 64)])
+def test_grouped_reducer(groups, lanes):
+    from testing.ascend.language.pto.test_pto_simd_reducer import row_reducer
+
+    cpu = torch.arange(groups * 32, dtype=torch.float32).reshape(groups, 32) % 31
+    cpu[::2] -= 64
+    rows = torch.arange(1, groups, 2)
+    cpu[rows, (rows * 7) % 32] = 64 + rows.float()
+    kernel = tilelang.compile(row_reducer(groups, 32, lanes, op="max"), target="pto")
+    source = kernel.get_kernel_source()
+    batch = lanes // 32
+    assert any("pto.vmi.vcmax(" in line and f"group={batch}" in line for line in source.splitlines())
+    assert any("pto.vmi.vstore(" in line and f"group={batch}" in line and "stride=1" in line for line in source.splitlines())
+    out = torch.full((groups,), float("nan")).npu()
+    kernel(cpu.flatten().npu(), out)
+    torch.testing.assert_close(out.cpu(), 2 * cpu.amax(1).clamp_min(7), rtol=0, atol=0)

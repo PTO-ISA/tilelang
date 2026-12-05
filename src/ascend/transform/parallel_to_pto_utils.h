@@ -48,6 +48,10 @@ using ffi::Optional;
 
 namespace pto {
 
+// Whether one fused chunk can publish all FP32 group results with a slot store.
+bool CanGroupPtoReducer(DataType dtype, int64_t lanes, int64_t width,
+                        int64_t outputs);
+
 /*! Scope the analyzer to a For body, including symbolic min and extent. */
 class ScopedPtoLoopBounds {
 public:

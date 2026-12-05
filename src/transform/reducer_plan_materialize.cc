@@ -729,10 +729,13 @@ public:
             << "Unsupported PTO reducer accumulator dtype "
             << epoch.buffer->dtype;
         auto steps = partial.value()->CombineSteps();
-        ICHECK((!single && steps.empty()) ||
-               (steps.size() == 1 && steps[0].first == epoch.thread_extent &&
-                steps[0].second == 1))
-            << "PTO reducer requires one full-VL reduction plan";
+        // The PTO verifier checks the collective supported by the selected
+        // multi-output layout. Pass its combine steps through to finalize.
+        if (single) {
+          ICHECK(steps.size() == 1 && steps[0].first == epoch.thread_extent &&
+                 steps[0].second == 1)
+              << "PTO scalar reducer requires one full-VL reduction plan";
+        }
         PtoReducerPlan plan;
         plan.old_buffer = epoch.buffer;
         plan.accumulator = decl_buffer(epoch.buffer->shape, epoch.buffer->dtype,
