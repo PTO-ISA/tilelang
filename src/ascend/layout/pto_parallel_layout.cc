@@ -59,6 +59,13 @@ public:
   PtoAccessCollector(const pto::ParallelStorageQuery &storage, const For &root)
       : storage_(storage), root_(root) {}
   bool IsMemory(const Buffer &b, const Array<PrimExpr> &indices) {
+    if (b.scope() == "local.reducer") {
+      auto projection = indices.size() == 1
+                            ? ResolveIndexAliases(indices[0], bind_env_)
+                            : Optional<PrimExpr>();
+      reducers.push_back({b, projection, conditional_});
+      return false;
+    }
     auto kind = storage_.Classify(b, root_);
     if (kind == pto::StorageClass::kPrivate ||
         kind == pto::StorageClass::kExternal) {
@@ -72,6 +79,7 @@ public:
     Buffer buffer;
     Array<PrimExpr> indices;
     bool is_write;
+    bool conditional;
     /*! The definition environment at this access's program point
      * (binds in scope, mirrors the consumers' lexical rules). */
     Map<Var, PrimExpr> bind_env;
@@ -82,13 +90,52 @@ public:
     Map<Var, PrimExpr> bind_env;
     Optional<Var> binding;
   };
+  struct Contribution {
+    Buffer buffer;
+    Optional<PrimExpr> index;
+    bool conditional;
+  };
+  std::vector<Contribution> reducers;
   std::vector<Access> accesses;
+  Array<PrimExpr> serial_bounds;
+
+  void VisitStmt_(const ForNode *op) final {
+    if (op->kind == ForKind::kSerial) {
+      serial_bounds.push_back(op->min);
+      serial_bounds.push_back(op->extent);
+      if (op->step)
+        serial_bounds.push_back(op->step.value());
+    }
+    auto saved = bind_env_;
+    StmtExprVisitor::VisitStmt_(op);
+    bind_env_ = std::move(saved);
+  }
+
+  void VisitStmt_(const IfThenElseNode *op) final {
+    const bool saved = conditional_;
+    auto env = bind_env_;
+    conditional_ = true;
+    VisitExpr(op->condition);
+    VisitStmt(op->then_case);
+    bind_env_ = env;
+    if (op->else_case)
+      VisitStmt(op->else_case.value());
+    bind_env_ = std::move(env);
+    conditional_ = saved;
+  }
+
+  void VisitExpr_(const SelectNode *op) final {
+    const bool saved = conditional_;
+    conditional_ = true;
+    StmtExprVisitor::VisitExpr_(op);
+    conditional_ = saved;
+  }
   std::vector<ValueOperation> value_operations;
 
   void VisitStmt_(const BufferStoreNode *op) final {
     if (IsMemory(op->buffer, op->indices)) {
-      accesses.push_back(
-          {op->buffer, op->indices, /*is_write=*/true, bind_env_});
+      accesses.push_back({op->buffer, op->indices, /*is_write=*/true,
+                          conditional_ || op->predicate.defined(), bind_env_});
       VisitAddressMetadata(op->buffer, op->indices);
     }
     CollectValueOperations_(op->value);
@@ -96,8 +143,8 @@ public:
   }
   void VisitExpr_(const BufferLoadNode *op) final {
     if (IsMemory(op->buffer, op->indices)) {
-      accesses.push_back(
-          {op->buffer, op->indices, /*is_write=*/false, bind_env_});
+      accesses.push_back({op->buffer, op->indices, /*is_write=*/false,
+                          conditional_ || op->predicate.defined(), bind_env_});
       VisitAddressMetadata(op->buffer, op->indices);
     }
     tirx::StmtExprVisitor::VisitExpr_(op);
@@ -171,6 +218,7 @@ private:
     }
   }
 
+  bool conditional_ = false;
   Map<Var, PrimExpr> bind_env_;
   const pto::ParallelStorageQuery &storage_;
   For root_;
@@ -238,9 +286,9 @@ void CheckContinuousStore(const MemoryAccess &access, const Var &loop_var,
     throw PtoAnalysisError("continuous store start is not provably "
                            "32-byte aligned");
   }
-  PrimExpr lane_zero = SubstituteVar(mapping.index_expr, mapping.lane_var.get(),
-                                     make_zero(mapping.lane_var.dtype()));
-  PrimExpr start = SubstituteVar(*offset, loop_var.get(), lane_zero);
+  PrimExpr start =
+      SubstituteVar(mapping.MapCoordinates(*offset), mapping.lane_var.get(),
+                    make_zero(mapping.lane_var.dtype()));
   const DataType wide = DataType::Int(64);
   PrimExpr bit_offset = cast(wide, start) * bits;
 
@@ -303,13 +351,15 @@ std::pair<int64_t, int64_t> CheckedPaddingForInference(int64_t extent,
   }
 }
 
-bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
-                              int64_t M, int64_t N, int64_t lanes,
-                              const std::vector<Buffer> &active_allocations,
-                              const Map<Var, int> &buffer_versions,
-                              arith::Analyzer *analyzer,
-                              const pto::ParallelStorageQuery &storage,
-                              const ReducerLayoutValues &values) {
+enum class ParallelAxes { kInner, kOuter, kFused };
+
+ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
+                                int64_t M, int64_t N, int64_t lanes,
+                                const std::vector<Buffer> &active_allocations,
+                                const Map<Var, int> &buffer_versions,
+                                arith::Analyzer *analyzer,
+                                const pto::ParallelStorageQuery &storage,
+                                const ReducerLayoutValues &values) {
   PtoAccessCollector collector(storage, root);
   collector(root->body);
 
@@ -320,7 +370,7 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
 
   PtoInverseMapping common_mapping;
   SetPtoIndexStorage(&common_mapping, storage.PrivateAllocations(root),
-                     values.results);
+                     values.results, active_allocations, buffer_versions);
   for (const auto &[var, info] : values.aliases)
     if (info.IsVmi())
       common_mapping.vmi_registers.insert(var.get());
@@ -337,11 +387,32 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
     int64_t indexed_stores = 0;
     std::string rejection_reason;
   };
-  auto analyze_candidate = [&](bool select_inner) {
+  auto analyze_candidate = [&](ParallelAxes axes) {
+    const bool fused = axes == ParallelAxes::kFused;
+    const bool select_inner = axes != ParallelAxes::kOuter;
     Candidate candidate;
-    const int64_t selected_extent = select_inner ? N : M;
+    if (fused &&
+        (M > std::numeric_limits<int32_t>::max() / N || M * N % lanes != 0)) {
+      candidate.rejection_reason =
+          "fused layout requires complete supported chunks";
+      return candidate;
+    }
+    if (fused) {
+      for (const auto &update : collector.reducers) {
+        if (update.conditional || !update.index ||
+            !analyzer->CanProveEqual(update.index.value(), iv) ||
+            update.buffer->shape.size() != 1 ||
+            !analyzer->CanProveEqual(update.buffer->shape[0], Integer(M)) ||
+            !CanGroupPtoReducer(update.buffer->dtype, lanes, N, M)) {
+          candidate.rejection_reason =
+              "unsupported grouped reducer projection or finalize";
+          return candidate;
+        }
+      }
+    }
+    const int64_t selected_extent = fused ? M * N : (select_inner ? N : M);
     const Var &selected_var = select_inner ? jv : iv;
-    const int64_t kept_extent = select_inner ? M : N;
+    const int64_t kept_extent = fused ? 1 : (select_inner ? M : N);
     const int64_t padded =
         CheckedPaddingForInference(selected_extent, lanes).second;
     candidate.chunk_count = padded / lanes;
@@ -363,17 +434,37 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
     mapping.tail_lanes = selected_extent % lanes;
     mapping.index_expr = inverse;
     mapping.select_inner = select_inner;
+    mapping.fused = fused;
+    if (fused) {
+      mapping.coordinates.Set(iv, floordiv(inverse, IntImm(dtype, N)));
+      mapping.coordinates.Set(jv, floormod(inverse, IntImm(dtype, N)));
+    } else {
+      mapping.coordinates.Set(selected_var, inverse);
+    }
+    for (const PrimExpr &bound : collector.serial_bounds) {
+      if (UsesVar(bound, [&](const VarNode *var) {
+            return mapping.coordinates.count(GetRef<Var>(var));
+          })) {
+        candidate.rejection_reason =
+            "serial bound uses a vectorized coordinate";
+        return candidate;
+      }
+    }
+    candidate.chunk_count *= kept_extent;
     auto store_proof = analyzer->Clone();
-    const Var &kept_var = select_inner ? iv : jv;
-    store_proof->Bind(kept_var, Range(make_zero(kept_var.dtype()),
-                                      IntImm(kept_var.dtype(), kept_extent)));
-    store_proof->Bind(
-        q, Range(make_zero(dtype), IntImm(dtype, mapping.chunk_count)));
+    mapping.BindDomain(store_proof.get());
     for (const auto &access : collector.accesses) {
       try {
         MemoryAccess analysis =
             AnalyzeBufferAccess(access.buffer, access.indices, access.is_write,
                                 selected_var, mapping, access.bind_env);
+        if (access.conditional &&
+            (analysis.RequiresIndexedInstruction() ||
+             analysis.pattern == AccessPattern::kGroupedRead)) {
+          candidate.rejection_reason =
+              "conditional gather/scatter is not yet supported";
+          return candidate;
+        }
         if (analysis.RequiresIndexedInstruction()) {
           // A view may be legal for scalar/continuous access but not for an
           // indexed instruction, e.g. when it reinterprets the owner's dtype.
@@ -426,26 +517,28 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
     return candidate;
   };
 
-  Candidate inner = analyze_candidate(true);
-  Candidate outer = analyze_candidate(false);
-  if (inner.rejection_reason.empty() && outer.rejection_reason.empty()) {
-    const auto inner_cost = std::make_tuple(
-        M * inner.chunk_count, inner.indexed_loads + inner.indexed_stores,
-        inner.indexed_stores);
-    const auto outer_cost = std::make_tuple(
-        N * outer.chunk_count, outer.indexed_loads + outer.indexed_stores,
-        outer.indexed_stores);
-    if (inner_cost != outer_cost) {
-      return inner_cost < outer_cost;
-    }
-    return N != 1 || M == 1;
+  Candidate inner = analyze_candidate(ParallelAxes::kInner);
+  Candidate outer = analyze_candidate(ParallelAxes::kOuter);
+  Candidate fused = analyze_candidate(ParallelAxes::kFused);
+  auto cost = [](const Candidate &candidate) {
+    return std::make_tuple(candidate.chunk_count,
+                           candidate.indexed_loads + candidate.indexed_stores,
+                           candidate.indexed_stores);
+  };
+  ParallelAxes selected = ParallelAxes::kInner;
+  const Candidate *best = &inner;
+  if (!inner.rejection_reason.empty() ||
+      (outer.rejection_reason.empty() &&
+       (cost(outer) < cost(inner) ||
+        (cost(outer) == cost(inner) && N == 1 && M != 1)))) {
+    best = &outer;
+    selected = ParallelAxes::kOuter;
   }
-  if (inner.rejection_reason.empty()) {
-    return true;
-  }
-  if (outer.rejection_reason.empty()) {
-    return false;
-  }
+  if (fused.rejection_reason.empty() &&
+      (!best->rejection_reason.empty() || cost(fused) < cost(*best)))
+    return ParallelAxes::kFused;
+  if (best->rejection_reason.empty())
+    return selected;
   std::ostringstream oss;
   oss << "[PTO layout inference] the 2D unit has no vectorizable dimension (M="
       << M << ", N=" << N << ", L=" << lanes << "): inner (j) -> "
@@ -539,12 +632,16 @@ Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds,
     const int64_t N = extents[1];
     const Var &i_var = loop_vars[0]->var;
     const Var &j_var = loop_vars[1]->var;
-    const bool select_inner = ShouldVectorizeInnerAxis(
-        root, i_var, j_var, M, N, lanes, active_allocations, buffer_versions,
-        analyzer, storage, values);
+    const ParallelAxes axes =
+        ChooseParallelAxes(root, i_var, j_var, M, N, lanes, active_allocations,
+                           buffer_versions, analyzer, storage, values);
+    const bool select_inner = axes != ParallelAxes::kOuter;
     const int64_t sel_extent = select_inner ? N : M;
     // Shared checked padding for the selected dimension.
-    const auto [pad, P_sel] = CheckedPaddingForInference(sel_extent, lanes);
+    const auto [pad, P_sel] =
+        axes == ParallelAxes::kFused
+            ? std::make_pair(int64_t{0}, N)
+            : CheckedPaddingForInference(sel_extent, lanes);
     frag_vars = loop_vars;
     if (pad != 0) {
       frag_vars.Set(select_inner ? 1 : 0,

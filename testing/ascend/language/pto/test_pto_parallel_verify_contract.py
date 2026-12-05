@@ -550,3 +550,79 @@ def test_verify_fp8_sub_rejected():
 def test_verify_fp8_div_rejected():
     with pytest.raises(Exception, match=r"FP8 arithmetic is not supported"):
         _lower(_binary_kernel(128, 128, "float8_e5m2", "div"), target="pto")
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("bind_index", [False, True])
+def test_fused_inverse_proves_contiguous_conditional_access(bind_index):
+    # Conditional stores require a continuous destination. Both source
+    # coordinates must be substituted to prove g * 32 + j == q * 128 + lane.
+    @T.prim_func
+    def main(A: T.Tensor((256,), "int32"), B: T.Tensor((256,), "int32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((256,), "int32")
+            b = T.alloc_shared((256,), "int32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=128):
+                for g, j in T.Parallel(8, 32):
+                    if bind_index:
+                        index = T.bind(g * 32 + j)
+                        if a[index] > 0:
+                            b[index] = a[index]
+                    else:
+                        if a[g * 32 + j] > 0:
+                            b[g * 32 + j] = a[g * 32 + j]
+            T.copy(b, B)
+
+    mod, _ = _lower_capture(main)
+    layout = Fragment([8, 32], forward_fn=lambda g, j: ((g * 32 + j) % 128, (g * 32 + j) // 128))
+    _run_verify_directly(_rewrite_pto_layout_attr(mod, lambda _: layout))
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("unsafe_outer", [False, True])
+def test_fused_index_narrowing_uses_source_coordinate_ranges(unsafe_outer):
+    @T.prim_func
+    def main(A: T.Tensor((256,), "float16"), B: T.Tensor((256,), "float16")):
+        with T.Kernel(1):
+            a = T.alloc_shared((256,), "float16")
+            b = T.alloc_shared((256,), "float16")
+            T.copy(A, a)
+            with T.SimdVF(lanes=128):
+                for g, j in T.Parallel(8, 32):
+                    if unsafe_outer:
+                        b[g * 32 + j] = a[T.int16(32764 + g) & T.int16(7)]
+                    else:
+                        b[g * 32 + j] = a[T.int16(32730 + j) & T.int16(7)]
+            T.copy(b, B)
+
+    mod, error = _lower_capture(main, expect_error=True)
+    assert mod is not None, str(error)
+    layout = Fragment([8, 32], forward_fn=lambda g, j: ((g * 32 + j) % 128, (g * 32 + j) // 128))
+    mod = _rewrite_pto_layout_attr(mod, lambda _: layout)
+    if unsafe_outer:
+        with pytest.raises(Exception, match="int32-to-int16 cast fits"):
+            _run_verify_directly(mod)
+    else:
+        _run_verify_directly(mod)
+
+
+@pytest.mark.pto
+def test_fused_pure_bind_preserves_uniform_saved_load():
+    @T.prim_func
+    def main(A: T.Tensor((256,), "int32"), B: T.Tensor((256,), "int32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((256,), "int32")
+            b = T.alloc_shared((256,), "int32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=128):
+                for g, j in T.Parallel(8, 32):
+                    flat = T.bind(g * 32 + j)
+                    base = T.bind(a[flat - (g * 32 + j)])
+                    if a[flat] > 0:
+                        b[flat] = a[flat + base]
+            T.copy(b, B)
+
+    mod, _ = _lower_capture(main, expect_error=True)
+    layout = Fragment([8, 32], forward_fn=lambda g, j: ((g * 32 + j) % 128, (g * 32 + j) // 128))
+    _run_verify_directly(_rewrite_pto_layout_attr(mod, lambda _: layout))

@@ -30,12 +30,13 @@ def _is_numeric_element(dtype) -> bool:
 
 
 def alloc_local(shape, vreg_type):
-    """Allocate a statically indexed array of VMI vector registers.
+    """Allocate a statically sized array of VMI vector registers.
 
     ``vreg_type`` is a numeric vector dtype produced by :func:`vreg`; bool/mask
-    and handle element types are rejected.  The resulting buffer may only be
-    indexed by compile-time values, such as induction variables from
-    ``T.unroll(..., explicit=True)`` on the PTO backend.
+    and handle element types are rejected. A scalar integer subscript selects one
+    vector. The subscript must become constant when statically bounded loops
+    are unrolled. Selecting a slot using a kernel parameter or a loaded value
+    is unsupported.
 
     This API is valid only inside a ``T.SimdVF()`` scope: VMI allocations are
     SIMD vector registers, and ordinary ``T.alloc_local`` remains available

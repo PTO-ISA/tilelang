@@ -163,6 +163,9 @@ private:
         Call call = GetRef<Call>(call_node);
         if (pto_analysis::IsPtoDirectReduce(call) ||
             pto_analysis::IsPtoFill(call)) {
+          if (pto_analysis::IsPtoFill(call))
+            CheckScope(NormalizeToBufferRegion(call->args[0])->buffer,
+                       /*is_write=*/true);
           // Only this root call is a supported statement. Its arguments and
           // annotations must still reject any nested direct tile operations.
           StmtExprVisitor::VisitExpr_(call_node);
@@ -531,6 +534,10 @@ private:
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, bind_env_);
+        if (access.pattern == pto_analysis::AccessPattern::kGroupedRead) {
+          FailAccess(buffer, indices, is_write,
+                     "grouped read inside conditional");
+        }
         if (access.RequiresIndexedInstruction()) {
           FailAccess(buffer, indices, is_write,
                      pto_analysis::AccessPatternToString(access.pattern) +
@@ -672,7 +679,8 @@ private:
               // The lane variable disappears with the conversion, and a var
               // bound inside the unit is re-bound by Vectorize; either way a
               // copied bound would dangle.
-              if (v == loop_var_.get() || bind_env_.count(GetRef<Var>(v))) {
+              if (mapping_.coordinates.count(GetRef<Var>(v)) ||
+                  bind_env_.count(GetRef<Var>(v))) {
                 uses_local_var = true;
               }
             }
@@ -952,7 +960,7 @@ private:
           // metadata remap, so a direct metadata reference stays legal.
           return;
         }
-        if (v == parent_->loop_var_.get()) {
+        if (parent_->mapping_.coordinates.count(GetRef<Var>(v))) {
           if (metadata_) {
             parent_->parent_->Fail(
                 "expression",
@@ -1406,7 +1414,8 @@ private:
         CheckDefinedVars(predicate.value());
       }
       if (pto::AnalyzeReducerAccess(parent_->reducers_, buffer, indices,
-                                    parent_->storage_, &analyzer_, bind_env_)
+                                    parent_->storage_, mapping_, &analyzer_,
+                                    bind_env_)
               .defined())
         return;
       if (parent_->reducers_.storage_values.count(buffer->data)) {
@@ -1704,7 +1713,8 @@ private:
 
     auto saved_reducers = reducers_;
     auto saved_values = region_values_;
-    reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), storage_);
+    reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), storage_,
+                                          buffer_versions_);
     region_values_.clear();
     // Region-level checks across the whole converting region.
     RegionVisitor region_visitor(this, saved);
@@ -1839,7 +1849,8 @@ private:
       }
     }();
     pto::SetPtoIndexStorage(&mapping, storage_.PrivateAllocations(unit),
-                            reducers_.storage_values);
+                            reducers_.storage_values, active_allocations_,
+                            buffer_versions_);
     for (const auto &[var, info] : region_values_)
       if (info.IsVmi())
         mapping.vmi_registers.insert(var.get());
@@ -2380,7 +2391,20 @@ private:
           }
         } else if (pto_analysis::IsPtoFill(call)) {
           try {
-            pto_analysis::CheckPtoFill(call, analyzer_, buffer_versions_);
+            auto region = NormalizeToBufferRegion(call->args[0]);
+            const Buffer &dst = region->buffer;
+            if (dst.scope() == "local") {
+              if (!reducers_.accumulators.count(dst->data))
+                storage_.CheckStorageV1(dst);
+              ICHECK(region->region.size() == 1 &&
+                     is_zero(region->region[0]->min) &&
+                     analyzer_->CanProveEqual(region->region[0]->extent,
+                                              dst->shape[0]) &&
+                     call->args[1].dtype().is_scalar())
+                  << "local Fill requires a full region and scalar value";
+            } else {
+              pto_analysis::CheckPtoFill(call, analyzer_, buffer_versions_);
+            }
           } catch (const pto_analysis::PtoAnalysisError &error) {
             Fail("fill/clear", error.what());
           }

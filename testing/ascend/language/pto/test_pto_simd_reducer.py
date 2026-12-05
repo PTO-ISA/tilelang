@@ -746,3 +746,83 @@ def test_finalize_regions_checked(monkeypatch, damage, match):
     changed = tvm.IRModule({g: f.with_body(ir_transform(f.body, None, rewrite)) for g, f in mod.functions.items()})
     with pytest.raises(Exception, match=match):
         ascend.VerifyParallelToPTO()(changed)
+
+
+def row_reducer(groups, width, lanes=128, op="sum", seed=7):
+    # Transpose the source for the outer-axis case so loads are contiguous.
+    outer = groups >= lanes
+    size = groups * width
+
+    @T.prim_func
+    def main(A: T.Tensor((size,), "float32"), Out: T.Tensor((groups,), "float32")):
+        with T.Kernel(1):
+            src = T.alloc_shared((size,), "float32")
+            result = T.alloc_shared((groups,), "float32")
+            out = T.alloc_shared((groups,), "float32")
+            T.copy(A, src)
+            with T.SimdVF(lanes=lanes):
+                acc = T.alloc_reducer((groups,), "float32", op=op)
+                T.reducer_init(acc, T.float32(seed))
+                for g, j in T.Parallel(groups, width):
+                    T.reducer_update(acc[g], src[j * groups + g if outer else g * width + j])
+                T.finalize_reducer(acc, result)
+                for g in T.Parallel(groups):
+                    out[g] = result[g] * T.float32(2)
+            T.copy(out, Out)
+
+    return main
+
+
+def test_grouped_reducer_falls_back_for_unsupported_batch():
+    # Sixteen outputs fit one full chunk, but no 16-slot store is available.
+    source = _lower(row_reducer(16, 8, op="max")).kernel_source
+    # One output per active lane on the outer-axis fallback.
+    assert "pto.vmi.create_mask(16, size=128)" in source
+    assert "pto.vmi.vcmax" not in source and "group=16" not in source
+
+
+def per_token_quant(groups, flat, tokens=3, per_token_seed=False):
+    width = 32
+    hidden = groups * width
+
+    @T.prim_func
+    def main(
+        X: T.Tensor((tokens, hidden), "bfloat16"),
+        Q: T.Tensor((tokens, hidden), "float8_e4m3fn"),
+        Scale: T.Tensor((tokens, groups), "float32"),
+    ):
+        with T.Kernel(1):
+            x = T.alloc_shared((hidden,), "bfloat16")
+            q = T.alloc_shared((hidden,), "float8_e4m3fn")
+            sf = T.alloc_shared((groups,), "float32")
+            for token in T.serial(tokens):
+                T.copy(X[token, :], x)
+                if per_token_seed:
+                    T.copy(Scale[token, :], sf)
+                with T.SimdVF(lanes=128):
+                    acc = T.alloc_reducer((groups,), "float32", op="max")
+                    amax = T.alloc_shared((groups,), "float32")
+                    inv = T.alloc_shared((groups,), "float32")
+                    if per_token_seed:
+                        T.reducer_init(acc, sf[0])
+                    else:
+                        T.reducer_init(acc, T.float32(1e-4))
+                    for g, j in T.Parallel(groups, width):
+                        val = T.Cast("float32", x[g * width + j])
+                        T.reducer_update(acc[g], T.abs(val))
+                    T.finalize_reducer(acc, amax)
+                    for g in T.Parallel(groups):
+                        value = amax[g]
+                        inv[g] = T.float32(448) / value
+                        sf[g] = value / T.float32(448)
+                    if flat:
+                        for i in T.Parallel(hidden):
+                            q[i] = T.Cast("float8_e4m3fn", T.Cast("float32", x[i]) * inv[i // width])
+                    else:
+                        for g, j in T.Parallel(groups, width):
+                            i = g * width + j
+                            q[i] = T.Cast("float8_e4m3fn", T.Cast("float32", x[i]) * inv[g])
+                T.copy(q, Q[token, :])
+                T.copy(sf, Scale[token, :])
+
+    return main

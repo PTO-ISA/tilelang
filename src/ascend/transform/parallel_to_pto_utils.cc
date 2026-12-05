@@ -14,6 +14,7 @@
 
 #include "../../layout/utils.h"
 #include "../../op/utils.h"
+#include "../layout/pto_index_analysis.h"
 #include "span_utils.h"
 
 #include <cstring>
@@ -35,6 +36,20 @@ using ffi::Array;
 using ffi::GetRef;
 using ffi::Map;
 
+namespace {
+int PtoVersionPrefix(const BufferRegion &region, arith::Analyzer *analyzer,
+                     const Map<Var, int> &buffer_versions);
+} // namespace
+
+// Compact FP32 collective results can be published with a slot store.
+bool CanGroupPtoReducer(DataType dtype, int64_t lanes, int64_t width,
+                        int64_t outputs) {
+  if (dtype != DataType::Float(32) || width <= 1 || lanes % width != 0)
+    return false;
+  int64_t batch = lanes / width;
+  return (batch == 2 || batch == 4 || batch == 8) && outputs % batch == 0;
+}
+
 int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
                            const PtoReducerStates &states) {
   auto acc = op->accumulator->buffer;
@@ -42,38 +57,64 @@ int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
       << "PTO finalize accumulator missing from tl.pto.reducer_states";
   ICHECK(states.lanes == 64 || states.lanes == 128 || states.lanes == 256)
       << "PTO reducer requires VL 64/128/256";
-  ICHECK(op->plan_steps.size() == 2 &&
-         op->plan_steps[0]->value == states.lanes &&
-         op->plan_steps[1]->value == 1)
-      << "PTO reducer supports only plan_steps=[VL,1]";
+  ICHECK(acc.scope() == "local" && acc->shape.size() == 1 &&
+         acc->shape[0].as<IntImmNode>() &&
+         acc->shape[0].as<IntImmNode>()->value > 0);
+  bool single = is_one(acc->shape[0]);
+  bool full = op->plan_steps.size() == 2 &&
+              op->plan_steps[0]->value == states.lanes &&
+              op->plan_steps[1]->value == 1;
+  bool grouped =
+      !single && op->plan_steps.size() == 2 && op->plan_steps[1]->value == 1 &&
+      CanGroupPtoReducer(acc->dtype, states.lanes, op->plan_steps[0]->value,
+                         *as_const_int(acc->shape[0]));
+  ICHECK(full || grouped || (!single && op->plan_steps.empty()))
+      << "PTO scalar reducer supports only plan_steps=[VL,1]; multi-output "
+         "reducers may also have an empty plan";
   ICHECK(IsSupportedPtoReducerDType(acc->dtype))
       << "Unsupported PTO reducer accumulator dtype " << acc->dtype;
-  auto check = [&](const BufferRegion &region) {
-    auto b = region->buffer;
-    ICHECK(b.scope() == "local")
-        << "PTO reducer requires ordinary local storage";
-    ICHECK(b->shape.size() == 1 && is_one(b->shape[0]) &&
-           region->region.size() == 1 && is_zero(region->region[0]->min) &&
-           is_one(region->region[0]->extent))
-        << "PTO reducer requires a single local slot region";
+  auto check = [&](const BufferRegion &region, PrimExpr extent) {
+    const Buffer &b = region->buffer;
+    arith::Analyzer analyzer;
+    int axis = b.scope() == "local" ? 0
+                                    : PtoVersionPrefix(region, &analyzer,
+                                                       states.buffer_versions);
+    ICHECK(b->shape.size() == size_t(axis + 1) &&
+           region->region.size() == b->shape.size() &&
+           is_zero(region->region[axis]->min) &&
+           analyzer.CanProveEqual(b->shape[axis], extent) &&
+           analyzer.CanProveEqual(region->region[axis]->extent, extent) &&
+           b->axis_separators.empty() && is_zero(b->elem_offset) &&
+           (b->strides.empty() ||
+            (b->strides.size() == b->shape.size() && is_one(b->strides[axis]))))
+        << "PTO reducer requires a full compact region (single local slot for "
+           "scalar results)";
     ICHECK_EQ(b->dtype, acc->dtype) << "PTO reducer dtype mismatch";
   };
-  check(op->accumulator);
-  check(op->result);
+  const Buffer &result = op->result->buffer;
+  ICHECK((single && result.scope() == "local") || result.scope() == "shared" ||
+         result.scope() == "shared.dyn")
+      << "PTO multi-output reducer requires a UB destination";
+  check(op->accumulator, acc->shape[0]);
+  check(op->result, acc->shape[0]);
   ICHECK(!acc->data.same_as(op->result->buffer->data))
       << "PTO reducer result must be independent";
   if (op->seed.defined()) {
-    check(op->seed.value());
+    ICHECK(op->seed.value()->buffer.scope() == "local");
+    check(op->seed.value(), Integer(1));
     auto seed = op->seed.value()->buffer->data;
     ICHECK(!seed.same_as(acc->data) && !seed.same_as(op->result->buffer->data))
         << "PTO reducer seed must be independent";
   }
-  return 1;
+  return op->plan_steps.empty() ? states.lanes
+                                : states.lanes / op->plan_steps[0]->value;
 }
 
 PtoReducerStates CollectReducerStates(const SBlock &vf,
-                                      const ParallelStorageQuery &storage) {
+                                      const ParallelStorageQuery &storage,
+                                      const Map<Var, int> &versions) {
   PtoReducerStates states;
+  states.buffer_versions = versions;
   if (auto lanes = vf->annotations.Get("tl.simdvf_lanes"))
     states.lanes = Downcast<IntImm>(lanes.value())->value;
   if (auto metadata = vf->annotations.Get(attr::kPtoReducerStates)) {
@@ -89,13 +130,13 @@ PtoReducerStates CollectReducerStates(const SBlock &vf,
         owned |= a->data.same_as(data);
       ICHECK(owned) << "PTO reducer metadata allocation must belong to its VF";
       ICHECK(!states.accumulators.count(data)) << "duplicate PTO reducer state";
-      storage.CheckStorageV1(b);
+      ICHECK(b.scope() == "local" && b->dtype.is_scalar() &&
+             b->shape.size() == 1);
       states.accumulators.Set(data, b);
       states.storage_values[data] = ValueInfo::Vmi(states.lanes);
     }
   }
   auto check_owned = [&](const Buffer &buffer) {
-    storage.CheckStorageV1(buffer);
     const auto &allocation = storage.Allocation(buffer->data);
     bool owned = false;
     for (const auto &b : vf->alloc_buffers)
@@ -115,9 +156,21 @@ PtoReducerStates CollectReducerStates(const SBlock &vf,
         auto op =
             Downcast<PtoFinalizeReducerOp>(ParseOperator(GetRef<Call>(call)));
         int64_t lanes = AnalyzePtoFinalize(op, states);
-        states.storage_values[op->result->buffer->data] = ValueInfo::Vmi(lanes);
+        states.outputs_per_slot.Set(op->accumulator->buffer->data,
+                                    Integer(lanes));
+        if (op->result->buffer.scope() == "local") {
+          states.storage_values[op->result->buffer->data] =
+              ValueInfo::Vmi(lanes);
+          check_owned(op->result->buffer);
+        } else {
+          const Buffer &dst = op->result->buffer;
+          const Buffer &allocation = storage.Allocation(dst->data);
+          ICHECK(allocation->dtype == dst->dtype &&
+                 allocation.scope() == dst.scope() &&
+                 ffi::StructuralEqual()(allocation->shape, dst->shape))
+              << "PTO result allocation mismatch";
+        }
         check_owned(op->accumulator->buffer);
-        check_owned(op->result->buffer);
         if (op->seed.defined())
           check_owned(op->seed.value()->buffer);
         states.finalizes.push_back(op);
@@ -127,19 +180,40 @@ PtoReducerStates CollectReducerStates(const SBlock &vf,
   return states;
 }
 
-Optional<Buffer> AnalyzeReducerAccess(const PtoReducerStates &states,
-                                      const Buffer &buffer,
-                                      const Array<PrimExpr> &indices,
-                                      const ParallelStorageQuery &storage,
-                                      arith::Analyzer *analyzer,
-                                      const Map<Var, PrimExpr> &bind_env) {
+Optional<PrimExpr> AnalyzeReducerAccess(const PtoReducerStates &states,
+                                        const Buffer &buffer,
+                                        const Array<PrimExpr> &indices,
+                                        const ParallelStorageQuery &storage,
+                                        const PtoInverseMapping &mapping,
+                                        arith::Analyzer *analyzer,
+                                        const Map<Var, PrimExpr> &bind_env) {
   auto found = states.accumulators.Get(buffer->data);
   if (!found.has_value())
     return std::nullopt;
-  storage.CheckStorageV1(buffer);
-  auto slot = storage.ResolveSlot(buffer, indices, analyzer, bind_env);
-  ICHECK_EQ(slot.slot, 0) << "PTO reducer slot must be zero";
-  return found.value();
+  if (is_one(found.value()->shape[0])) {
+    storage.ResolveSlot(buffer, indices, analyzer, bind_env);
+    return Integer(0);
+  }
+  ICHECK(buffer.same_as(found.value()) ||
+         ffi::StructuralEqual()(buffer, found.value()))
+      << "PTO reducer access does not match its allocation";
+  ICHECK(
+      mapping.is_2d && indices.size() == 1 &&
+      analyzer->CanProveEqual(buffer->shape[0], Integer(mapping.outer_extent)));
+  auto output = ResolveIndexAliases(indices[0], bind_env);
+  ICHECK(output && analyzer->CanProveEqual(output.value(), mapping.outer_var))
+      << "PTO multi-output reducer update must project onto the output "
+         "coordinate";
+  int64_t batch = states.outputs_per_slot.at(buffer->data)->value;
+  if (mapping.fused) {
+    ICHECK(CanGroupPtoReducer(buffer->dtype, mapping.lanes,
+                              mapping.inner_extent, mapping.outer_extent) &&
+           batch == mapping.lanes / mapping.inner_extent);
+    return mapping.chunk_var;
+  }
+  ICHECK_EQ(batch, mapping.select_inner ? 1 : mapping.lanes)
+      << "PTO reducer update layout does not match finalize";
+  return mapping.select_inner ? mapping.outer_var : mapping.chunk_var;
 }
 
 ScopedPtoLoopBounds::ScopedPtoLoopBounds(arith::Analyzer *&analyzer,
@@ -542,6 +616,8 @@ std::string AccessPatternToString(AccessPattern pattern) {
     return "continuous";
   case AccessPattern::kLaneUniform:
     return "lane-uniform";
+  case AccessPattern::kGroupedRead:
+    return "grouped read";
   case AccessPattern::kIndexed:
     return "indexed";
   default:
@@ -594,6 +670,22 @@ const char *VectorUnaryVmiOpName(const std::string &tirx_op_name) {
     }
   }
   return nullptr;
+}
+
+PrimExpr PtoInverseMapping::MapCoordinates(const PrimExpr &expr) const {
+  return Substitute(expr, coordinates);
+}
+
+void PtoInverseMapping::BindDomain(arith::Analyzer *analyzer) const {
+  auto bind = [&](const Var &var, int64_t extent) {
+    analyzer->Bind(var, Range::FromMinExtent(make_zero(var.dtype()),
+                                             IntImm(var.dtype(), extent)));
+  };
+  bind(chunk_var, chunk_count);
+  bind(lane_var, lanes);
+  if (auto kept = SerialVar()) {
+    bind(*kept, SerialExtent());
+  }
 }
 
 PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
@@ -844,6 +936,7 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
     mapping.chunk_count = padded / lanes;
     mapping.tail_lanes = outer_extent % lanes;
     mapping.index_expr = logical[0];
+    mapping.coordinates.Set(loop->loop_var, logical[0]);
     return mapping;
   }
 
@@ -900,6 +993,30 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
   };
   const bool inner_ok = matches(/*select_inner=*/true);
   const bool outer_ok = matches(/*select_inner=*/false);
+  mapping.is_2d = true;
+  mapping.outer_var = loop->loop_var;
+  mapping.inner_var = inner_node->loop_var;
+  mapping.outer_extent = M;
+  mapping.inner_extent = N;
+  if (!inner_ok && !outer_ok && M > 0 && N > 0 &&
+      M <= std::numeric_limits<int32_t>::max() / N && (M * N) % lanes == 0 &&
+      *as_const_int(input_shape[0]) == M &&
+      *as_const_int(input_shape[1]) == N) {
+    arith::Analyzer proof;
+    bind_probe(&proof, M * N / lanes);
+    PrimExpr row = floordiv(t, IntImm(t.dtype(), N));
+    PrimExpr col = floormod(t, IntImm(t.dtype(), N));
+    if (proof.CanProveEqual(logical[0], row) &&
+        proof.CanProveEqual(logical[1], col)) {
+      mapping.fused = true;
+      mapping.logical_extent = mapping.padded_extent = M * N;
+      mapping.chunk_count = M * N / lanes;
+      mapping.index_expr = t;
+      mapping.coordinates.Set(mapping.outer_var, proof.Simplify(row));
+      mapping.coordinates.Set(mapping.inner_var, proof.Simplify(col));
+      return mapping;
+    }
+  }
   if (!inner_ok && !outer_ok) {
     std::ostringstream oss;
     oss << "pto_parallel_loop_layout does not use a canonical 2D mapping "
@@ -917,11 +1034,8 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
   const int64_t sel_extent = select_inner ? N : M;
   const auto [pad_sel, P_sel] = CheckedPtoPadding(sel_extent, lanes);
   (void)pad_sel;
-  mapping.is_2d = true;
-  mapping.outer_var = loop->loop_var;
-  mapping.inner_var = inner_node->loop_var;
-  mapping.outer_extent = M;
-  mapping.inner_extent = N;
+  mapping.coordinates.Set(select_inner ? mapping.inner_var : mapping.outer_var,
+                          t);
   mapping.select_inner = select_inner;
   mapping.logical_extent = sel_extent;
   mapping.padded_extent = P_sel;
@@ -1438,7 +1552,16 @@ PrimExpr MakeIndexedMemoryDescriptor(const IndexedMemoryOwner &owner,
 
 void SetPtoIndexStorage(PtoInverseMapping *mapping,
                         const Array<Buffer> &private_allocations,
-                        const ValueInfoMap &storage_values) {
+                        const ValueInfoMap &storage_values,
+                        const std::vector<Buffer> &allocations,
+                        const Map<Var, int> &buffer_versions) {
+  arith::Analyzer analyzer;
+  for (const Buffer &owner : allocations) {
+    auto versions = buffer_versions.Get(owner->data);
+    if (versions && *versions > 1 && !owner->shape.empty() &&
+        analyzer.CanProveEqual(owner->shape[0], *versions))
+      mapping->versioned_owners.Set(owner->data, owner);
+  }
   for (const Buffer &buffer : private_allocations)
     mapping->private_indices.insert(buffer->data.get());
   for (const auto &[data, info] : storage_values)
@@ -1490,6 +1613,16 @@ PrimExpr StripIndexWidening(const MemoryAccess &access,
 void BindPtoExtent(arith::Analyzer *proof, const Var &var, int64_t extent) {
   proof->Bind(var, Range::FromMinExtent(make_zero(var.dtype()),
                                         IntImm(var.dtype(), extent)));
+}
+
+void BindSourceDomain(arith::Analyzer *proof, const Var &loop_var,
+                      const PtoInverseMapping &mapping) {
+  if (mapping.is_2d) {
+    BindPtoExtent(proof, mapping.outer_var, mapping.outer_extent);
+    BindPtoExtent(proof, mapping.inner_var, mapping.inner_extent);
+  } else {
+    BindPtoExtent(proof, loop_var, mapping.logical_extent);
+  }
 }
 
 // Inactive tail lanes may produce arbitrary offsets. Try the rectangular
@@ -1603,8 +1736,8 @@ public:
 private:
   PrimExpr VisitExpr(const PrimExpr &expr) final {
     if (auto var = expr.as<Var>()) {
-      if (var->same_as(loop_var_)) {
-        return mapping_.index_expr;
+      if (auto coordinate = mapping_.coordinates.Get(*var)) {
+        return *coordinate;
       }
       return bind_env_.count(*var) ? Save_(expr) : expr;
     }
@@ -1700,7 +1833,10 @@ bool CanGenerateUint16Offsets(const PrimExpr &offset,
         return false;
       }
     } else if (auto var = expr.as<Var>()) {
-      if (bind_env.count(*var)) {
+      // The direct uint16 VCI path represents a single vectorized axis.
+      // A fused source coordinate must go through its quotient or remainder.
+      if (bind_env.count(*var) ||
+          (mapping.fused && mapping.coordinates.count(*var))) {
         return false;
       }
     } else if (const auto *select = expr.as<SelectNode>()) {
@@ -1733,12 +1869,9 @@ TryPlanPtoOffsets(const MemoryAccess &access, const PrimExpr &offset,
   auto offset_proof = [&] {
     if (!proof) {
       proof = analyzer->Clone();
-      BindPtoExtent(proof.get(), loop_var, mapping.logical_extent);
+      BindSourceDomain(proof.get(), loop_var, mapping);
       BindPtoExtent(proof.get(), mapping.chunk_var, mapping.chunk_count);
       BindPtoExtent(proof.get(), mapping.lane_var, mapping.lanes);
-      if (auto serial = mapping.SerialVar()) {
-        BindPtoExtent(proof.get(), *serial, mapping.SerialExtent());
-      }
     }
     return proof.get();
   };
@@ -1777,8 +1910,7 @@ TryPlanPtoOffsets(const MemoryAccess &access, const PrimExpr &offset,
         })) {
       return false;
     }
-    PrimExpr mapped_base =
-        SubstituteVar(base, loop_var.get(), mapping.index_expr);
+    PrimExpr mapped_base = mapping.MapCoordinates(base);
     mapped_base =
         SubstituteVar(mapped_base, lane.get(), make_zero(lane.dtype()));
     if (CheckActivePtoLanes(range_proof, mapping, [&] {
@@ -2025,10 +2157,7 @@ PtoOffsetPlanResult TryPlanPtoVersionSlot(
     selected_version =
         expr_analyzer.Simplify(cast(slot_extent.dtype(), version) + slot_shift);
     auto proof = analyzer->Clone();
-    BindPtoExtent(proof.get(), loop_var, mapping.logical_extent);
-    if (auto serial = mapping.SerialVar()) {
-      BindPtoExtent(proof.get(), *serial, mapping.SerialExtent());
-    }
+    BindSourceDomain(proof.get(), loop_var, mapping);
     if (!proof->CanProve(selected_version >= 0) ||
         !proof->CanProve(selected_version < versions)) {
       return "indexed view selects a version outside the padded allocation";
@@ -2685,7 +2814,7 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       if (it != ctx->value_infos->end() && it->second.IsVmi())
         return LaneUse::kVarying;
     }
-    if (var == ctx->loop_var.get()) {
+    if (ctx->mapping.coordinates.count(GetRef<Var>(var))) {
       return LaneUse::kVarying;
     }
     if (auto serial = ctx->mapping.SerialVar();
