@@ -1446,7 +1446,7 @@ void CheckIndexedTypedView(arith::Analyzer *analyzer, const Buffer &view,
 }
 
 IndexedMemoryOwner CheckIndexedMemoryOwner(const Buffer &source,
-                                           const Buffer &owner, bool is_write,
+                                           const Buffer &owner,
                                            arith::Analyzer *analyzer,
                                            const std::string &context,
                                            const Span &span) {
@@ -1457,11 +1457,6 @@ IndexedMemoryOwner CheckIndexedMemoryOwner(const Buffer &source,
     return storage;
   }
   if (source->dtype.bits() != owner->dtype.bits()) {
-    if (is_write) {
-      Fail(context + " requires the indexed scatter view and allocation owner "
-                     "to have the same element width",
-           span);
-    }
     storage.extent = ConvertIndexedCapacity(
         analyzer, storage.extent, owner->dtype, source->dtype, context, span,
         /*allow_packed_fp4=*/true);
@@ -1489,7 +1484,7 @@ PrimExpr MakeIndexedMemoryDescriptor(const IndexedMemoryOwner &owner,
   PrimExpr length = extent.value_or(owner.extent);
   if (access_dtype.bits() != descriptor->dtype.bits()) {
     // Slot padding is applied later using the bit offset of this pointer.
-    // Express both the compact slot origin and its extent in gather elements.
+    // Express both the compact slot origin and its extent in access elements.
     descriptor = Buffer(descriptor->data, access_dtype, {owner.extent}, {},
                         make_zero(owner.origin.dtype()), descriptor->name,
                         descriptor->data_alignment, descriptor->offset_factor,

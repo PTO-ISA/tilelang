@@ -541,35 +541,49 @@ def test_b16_explicit_source_index_narrowing(kind, npu):
     _run(f"explicit_narrow_{kind}", gs.explicit_narrow_index_kernel(kind), [x, index.to(torch.int32), output], expected, npu)
 
 
+def _check_packed_access(name, kernel, kind, raw, access_type, storage_type, npu):
+    # The kernel accesses odd elements among the first 256 full view elements in each row.
+    prefix_bytes = 256 * access_type.itemsize
+    if kind == "gather":
+        expected = raw[..., :prefix_bytes].view(access_type)[..., 1::2].contiguous()
+        args = [raw.view(storage_type), torch.zeros_like(expected)]
+    else:
+        shape = (*raw.shape[:-1], 128 * access_type.itemsize)
+        offsets = torch.arange(raw.numel() // raw.shape[-1] * shape[-1]).reshape(shape)
+        values = (offsets * 13 + offsets // 256 * 17 + 89).to(torch.uint8).view(access_type)
+        expected = raw.clone()
+        expected[..., :prefix_bytes].view(access_type)[..., 1::2] = values
+        expected = expected.view(storage_type)
+        args = [values, raw.view(storage_type)]
+    _run(f"{name}_{kind}", kernel, args, expected, npu)
+
+
 @pytest.mark.pto
-@pytest.mark.parametrize("owner_dtype,count,dtype", gs.PACKED_READS)
-def test_cross_width_gather_numerics(owner_dtype, count, dtype, npu):
+@pytest.mark.parametrize("kind", ["gather", "scatter"])
+@pytest.mark.parametrize("owner_dtype,count,dtype", gs.PACKED_VIEWS)
+def test_cross_width_numerics(kind, owner_dtype, count, dtype, npu):
     # Use distinct adjacent bytes, including both nibbles of the packed FP4 input.
     access_type = getattr(torch, dtype)
     offsets = torch.arange(256 * access_type.itemsize)
     raw = (offsets * 37 + offsets // 256 * 13 + 11).to(torch.uint8)
     storage_type = torch.int8 if owner_dtype == "float4_e2m1fn" else getattr(torch, owner_dtype)
-    expected = raw.view(access_type)[1::2].contiguous()
-    _run(
-        "packed_" + owner_dtype + "_" + dtype,
-        gs.packed_gather(owner_dtype, count, dtype, True),
-        [raw.view(storage_type), torch.zeros_like(expected)],
-        expected,
-        npu,
-    )
+    kernel = gs.packed_access(kind, owner_dtype, count, dtype, True)
+    _check_packed_access(f"packed_{owner_dtype}_{dtype}", kernel, kind, raw, access_type, storage_type, npu)
 
 
 @pytest.mark.pto
-def test_cross_width_gather_odd_bytes_numerics(npu):
+@pytest.mark.parametrize("kind", ["gather", "scatter"])
+def test_cross_width_odd_bytes_numerics(kind, npu):
     indices = torch.arange(513)
     raw = (indices * 37 + indices // 256 * 13 + 11).to(torch.uint8)
-    expected = raw[:512].view(torch.uint16)[1::2].contiguous()
-    _run("odd_bytes", gs.packed_gather("uint8", 513, "uint16", False), [raw, torch.zeros_like(expected)], expected, npu)
+    raw[512] = 0xA5
+    kernel = gs.packed_access(kind, "uint8", 513, "uint16", False)
+    _check_packed_access("odd_bytes", kernel, kind, raw, torch.uint16, torch.uint8, npu)
 
 
 @pytest.mark.pto
-def test_cross_width_gather_padded_slot_numerics(npu):
+@pytest.mark.parametrize("kind", ["gather", "scatter"])
+def test_cross_width_padded_slot_numerics(kind, npu):
     rows = torch.arange(4)[:, None] * 53
     raw = (rows + torch.arange(544)[None, :] * 37 + 11).to(torch.uint8)
-    expected = raw.view(torch.uint16)[:, 1:256:2].contiguous()
-    _run("packed_version_gather", gs.packed_version_gather(), [raw, torch.zeros_like(expected)], expected, npu)
+    _check_packed_access("packed_version", gs.packed_version_access(kind), kind, raw, torch.uint16, torch.uint8, npu)

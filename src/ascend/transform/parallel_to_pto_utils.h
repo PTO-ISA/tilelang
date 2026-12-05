@@ -255,7 +255,7 @@ Buffer FindAllocationOwner(const std::vector<Buffer> &active_allocations,
 /*! Check that an allocation can describe the indexed Parallel access in view
  * elements. */
 IndexedMemoryOwner CheckIndexedMemoryOwner(const Buffer &source,
-                                           const Buffer &owner, bool is_write,
+                                           const Buffer &owner,
                                            arith::Analyzer *analyzer,
                                            const std::string &context,
                                            const Span &span = Span());

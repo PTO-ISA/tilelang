@@ -380,8 +380,7 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
           Buffer allocation = FindAllocationOwner(
               active_allocations, access.buffer, "PTO layout inference");
           IndexedMemoryOwner owner = CheckIndexedMemoryOwner(
-              access.buffer, allocation, access.is_write, analyzer,
-              "PTO layout inference");
+              access.buffer, allocation, analyzer, "PTO layout inference");
           PlanPtoIndexedAccess(analysis, owner, selected_var, mapping, analyzer,
                                buffer_versions, access.bind_env);
           if (access.is_write) {

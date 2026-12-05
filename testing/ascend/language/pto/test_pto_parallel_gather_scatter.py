@@ -1034,49 +1034,71 @@ def test_native16_address_arithmetic_keeps_wide_intermediates(kind, payload_dtyp
     assert calls(mod, "tl.vmi.vcvt"), "adding the view origin must not wrap in 16-bit arithmetic"
 
 
-PACKED_READS = [("float4_e2m1fn", 512, "uint8"), ("uint8", 512, "uint16"), ("uint16", 512, "uint32"), ("uint16", 128, "uint8")]
+PACKED_VIEWS = [("float4_e2m1fn", 512, "uint8"), ("uint8", 512, "uint16"), ("uint16", 512, "uint32"), ("uint16", 128, "uint8")]
 
 
-def packed_gather(owner_dtype, count, dtype, use_view, view_size=256):
+def packed_access(kind, owner_dtype, count, dtype, use_view, view_size=256):
+    gather = kind == "gather"
+    raw_arg = ((count,), owner_dtype)
+    values_arg = ((128,), dtype)
+    src, dst = (raw_arg, values_arg) if gather else (values_arg, raw_arg)
+
     @T.prim_func
-    def kernel(A: T.Tensor((count,), owner_dtype), B: T.Tensor((128,), dtype)):
+    def kernel(A: T.Tensor(src[0], src[1]), B: T.Tensor(dst[0], dst[1])):
         with T.Kernel(1):
             raw = T.alloc_shared((count,), owner_dtype)
-            out = T.alloc_shared((128,), dtype)
+            values = T.alloc_shared((128,), dtype)
             if use_view:
                 words = T.view(raw, (view_size,), dtype)
             else:
                 words = T.Tensor((view_size,), dtype, raw.data)
-            T.copy(A, raw)
+            if gather:
+                T.copy(A, raw)
+            else:
+                T.copy(B, raw)
+                T.copy(A, values)
             with T.SimdVF(lanes=128):
                 for j in T.Parallel(128):
-                    out[j] = words[2 * j + 1]
-            T.copy(out, B)
+                    if gather:
+                        values[j] = words[2 * j + 1]
+                    else:
+                        words[2 * j + 1] = values[j]
+            if gather:
+                T.copy(values, B)
+            else:
+                T.copy(raw, B)
 
     return kernel
 
 
+def indexed_descriptor(captured, kind):
+    (op,) = calls(captured["VectorizeParallelToPTO_after"], f"tl.vmi.v{kind}")
+    return op.args[0 if kind == "gather" else 1].args
+
+
 @pytest.mark.pto
-@pytest.mark.parametrize("owner_dtype,count,dtype", PACKED_READS)
+@pytest.mark.parametrize("kind", ["gather", "scatter"])
+@pytest.mark.parametrize("owner_dtype,count,dtype", PACKED_VIEWS)
 @pytest.mark.parametrize("use_view", [True, False], ids=["view", "tensor"])
-def test_cross_width_gather_descriptor(owner_dtype, count, dtype, use_view):
-    _, captured = lower_case("packed_gather", packed_gather(owner_dtype, count, dtype, use_view))
-    (gather,) = calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vgather")
-    origin, length, _ = gather.args[0].args
+def test_cross_width_descriptor(kind, owner_dtype, count, dtype, use_view):
+    _, captured = lower_case(f"packed_{kind}", packed_access(kind, owner_dtype, count, dtype, use_view))
+    origin, length, mask = indexed_descriptor(captured, kind)
     assert str(origin.dtype) == dtype and int(length) == 256
+    assert int(mask) == (1 if kind == "gather" else 2)
 
 
 @pytest.mark.pto
-def test_cross_width_gather_partial_last_element():
-    _, captured = lower_case("odd_bytes", packed_gather("uint8", 513, "uint16", False))
-    (gather,) = calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vgather")
-    assert int(gather.args[0].args[1]) == 256
+@pytest.mark.parametrize("kind", ["gather", "scatter"])
+def test_cross_width_partial_last_element(kind):
+    _, captured = lower_case(f"odd_bytes_{kind}", packed_access(kind, "uint8", 513, "uint16", False))
+    assert int(indexed_descriptor(captured, kind)[1]) == 256
     with pytest.raises(tvm.error.InternalError, match="view range"):
-        lower_case("oversized_words", packed_gather("uint8", 513, "uint16", False, view_size=257))
+        lower_case(f"oversized_words_{kind}", packed_access(kind, "uint8", 513, "uint16", False, view_size=257))
 
 
 @pytest.mark.pto
-def test_cross_width_gather_requires_exact_slot_origin():
+@pytest.mark.parametrize("kind", ["gather", "scatter"])
+def test_cross_width_requires_exact_slot_origin(kind):
     @T.prim_func
     def kernel(A: T.Tensor((2, 513), "uint8"), B: T.Tensor((64,), "uint32")):
         with T.Kernel(1):
@@ -1085,19 +1107,27 @@ def test_cross_width_gather_requires_exact_slot_origin():
             words = T.Tensor((2, 128), "uint32", raw.data)
             out = T.alloc_shared((64,), "uint32")
             T.copy(A, raw)
+            T.copy(B, out)
             with T.SimdVF(lanes=64):
                 for j in T.Parallel(64):
-                    out[j] = words[1, 2 * j]
-            T.copy(out, B)
+                    if kind == "gather":
+                        out[j] = words[1, 2 * j]
+                    else:
+                        words[1, 2 * j] = out[j]
+            if kind == "gather":
+                T.copy(out, B)
+            else:
+                T.copy(raw, A)
 
     # 1026 bytes hold 256 whole words, but slot 1 starts at byte 513.
     with pytest.raises(tvm.error.InternalError, match="version slot boundary"):
-        lower_case("partial_slot_origin", kernel)
+        lower_case(f"partial_slot_origin_{kind}", kernel)
 
 
 @pytest.mark.pto
 @pytest.mark.parametrize("count,pitch,origin,valid", [(512, 2, 1, True), (512, 2, 2, False), (511, 1, 0, True)])
-def test_cross_width_gather_range(count, pitch, origin, valid):
+@pytest.mark.parametrize("kind", ["gather", "scatter"])
+def test_cross_width_range(kind, count, pitch, origin, valid):
     @T.prim_func
     def kernel(A: T.Tensor((count,), "uint8"), B: T.Tensor((128,), "uint16")):
         with T.Kernel(1):
@@ -1105,41 +1135,63 @@ def test_cross_width_gather_range(count, pitch, origin, valid):
             out = T.alloc_shared((128,), "uint16")
             words = tvm.tirx.decl_buffer((128,), "uint16", data=raw.data, strides=(pitch,), elem_offset=origin)
             T.copy(A, raw)
+            T.copy(B, out)
             with T.SimdVF(lanes=128):
                 for j in T.Parallel(128):
-                    out[j] = words[(j + 1) % 128]
-            T.copy(out, B)
+                    if kind == "gather":
+                        out[j] = words[(j + 1) % 128]
+                    else:
+                        words[127 - j] = out[j]
+            if kind == "gather":
+                T.copy(out, B)
+            else:
+                T.copy(raw, A)
 
     if valid:
-        lower_case("packed_gather_range", kernel)
+        lower_case(f"packed_{kind}_range", kernel)
     else:
         with pytest.raises(tvm.error.InternalError, match="view range"):
-            lower_case("packed_gather_invalid", kernel)
+            lower_case(f"packed_{kind}_invalid", kernel)
 
 
-def packed_version_gather():
+def packed_version_access(kind):
+    gather = kind == "gather"
+    raw_arg = ((4, 544), "uint8")
+    values_arg = ((4, 128), "uint16")
+    src, dst = (raw_arg, values_arg) if gather else (values_arg, raw_arg)
+
     @T.prim_func
-    def kernel(A: T.Tensor((4, 544), "uint8"), B: T.Tensor((4, 128), "uint16")):
+    def kernel(A: T.Tensor(src[0], src[1]), B: T.Tensor(dst[0], dst[1])):
         with T.Kernel(1):
             raw = T.alloc_shared((514,), "uint8")
             words = T.view(raw, (257,), "uint16")
-            out = T.alloc_shared((128,), "uint16")
-            T.annotate_buffer_versions({raw: 2, out: 2})
+            values = T.alloc_shared((128,), "uint16")
+            T.annotate_buffer_versions({raw: 2, values: 2})
             for t in T.Pipelined(4, num_stages=2):
-                T.copy(A[t, :514], raw)
+                if gather:
+                    T.copy(A[t, :514], raw)
+                else:
+                    T.copy(B[t, :514], raw)
+                    T.copy(A[t, :], values)
                 with T.SimdVF(lanes=128):
                     for j in T.Parallel(128):
-                        out[j] = words[2 * j + 1]
-                T.copy(out, B[t, :])
+                        if gather:
+                            values[j] = words[2 * j + 1]
+                        else:
+                            words[2 * j + 1] = values[j]
+                if gather:
+                    T.copy(values, B[t, :])
+                else:
+                    T.copy(raw, B[t, :514])
 
     return kernel
 
 
 @pytest.mark.pto
-def test_cross_width_gather_padded_slots():
-    _, captured = lower_case("packed_version_gather", packed_version_gather())
-    (gather,) = calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vgather")
-    origin, length, _ = gather.args[0].args
+@pytest.mark.parametrize("kind", ["gather", "scatter"])
+def test_cross_width_padded_slots(kind):
+    _, captured = lower_case(f"packed_version_{kind}", packed_version_access(kind))
+    origin, length, _ = indexed_descriptor(captured, kind)
     assert str(origin.dtype) == "uint16" and int(length) == 257
     assert not isinstance(origin.indices[0], tvm.tirx.IntImm)
 
@@ -1163,18 +1215,14 @@ def test_indexed_view_element_width(owner_dtype, access_dtype):
                     dst[4 * i + 2] = src[4 * i + 1]
             T.copy(b, B)
 
-    if view_size != 256:
-        with pytest.raises(Exception, match="same element width"):
-            lower_case("indexed_mixed_width", kernel)
-        return
-
     artifact, captured = lower_case("indexed_view_" + access_dtype, kernel)
     after = captured["VectorizeParallelToPTO_after"]
     for name, pointer_index in (("vgather", 0), ("vscatter", 1)):
         (operation,) = calls(after, "tl.vmi." + name)
         descriptor = operation.args[pointer_index]
         assert str(descriptor.args[0].dtype) == access_dtype
-        assert int(descriptor.args[1]) == 256
+        assert int(descriptor.args[1]) == view_size
+        assert int(descriptor.args[2]) == (1 if name == "vgather" else 2)
         instruction = next(line for line in artifact.kernel_source.splitlines() if "pto.vmi." + name + "(" in line)
         assert f'pto.ptr(pto.{access_dtype.replace("uint", "ui")}, "ub")' in instruction
 
