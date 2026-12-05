@@ -1441,7 +1441,8 @@ private:
       version_index = ConvertScalarExpr(plan.version_index.value());
     }
     return {pto_analysis::MakeIndexedMemoryDescriptor(
-                owner, access.is_write, version_index, plan.descriptor_extent),
+                owner, access.buffer->dtype, access.is_write, version_index,
+                plan.descriptor_extent),
             base, offsets};
   }
 
