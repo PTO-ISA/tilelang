@@ -1748,7 +1748,9 @@ bool CanGenerateUint16Offsets(const PrimExpr &offset,
         return false;
       }
     } else if (auto var = expr.as<Var>()) {
-      if (bind_env.count(*var)) {
+      // The direct uint16 VCI path represents a single vectorized axis.
+      // A fused source coordinate must go through its quotient or remainder.
+      if (bind_env.count(*var) || (mapping.fused && mapping.coordinates.count(*var))) {
         return false;
       }
     } else if (const auto *select = expr.as<SelectNode>()) {

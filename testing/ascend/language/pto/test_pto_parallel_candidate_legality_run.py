@@ -55,8 +55,8 @@ def test_runtime_float_computation_axis_numerics(npu):
     kernel = tilelang.compile(runtime_float_computation_axis, target="pto", out_idx=None)
     kernel(byte_source.to(npu), float_source.to(npu), byte_output, float_output)
     torch.npu.synchronize()
-    expected_bytes[:, :4] = byte_source[:4]
-    expected_floats[:, :4] = float_source[:4] + 1
+    expected_bytes[:31, :4] = byte_source[:4]
+    expected_floats[:31, :4] = float_source[:4] + 1
     torch.testing.assert_close(byte_output.cpu(), expected_bytes, rtol=0, atol=0)
     torch.testing.assert_close(float_output.cpu(), expected_floats, rtol=0, atol=0)
 
@@ -168,3 +168,11 @@ def test_auto_version_scatter_numerics(npu):
     expected = output.clone()
     expected[..., :2] = source[..., None]
     _run("auto_version_scatter", auto_version_scatter, [source, output], expected, npu)
+
+
+@pytest.mark.pto
+def test_flat_chunks_cross_rows(npu):
+    from test_pto_parallel_vectorize_structure import _flat_chunk_kernel
+
+    values = torch.arange(64 * 30, dtype=torch.int32) - 375
+    _run("flat_chunks_cross_rows", _flat_chunk_kernel(64, True), [values, torch.zeros_like(values)], values * 2, npu)
