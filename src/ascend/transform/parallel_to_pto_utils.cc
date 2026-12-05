@@ -1349,13 +1349,7 @@ PrimExpr ConvertIndexedCapacity(arith::Analyzer *analyzer,
   const int owner_bits = owner_dtype.bits();
   const int access_bits = access_dtype.bits();
   CheckInt64ProductBound(analyzer, owner_extent, owner_bits, op_name, span);
-  if (!analyzer->CanProveEqual(floormod(owner_extent * owner_bits, access_bits),
-                               0)) {
-    Fail(op_name +
-             " cannot convert the whole-owner capacity to the access element "
-             "type without truncating bits",
-         span);
-  }
+  // A trailing partial element is outside the typed descriptor.
   PrimExpr extent = ExtentInAccessUnits(owner_extent, owner_bits, access_bits);
   if (!analyzer->CanProve(extent > 0)) {
     Fail(op_name +
@@ -2140,10 +2134,18 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(const MemoryAccess &access,
     arith::Analyzer expr_analyzer;
     PrimExpr slot_extent =
         expr_analyzer.Simplify(floordiv(owner.extent, *versions));
-    if (access.buffer->dtype.bits() != owner.buffer->dtype.bits() &&
-        !analyzer->CanProveEqual(floormod(owner.extent, *versions), 0)) {
-      throw PtoAnalysisError("indexed view cannot represent a whole element at "
-                             "a version slot boundary");
+    if (access.buffer->dtype.bits() != owner.buffer->dtype.bits()) {
+      // Slot origins must be exact even when the whole-owner capacity rounds
+      // down.
+      PrimExpr slot_bits =
+          floordiv(DescribeOwnerExtent(owner.buffer), *versions) *
+          owner.buffer->dtype.bits();
+      if (!analyzer->CanProveEqual(
+              floormod(slot_bits, access.buffer->dtype.bits()), 0)) {
+        throw PtoAnalysisError(
+            "indexed view cannot represent a whole element at "
+            "a version slot boundary");
+      }
     }
     int elements_per_alignment = 256 / access.buffer->dtype.bits();
     const bool padded = !analyzer->CanProveEqual(

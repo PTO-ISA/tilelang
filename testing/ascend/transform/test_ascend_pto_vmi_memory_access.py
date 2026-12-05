@@ -725,6 +725,26 @@ def test_indexed_dtype_view_uses_access_element_units(owner_dtype, view_dtype):
 
 
 @pytest.mark.pto
+@pytest.mark.parametrize("scatter", [False, True], ids=["gather", "scatter"])
+def test_indexed_dtype_view_with_a_trailing_byte(scatter):
+    owner = _buffer((513,), dtype="uint8")
+    mask = _mask("mask")
+    offsets = _vec("offsets", "uint16")
+    value = _vec("value", "uint16")
+
+    def build(size):
+        base = _load(_view(owner, (size,), dtype="uint16"), [_int(0)])
+        call = _vscatter(value, base, offsets=offsets, mask=mask) if scatter else _vgather(base, offsets=offsets, mask=mask, elem="uint16")
+        return _run(_sblock(_evaluate(call), owner))
+
+    (out,) = _vmi_calls(build(256), "tl.vmi.vscatter" if scatter else "tl.vmi.vgather")
+    _assert_typed_owner_plan(out, address_index=int(scatter), owner=owner, dtype="uint16", e=256, d=0, rw=2 if scatter else 1)
+    assert out.args[-2].same_as(offsets) and out.args[-1].same_as(mask)
+    with pytest.raises(tvm.error.InternalError, match="view range"):
+        build(257)
+
+
+@pytest.mark.pto
 def test_indexed_dtype_view_elem_offset_is_counted_once():
     owner = _buffer((256,), dtype="uint8")
     view = _view(owner, (64,), dtype="uint16", elem_offset=8)
@@ -792,18 +812,18 @@ def test_indexed_dtype_view_rejects_unsafe_layout_and_range():
 
 
 @pytest.mark.pto
-def test_indexed_dtype_view_requires_exact_dynamic_capacity_conversion():
+def test_indexed_dtype_view_uses_whole_elements_of_dynamic_capacity():
     n = tirx.Var("n", "int32")
     owner = tirx.decl_buffer((n,), "uint8", name="dynamic_bytes", scope="shared")
     view = tirx.decl_buffer((tirx.FloorDiv(n, _int(2)),), "uint16", name="dynamic_words", scope="shared", data=owner.data)
     call = _vgather(_load(view, [_int(0)]), offsets=_vec("offsets", "uint32"), mask=_mask("mask"), elem="uint16")
 
-    bounded = tirx.IfThenElse(tirx.And(n > 0, n <= 256), _evaluate(call), _evaluate(0))
-    with pytest.raises(tvm.error.InternalError, match="without truncating bits"):
-        _run(_sblock(bounded, owner), params=[n])
+    one_byte = tirx.IfThenElse(n == 1, _evaluate(call), _evaluate(0))
+    with pytest.raises(tvm.error.InternalError, match="positive whole-owner capacity"):
+        _run(_sblock(one_byte, owner), params=[n])
 
-    divisible = tirx.IfThenElse(tirx.And(tirx.And(n > 0, n <= 256), tirx.FloorMod(n, _int(2)) == 0), _evaluate(call), _evaluate(0))
-    body = _run(_sblock(divisible, owner), params=[n])
+    bounded = tirx.IfThenElse(tirx.And(n >= 2, n <= 256), _evaluate(call), _evaluate(0))
+    body = _run(_sblock(bounded, owner), params=[n])
     (out,) = _vmi_calls(body, "tl.vmi.vgather")
     base, pointer = _descriptor(out, 0)
     assert base.buffer.data.same_as(owner.data)

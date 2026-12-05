@@ -871,6 +871,50 @@ def test_versioned_single_lane_load_numeric(npu, dtype, torch_dtype, distributio
     _run_trials(kernel, make_case, npu, trials=3)
 
 
+@pytest.mark.pto
+def test_odd_byte_owner_scatter_then_gather(npu):
+    @T.prim_func
+    def main(
+        seed: T.Tensor((513,), "uint8"),
+        values: T.Tensor((128,), "uint16"),
+        indices: T.Tensor((128,), "uint16"),
+        raw_out: T.Tensor((513,), "uint8"),
+        word_out: T.Tensor((128,), "uint16"),
+    ):
+        with T.Kernel(1):
+            raw = T.alloc_shared((513,), "uint8")
+            words = T.Tensor((256,), "uint16", raw.data)
+            data = T.alloc_shared((128,), "uint16")
+            index = T.alloc_shared((128,), "uint16")
+            result = T.alloc_shared((128,), "uint16")
+            T.copy(seed, raw)
+            T.copy(values, data)
+            T.copy(indices, index)
+            with T.SimdVF():
+                mask = T.vmi.create_mask(128, size=128)
+                offsets = T.vmi.vload(index[0], size=128)
+                source = T.vmi.vload(data[0], size=128)
+                T.vmi.vscatter(source, words[0], offsets, mask)
+            with T.SimdVF():
+                mask = T.vmi.create_mask(128, size=128)
+                offsets = T.vmi.vload(index[0], size=128)
+                gathered = T.vmi.vgather(words[0], offsets, mask)
+                T.vmi.vstore(gathered, result[0], mask)
+            T.copy(raw, raw_out)
+            T.copy(result, word_out)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=[3, 4])
+    seed = torch.full((513,), 0xA5, dtype=torch.uint8)
+    indices = 2 * torch.arange(128) + 1
+    values = (torch.arange(128) * 251 + 37).to(torch.uint16)
+    expected = seed.clone()
+    expected[:512].view(torch.uint16)[1::2] = values
+    raw_out, word_out = kernel(seed.to(npu), values.to(npu), indices.to(torch.uint16).to(npu))
+    torch.npu.synchronize()
+    assert torch.equal(raw_out.cpu(), expected)
+    assert torch.equal(word_out.cpu(), values)
+
+
 def _dtype_view_gather_versioned_kernel():
     @T.prim_func
     def main(A: T.Tensor((2, 256), "uint8"), I: T.Tensor((64,), "uint16"), C: T.Tensor((2, 64), "uint16")):

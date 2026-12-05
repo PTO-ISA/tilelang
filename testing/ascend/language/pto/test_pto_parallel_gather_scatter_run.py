@@ -560,6 +560,14 @@ def test_cross_width_gather_numerics(owner_dtype, count, dtype, npu):
 
 
 @pytest.mark.pto
+def test_cross_width_gather_odd_bytes_numerics(npu):
+    indices = torch.arange(513)
+    raw = (indices * 37 + indices // 256 * 13 + 11).to(torch.uint8)
+    expected = raw[:512].view(torch.uint16)[1::2].contiguous()
+    _run("odd_bytes", gs.packed_gather("uint8", 513, "uint16", False), [raw, torch.zeros_like(expected)], expected, npu)
+
+
+@pytest.mark.pto
 def test_cross_width_gather_padded_slot_numerics(npu):
     rows = torch.arange(4)[:, None] * 53
     raw = (rows + torch.arange(544)[None, :] * 37 + 11).to(torch.uint8)
