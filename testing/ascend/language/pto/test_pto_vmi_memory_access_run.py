@@ -872,22 +872,35 @@ def test_versioned_single_lane_load_numeric(npu, dtype, torch_dtype, distributio
 
 
 @pytest.mark.pto
-def test_odd_byte_owner_scatter_then_gather(npu):
+@pytest.mark.parametrize(
+    "owner_dtype,view_dtype",
+    [("uint8", "uint16"), (FP4, "uint8"), (FP4, "uint16"), (FP4, "uint32")],
+    ids=["odd_byte_owner", "fp4_as_u8", "fp4_as_u16", "fp4_as_u32"],
+)
+def test_cross_width_scatter_then_gather(npu, owner_dtype, view_dtype):
+    view_type = getattr(torch, view_dtype)
+    byte_size = 256 * view_type.itemsize + (owner_dtype == "uint8")
+    owner_size = byte_size * 2 if owner_dtype == FP4 else byte_size
+    offset_dtype = "uint32" if view_dtype == "uint32" else "uint16"
+    # A5 byte gathers widen their result to uint16.
+    result_dtype = "uint16" if view_dtype == "uint8" else view_dtype
+
     @T.prim_func
     def main(
-        seed: T.Tensor((513,), "uint8"),
-        values: T.Tensor((128,), "uint16"),
-        indices: T.Tensor((128,), "uint16"),
-        raw_out: T.Tensor((513,), "uint8"),
-        word_out: T.Tensor((128,), "uint16"),
+        seed: T.Tensor((byte_size,), "uint8"),
+        values: T.Tensor((128,), view_dtype),
+        indices: T.Tensor((128,), offset_dtype),
+        raw_out: T.Tensor((byte_size,), "uint8"),
+        word_out: T.Tensor((128,), result_dtype),
     ):
         with T.Kernel(1):
-            raw = T.alloc_shared((513,), "uint8")
-            words = T.Tensor((256,), "uint16", raw.data)
-            data = T.alloc_shared((128,), "uint16")
-            index = T.alloc_shared((128,), "uint16")
-            result = T.alloc_shared((128,), "uint16")
-            T.copy(seed, raw)
+            raw = T.alloc_shared((owner_size,), owner_dtype)
+            raw_bytes = T.Tensor((byte_size,), "uint8", raw.data)
+            words = T.Tensor((256,), view_dtype, raw.data)
+            data = T.alloc_shared((128,), view_dtype)
+            index = T.alloc_shared((128,), offset_dtype)
+            result = T.alloc_shared((128,), result_dtype)
+            T.copy(seed, raw_bytes)
             T.copy(values, data)
             T.copy(indices, index)
             with T.SimdVF():
@@ -900,19 +913,19 @@ def test_odd_byte_owner_scatter_then_gather(npu):
                 offsets = T.vmi.vload(index[0], size=128)
                 gathered = T.vmi.vgather(words[0], offsets, mask)
                 T.vmi.vstore(gathered, result[0], mask)
-            T.copy(raw, raw_out)
+            T.copy(raw_bytes, raw_out)
             T.copy(result, word_out)
 
     kernel = tilelang.compile(main, target="pto", out_idx=[3, 4])
-    seed = torch.full((513,), 0xA5, dtype=torch.uint8)
+    seed = torch.full((byte_size,), 0xA5, dtype=torch.uint8)
     indices = 2 * torch.arange(128) + 1
-    values = (torch.arange(128) * 251 + 37).to(torch.uint16)
+    values = (torch.arange(128) * 0x01020305 + 0x87654321).to(view_type)
     expected = seed.clone()
-    expected[:512].view(torch.uint16)[1::2] = values
-    raw_out, word_out = kernel(seed.to(npu), values.to(npu), indices.to(torch.uint16).to(npu))
+    expected[: 256 * view_type.itemsize].view(view_type)[1::2] = values
+    raw_out, word_out = kernel(seed.to(npu), values.to(npu), indices.to(getattr(torch, offset_dtype)).to(npu))
     torch.npu.synchronize()
     assert torch.equal(raw_out.cpu(), expected)
-    assert torch.equal(word_out.cpu(), values)
+    assert torch.equal(word_out.cpu(), values.to(getattr(torch, result_dtype)))
 
 
 def _dtype_view_gather_versioned_kernel():

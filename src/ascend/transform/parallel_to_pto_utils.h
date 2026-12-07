@@ -234,12 +234,12 @@ IndexedMemoryOwner CheckIndexedAllocationStorage(arith::Analyzer *analyzer,
                                                  const std::string &op_name,
                                                  const Span &span);
 
-/*! Convert a checked allocation capacity to whole access elements. */
+/*! Convert a checked allocation capacity to whole byte-addressable access
+ * elements. The allocation may itself use packed FP4 storage. */
 PrimExpr ConvertIndexedCapacity(arith::Analyzer *analyzer,
                                 const PrimExpr &extent, DataType owner_dtype,
                                 DataType access_dtype,
-                                const std::string &context, const Span &span,
-                                bool allow_packed_fp4 = false);
+                                const std::string &context, const Span &span);
 
 /*! Prove a dtype-changing view lies within the allocation. */
 void CheckIndexedTypedView(arith::Analyzer *analyzer, const Buffer &view,

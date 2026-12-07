@@ -724,6 +724,47 @@ def test_indexed_dtype_view_uses_access_element_units(owner_dtype, view_dtype):
     assert out.args[2].same_as(offsets) and out.args[3].same_as(mask)
 
 
+@pytest.mark.parametrize("scatter", [False, True], ids=["gather", "scatter"])
+@pytest.mark.parametrize("access_dtype,capacity", [("uint8", 256), ("uint16", 128), ("uint32", 64)])
+@pytest.mark.pto
+def test_indexed_fp4_owner_uses_access_view(scatter, access_dtype, capacity):
+    owner = _buffer((512,), dtype="float4_e2m1fn")
+    view = _view(owner, (capacity,), dtype=access_dtype)
+    address = _load(view, [_int(1)])
+    offsets = _vec("offsets", "uint32" if access_dtype == "uint32" else "uint16")
+    mask = _mask("mask")
+    if scatter:
+        call = _vscatter(_vec("values", access_dtype), address, offsets=offsets, mask=mask)
+    else:
+        result_dtype = "uint16" if access_dtype == "uint8" else access_dtype
+        call = _vgather(address, elem=result_dtype, offsets=offsets, mask=mask)
+    (out,) = _vmi_calls(_run(_sblock(_evaluate(call), owner)), call.op.name)
+    _assert_typed_owner_plan(out, address_index=int(scatter), owner=owner, dtype=access_dtype, e=capacity, d=1, rw=2 if scatter else 1)
+    assert out.args[-2].same_as(offsets) and out.args[-1].same_as(mask)
+
+
+@pytest.mark.parametrize("scatter", [False, True], ids=["gather", "scatter"])
+@pytest.mark.pto
+def test_indexed_direct_fp4_access_rejected(scatter):
+    owner = _buffer((512,), dtype="float4_e2m1fn")
+    address = _load(owner, [_int(0)])
+    call = _vscatter(_vec("value", owner.dtype), address) if scatter else _vgather(address, elem=owner.dtype)
+    with pytest.raises(tvm.error.InternalError, match="does not support packed FP4"):
+        _run(_sblock(_evaluate(call), owner))
+
+
+@pytest.mark.pto
+def test_indexed_byte_view_preserves_fp4_packing_requirement():
+    owner = _buffer((513,), dtype="float4_e2m1fn")
+    view = _view(owner, (256,), dtype="uint8")
+    call = _vgather(_load(view, [_int(0)]), offsets=_vec("offsets", "uint16"), elem="uint16")
+    body = tirx.SeqStmt([tirx.AllocBuffer(owner, annotations={}), _evaluate(call)])
+    mod = ascend.LegalizePTOVMIMemoryAccess()(_module(body))
+    mod = tilelang.transform.LowerAccessPtr()(mod)
+    with pytest.raises(tvm.error.InternalError, match="fp4 buffer last-dim shape must be even"):
+        ascend.RewriteFp4ToFp4x2()(mod)
+
+
 @pytest.mark.pto
 @pytest.mark.parametrize("scatter", [False, True], ids=["gather", "scatter"])
 def test_indexed_dtype_view_with_a_trailing_byte(scatter):

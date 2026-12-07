@@ -1336,14 +1336,16 @@ PrimExpr ExtentInAccessUnits(const PrimExpr &extent, int owner_bits,
 PrimExpr ConvertIndexedCapacity(arith::Analyzer *analyzer,
                                 const PrimExpr &owner_extent,
                                 DataType owner_dtype, DataType access_dtype,
-                                const std::string &op_name, const Span &span,
-                                bool allow_packed_fp4) {
-  if ((!IsByteAddressableIndexedType(owner_dtype) &&
-       !(allow_packed_fp4 && owner_dtype.is_scalar() &&
-         owner_dtype.is_float4_e2m1fn())) ||
-      !IsByteAddressableIndexedType(access_dtype)) {
-    Fail(op_name + " supports dtype-changing indexed views only for scalar "
-                   "byte-addressable storage types",
+                                const std::string &op_name, const Span &span) {
+  if (!IsByteAddressableIndexedType(owner_dtype) &&
+      !(owner_dtype.is_scalar() && owner_dtype.is_float4_e2m1fn())) {
+    Fail(op_name + " requires scalar 8/16/32-bit or packed FP4 allocation "
+                   "storage for a dtype-changing indexed view",
+         span);
+  }
+  if (!IsByteAddressableIndexedType(access_dtype)) {
+    Fail(op_name + " requires a scalar byte-addressable 8/16/32-bit access "
+                   "type for a dtype-changing indexed view",
          span);
   }
   const int owner_bits = owner_dtype.bits();
@@ -1458,8 +1460,7 @@ IndexedMemoryOwner CheckIndexedMemoryOwner(const Buffer &source,
   }
   if (source->dtype.bits() != owner->dtype.bits()) {
     storage.extent = ConvertIndexedCapacity(
-        analyzer, storage.extent, owner->dtype, source->dtype, context, span,
-        /*allow_packed_fp4=*/true);
+        analyzer, storage.extent, owner->dtype, source->dtype, context, span);
   }
   CheckIndexedTypedView(analyzer, source, owner, storage.extent, context, span,
                         /*allow_strided=*/true);
