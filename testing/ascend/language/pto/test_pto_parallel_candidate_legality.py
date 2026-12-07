@@ -249,7 +249,7 @@ def misaligned_continuous_store_axis(A: T.Tensor((256,), "int8"), I: T.Tensor((2
 
 
 @pytest.mark.pto
-def test_candidate_rejects_misaligned_continuous_store():
+def test_candidate_keeps_baseline_axis_for_misaligned_continuous_store():
     _, captured = lower_case("misaligned_continuous_store_axis", misaligned_continuous_store_axis)
     assert_vector_axis(captured["VerifyParallelToPTO_before"], 0)
     converted = captured["VectorizeParallelToPTO_after"]
@@ -276,7 +276,7 @@ def row_stride_store_axis(stride):
 
 @pytest.mark.pto
 @pytest.mark.parametrize("stride,axis,scatters", [(129, 0, 1), (136, 1, 0)])
-def test_candidate_checks_continuous_store_alignment_for_each_row(stride, axis, scatters):
+def test_candidate_preserves_baseline_axis_for_row_stride_store(stride, axis, scatters):
     _, captured = lower_case("row_stride_store_axis", row_stride_store_axis(stride))
     assert_vector_axis(captured["VerifyParallelToPTO_before"], axis)
     assert len(calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vscatter")) == scatters
@@ -322,15 +322,18 @@ def manual_version_store_axis(stride, slot_size, versions):
 
 
 @pytest.mark.pto
-@pytest.mark.parametrize("stride,slot_size,versions,axis", [(129, 273, 2, 0), (129, 288, 1, 0), (129, 288, 3, 0), (128, 273, 2, 1)])
-def test_candidate_checks_alignment_inside_manual_slots(stride, slot_size, versions, axis):
+@pytest.mark.parametrize(
+    "stride,slot_size,versions,axis,scatters", [(129, 273, 2, 0, 1), (129, 288, 1, 0, 1), (129, 288, 3, 0, 1), (128, 273, 2, 1, 0)]
+)
+def test_candidate_preserves_baseline_axis_inside_manual_slots(stride, slot_size, versions, axis, scatters):
     _, captured = lower_case("manual_version_store_axis", manual_version_store_axis(stride, slot_size, versions))
     assert_vector_axis(captured["VerifyParallelToPTO_before"], axis)
-    assert len(calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vscatter")) == (axis == 0)
+    assert len(calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vscatter")) == scatters
+    assert len(calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vstore")) == 1 - scatters
 
 
 @T.prim_func
-def cross_version_slot_store_axis(A: T.Tensor((128,), "float16"), C: T.Tensor((2, 144), "float16")):
+def tail_version_slot_store_axis(A: T.Tensor((128,), "float16"), C: T.Tensor((2, 144), "float16")):
     with T.Kernel(1):
         x = T.alloc_shared((128,), "float16")
         y = T.alloc_shared((2, 129), "float16")
@@ -345,11 +348,34 @@ def cross_version_slot_store_axis(A: T.Tensor((128,), "float16"), C: T.Tensor((2
 
 @pytest.mark.pto
 @pytest.mark.parametrize("auto_schedule", [False, True])
-def test_candidate_rejects_continuous_store_across_version_slot(auto_schedule):
-    _, captured = lower_case("cross_version_slot_store_axis", cross_version_slot_store_axis, auto_schedule=auto_schedule)
-    assert_vector_axis(captured["VerifyParallelToPTO_before"], 0)
+def test_candidate_keeps_continuous_tail_within_version_slot(auto_schedule):
+    # Only two lanes write, at [96,98) or [112,114) in the 129-element slot.
+    _, captured = lower_case("tail_version_slot_store_axis", tail_version_slot_store_axis, auto_schedule=auto_schedule)
+    assert_vector_axis(captured["VerifyParallelToPTO_before"], 1)
     converted = captured["VectorizeParallelToPTO_after"]
-    assert len(calls(converted, "tl.vmi.vscatter")) == 1
+    assert len(calls(converted, "tl.vmi.vstore")) == 1
+    assert not calls(converted, "tl.vmi.vscatter")
+
+
+@pytest.mark.pto
+def test_flat_store_cannot_span_two_padded_version_slots():
+    @T.prim_func
+    def crossing_store(A: T.Tensor((128,), "float16"), C: T.Tensor((2, 129), "float16")):
+        with T.Kernel(1):
+            x = T.alloc_shared((128,), "float16")
+            y = T.alloc_shared((2, 129), "float16")
+            T.annotate_manual_multi_buffer(y)
+            flat = tvm.tirx.decl_buffer((258,), "float16", data=y.data, scope="shared.dyn")
+            T.copy(A, x)
+            T.copy(C, y)
+            with T.SimdVF(lanes=128):
+                for j in T.Parallel(2):
+                    flat[128 + j] = x[j]
+            T.copy(y, C)
+
+    # Elements 128 and 129 straddle the logical slot boundary and the padding.
+    with pytest.raises(tvm.error.TVMError, match="padded versioned storage requires a leading version axis"):
+        lower_case("crossing_store", crossing_store)
 
 
 @T.prim_func

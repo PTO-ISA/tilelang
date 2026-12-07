@@ -1628,6 +1628,107 @@ bool IsLinearUbLayout(const Buffer &buffer, const Layout &layout) {
                              buffer.OffsetOf(indices)[0]);
 }
 
+void EnterPtoAssumption(WithGroup<arith::ConstraintContext> *scope,
+                        arith::Analyzer *analyzer, const AttrStmtNode *attr) {
+  if (attr->attr_key == tirx::attr::tilelang_assume) {
+    auto condition = Downcast<PrimExpr>(attr->node);
+    if (IsSafelyReevaluableValue(condition))
+      scope->Emplace(analyzer, condition, /*is_assume=*/true);
+  }
+}
+
+void EnterPtoBranchCondition(WithGroup<arith::ConstraintContext> *scope,
+                             arith::Analyzer *analyzer,
+                             const PrimExpr &condition, bool then_branch,
+                             const Map<Var, PrimExpr> &bind_env) {
+  Optional<PrimExpr> resolved_condition;
+  try {
+    resolved_condition = ResolveIndexAliases(condition, bind_env);
+  } catch (const PtoAnalysisError &) {
+    return;
+  }
+  if (!resolved_condition.defined() ||
+      !resolved_condition.value().dtype().is_bool() ||
+      !resolved_condition.value().dtype().is_scalar() ||
+      !IsSafelyReevaluableValue(resolved_condition.value())) {
+    return;
+  }
+  scope->Emplace(analyzer,
+                 then_branch ? resolved_condition.value()
+                             : Not(resolved_condition.value()),
+                 /*is_assume=*/true);
+}
+
+namespace {
+void BindPtoExtent(arith::Analyzer *proof, const Var &var, int64_t extent) {
+  proof->Bind(var, Range::FromMinExtent(make_zero(var.dtype()),
+                                        IntImm(var.dtype(), extent)));
+}
+
+} // namespace
+
+const char *PtoContinuousStoreAlignmentError(
+    const MemoryAccess &access, const Var &loop_var,
+    const PtoInverseMapping &mapping, const Map<Var, PrimExpr> &bind_env,
+    const std::vector<Buffer> &allocations,
+    const Map<Var, int> &buffer_versions, arith::Analyzer *analyzer) {
+  const DataType dtype = access.buffer->dtype;
+  const int bits = dtype.bits();
+  if (dtype.is_bool() || !IsSupportedStorageElementDType(dtype)) {
+    return nullptr;
+  }
+
+  auto proof = analyzer->Clone();
+  BindPtoExtent(proof.get(), mapping.chunk_var, mapping.chunk_count);
+  if (auto kept = mapping.SerialVar())
+    BindPtoExtent(proof.get(), *kept, mapping.SerialExtent());
+  analyzer = proof.get();
+  auto offset = ResolveIndexAliases(access.original_offset, bind_env);
+  if (!offset) {
+    return "continuous store start is not provably 32-byte aligned";
+  }
+  PrimExpr lane_zero = SubstituteVar(mapping.index_expr, mapping.lane_var.get(),
+                                     make_zero(mapping.lane_var.dtype()));
+  PrimExpr start = SubstituteVar(*offset, loop_var.get(), lane_zero);
+  const DataType wide = DataType::Int(64);
+  PrimExpr bit_offset = cast(wide, start) * bits;
+
+  // Buffer-version layout may pad each slot to 32 bytes. Account for the
+  // slot-local address before deciding whether the continuous store is safe.
+  constexpr int kAlignmentBits = 256;
+  auto versions = buffer_versions.Get(access.buffer->data);
+  if (versions && *versions > 1) {
+    for (const Buffer &owner : allocations) {
+      if (!owner->data.same_as(access.buffer->data) || owner->shape.empty() ||
+          !analyzer->CanProveEqual(owner->shape[0], *versions)) {
+        continue;
+      }
+      PrimExpr slot_bits =
+          make_const(wide, owner->dtype.bits() * owner->dtype.lanes());
+      for (size_t axis = 1; axis < owner->shape.size(); ++axis) {
+        slot_bits = slot_bits * cast(wide, owner->shape[axis]);
+      }
+      if (!analyzer->CanProveEqual(floormod(slot_bits, kAlignmentBits), 0)) {
+        PrimExpr origin = cast(wide, owner->elem_offset) *
+                          (owner->dtype.bits() * owner->dtype.lanes());
+        PrimExpr within_slot = indexmod(bit_offset - origin, slot_bits);
+        // Vectorize describes only active lanes in a tail descriptor.
+        PrimExpr span_bits =
+            mapping.ActiveLanes(cast(wide, mapping.chunk_var)) * bits;
+        if (!analyzer->CanProve(within_slot <= slot_bits - span_bits)) {
+          return "continuous store descriptor does not "
+                 "provably fit within one padded version slot";
+        }
+        bit_offset = origin + within_slot;
+      }
+      break;
+    }
+  }
+  if (!analyzer->CanProveEqual(floormod(bit_offset, kAlignmentBits), 0))
+    return "continuous store start is not provably 32-byte aligned";
+  return nullptr;
+}
+
 namespace {
 
 Optional<PrimExpr> IntegerWideningInput(const PrimExpr &expr) {
@@ -1658,11 +1759,6 @@ PrimExpr StripIndexWidening(const MemoryAccess &access,
     }
     native = *input;
   }
-}
-
-void BindPtoExtent(arith::Analyzer *proof, const Var &var, int64_t extent) {
-  proof->Bind(var, Range::FromMinExtent(make_zero(var.dtype()),
-                                        IntImm(var.dtype(), extent)));
 }
 
 // Inactive tail lanes may produce arbitrary offsets. Try the rectangular
@@ -2225,6 +2321,7 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(const MemoryAccess &access,
                                           arith::Analyzer *analyzer,
                                           const Map<Var, int> &buffer_versions,
                                           const Map<Var, PrimExpr> &bind_env) {
+  CheckPtoIndexedDType(access.buffer->dtype);
   if (!IsSupportedAddressExpr(access.original_offset)) {
     throw PtoAnalysisError(
         "complete indexed offset contains an unsupported call or index load");

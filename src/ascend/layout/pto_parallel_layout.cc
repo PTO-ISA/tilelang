@@ -219,76 +219,6 @@ std::string CheckValueOperation(const PtoAccessCollector::ValueOperation &op,
   return {};
 }
 
-void CheckContinuousStore(const MemoryAccess &access, const Var &loop_var,
-                          const PtoInverseMapping &mapping,
-                          const Map<Var, PrimExpr> &bind_env,
-                          const std::vector<Buffer> &allocations,
-                          const Map<Var, int> &buffer_versions,
-                          arith::Analyzer *analyzer) {
-  const DataType dtype = access.buffer->dtype;
-  const int bits = dtype.bits();
-  if (dtype.is_bool() || !IsSupportedStorageElementDType(dtype)) {
-    return;
-  }
-  // Resolve aliases from the whole address, including view metadata, before
-  // substituting the selected coordinate at lane zero.
-  auto offset = ResolveIndexAliases(access.original_offset, bind_env);
-  if (!offset) {
-    throw PtoAnalysisError("continuous store start is not provably "
-                           "32-byte aligned");
-  }
-  PrimExpr lane_zero = SubstituteVar(mapping.index_expr, mapping.lane_var.get(),
-                                     make_zero(mapping.lane_var.dtype()));
-  PrimExpr start = SubstituteVar(*offset, loop_var.get(), lane_zero);
-  const DataType wide = DataType::Int(64);
-  PrimExpr bit_offset = cast(wide, start) * bits;
-
-  // UB allocation bases are aligned. Version padding can change the slot
-  // start, but it preserves the offset within that slot.
-  constexpr int kAlignmentBits = 256;
-  auto versions = buffer_versions.Get(access.buffer->data);
-  if (versions && *versions > 1) {
-    for (const Buffer &owner : allocations) {
-      if (!owner->data.same_as(access.buffer->data) || owner->shape.empty() ||
-          !analyzer->CanProveEqual(owner->shape[0], *versions)) {
-        continue;
-      }
-      PrimExpr slot_bits =
-          make_const(wide, owner->dtype.bits() * owner->dtype.lanes());
-      for (size_t axis = 1; axis < owner->shape.size(); ++axis) {
-        slot_bits = slot_bits * cast(wide, owner->shape[axis]);
-      }
-      if (!analyzer->CanProveEqual(floormod(slot_bits, kAlignmentBits), 0)) {
-        PrimExpr origin = cast(wide, owner->elem_offset) *
-                          (owner->dtype.bits() * owner->dtype.lanes());
-        PrimExpr within_slot = indexmod(bit_offset - origin, slot_bits);
-        // Match the descriptor extent emitted by VectorizeParallelToPTO.
-        // Bind chunk_var locally so ActiveLanes simplifies even if the caller
-        // did not bind it in analyzer.
-        auto chunk_proof = analyzer->Clone();
-        chunk_proof->Bind(
-            mapping.chunk_var,
-            Range::FromMinExtent(
-                make_zero(mapping.chunk_var.dtype()),
-                IntImm(mapping.chunk_var.dtype(), mapping.chunk_count)));
-        PrimExpr span_lanes =
-            mapping.ActiveLanes(cast(wide, mapping.chunk_var));
-        PrimExpr span_bits = span_lanes * bits;
-        if (!chunk_proof->CanProve(within_slot <= slot_bits - span_bits)) {
-          throw PtoAnalysisError("continuous store descriptor does not "
-                                 "provably fit within one padded version slot");
-        }
-        bit_offset = origin + within_slot;
-      }
-      break;
-    }
-  }
-  if (!analyzer->CanProveEqual(floormod(bit_offset, kAlignmentBits), 0)) {
-    throw PtoAnalysisError("continuous store start is not provably "
-                           "32-byte aligned");
-  }
-}
-
 // 2D layout candidate. Both dimensions are tried with their canonical mapping
 // — selected coordinate `q * L + lane`, the other coordinate left as-is — over
 // the bound lane/chunk/kept ranges. Verify and Vectorize consume the same
@@ -397,9 +327,11 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
           }
         } else if (access.is_write &&
                    IsOrdinaryUbScope(access.buffer.scope())) {
-          CheckContinuousStore(analysis, selected_var, mapping, access.bind_env,
-                               active_allocations, buffer_versions,
-                               store_proof.get());
+          if (const char *reason = PtoContinuousStoreAlignmentError(
+                  analysis, selected_var, mapping, access.bind_env,
+                  active_allocations, buffer_versions, analyzer)) {
+            throw PtoAnalysisError(reason);
+          }
         }
       } catch (const PtoAnalysisError &err) {
         std::ostringstream oss;
