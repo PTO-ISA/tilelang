@@ -204,7 +204,7 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
 struct IndexedMemoryOwner {
   Buffer buffer;
   PrimExpr origin;
-  PrimExpr extent;
+  PrimExpr extent; // Counted in access elements, including for a packed owner.
 };
 
 /*! Shared UB descriptor primitives for the explicit VMI legalization path. */
@@ -234,17 +234,26 @@ IndexedMemoryOwner CheckIndexedAllocationStorage(arith::Analyzer *analyzer,
                                                  const std::string &op_name,
                                                  const Span &span);
 
+/*! Convert a checked allocation capacity to whole byte-addressable access
+ * elements. The allocation may itself use packed FP4 storage. */
+PrimExpr ConvertIndexedCapacity(arith::Analyzer *analyzer,
+                                const PrimExpr &extent, DataType owner_dtype,
+                                DataType access_dtype,
+                                const std::string &context, const Span &span);
+
 /*! Prove a dtype-changing view lies within the allocation. */
 void CheckIndexedTypedView(arith::Analyzer *analyzer, const Buffer &view,
                            const Buffer &owner, const PrimExpr &typed_extent,
-                           const std::string &op_name, const Span &span);
+                           const std::string &op_name, const Span &span,
+                           bool allow_strided = false);
 
 /*! Find the unique active allocation sharing the source buffer's data Var. */
 Buffer FindAllocationOwner(const std::vector<Buffer> &active_allocations,
                            const Buffer &source, const std::string &op_name,
                            const Span &span = Span());
 
-/*! Check that an allocation can describe a same-width Parallel access. */
+/*! Check that an allocation can describe the indexed Parallel access in view
+ * elements. */
 IndexedMemoryOwner CheckIndexedMemoryOwner(const Buffer &source,
                                            const Buffer &owner,
                                            arith::Analyzer *analyzer,
@@ -261,7 +270,7 @@ IndexedMemoryOwner DescribeIndexedMemoryOwner(const Buffer &source,
 /*! Build a whole-owner may-access descriptor. Scatter does not assert dense or
  * unconditional write coverage through this descriptor. */
 PrimExpr MakeIndexedMemoryDescriptor(const IndexedMemoryOwner &owner,
-                                     bool is_write,
+                                     DataType access_dtype, bool is_write,
                                      const Optional<PrimExpr> &version = {},
                                      const Optional<PrimExpr> &extent = {});
 

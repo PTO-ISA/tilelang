@@ -1016,59 +1016,6 @@ void CheckIndexedAddressSnapshot(const AccessAddress &address,
   }
 }
 
-bool IsByteAddressableIndexedType(DataType dtype) {
-  return dtype.is_scalar() && !dtype.is_bool() && !dtype.is_float4_e2m1fn() &&
-         (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32);
-}
-
-void CheckInt64ProductBound(arith::Analyzer *analyzer, const PrimExpr &value,
-                            int64_t factor, const std::string &op_name,
-                            const Span &span) {
-  int64_t bound = analyzer->const_int_bound(value)->max_value;
-  if (bound == arith::ConstIntBound::kPosInf ||
-      bound > std::numeric_limits<int64_t>::max() / factor) {
-    Fail(op_name + " cannot represent the owner bit capacity within int64 when "
-                   "changing the descriptor element type",
-         span);
-  }
-}
-
-PrimExpr ConvertOwnerCapacity(arith::Analyzer *analyzer,
-                              const PrimExpr &owner_extent,
-                              DataType owner_dtype, DataType access_dtype,
-                              const std::string &op_name, const Span &span) {
-  if (!IsByteAddressableIndexedType(owner_dtype) ||
-      !IsByteAddressableIndexedType(access_dtype)) {
-    Fail(op_name + " supports dtype-changing indexed views only for scalar "
-                   "byte-addressable storage types",
-         span);
-  }
-  int64_t owner_bits = owner_dtype.bits();
-  int64_t access_bits = access_dtype.bits();
-  CheckInt64ProductBound(analyzer, owner_extent, owner_bits, op_name, span);
-  arith::Analyzer local_analyzer;
-  PrimExpr owner_bits_expr = make_const(owner_extent.dtype(), owner_bits);
-  PrimExpr access_bits_expr = make_const(owner_extent.dtype(), access_bits);
-  PrimExpr zero = make_const(owner_extent.dtype(), 0);
-  PrimExpr bit_capacity =
-      local_analyzer.Simplify(owner_extent * owner_bits_expr);
-  if (!analyzer->CanProve(FloorMod(bit_capacity, access_bits_expr) == zero)) {
-    Fail(op_name +
-             " cannot convert the whole-owner capacity to the access element "
-             "type without truncating bits",
-         span);
-  }
-  PrimExpr extent =
-      local_analyzer.Simplify(FloorDiv(bit_capacity, access_bits_expr));
-  if (!analyzer->CanProve(extent > 0)) {
-    Fail(op_name +
-             " cannot prove a positive whole-owner capacity in the access "
-             "element type",
-         span);
-  }
-  return extent;
-}
-
 Buffer MakeTypedOwnerView(const Buffer &owner, DataType access_dtype,
                           const PrimExpr &extent) {
   return Buffer(owner->data, access_dtype, {extent}, {}, IntConst(0),
@@ -1093,8 +1040,8 @@ pto::IndexedMemoryOwner ValidateIndexedOwner(arith::Analyzer *analyzer,
   }
 
   PrimExpr typed_extent =
-      ConvertOwnerCapacity(analyzer, owner_storage.extent, owner->dtype,
-                           address.buffer->dtype, op_name, span);
+      pto::ConvertIndexedCapacity(analyzer, owner_storage.extent, owner->dtype,
+                                  address.buffer->dtype, op_name, span);
   pto::CheckIndexedTypedView(analyzer, address.buffer, owner, typed_extent,
                              op_name, span);
   Buffer typed_owner =
@@ -1665,7 +1612,8 @@ private:
 
     // The owner descriptor replaces any existing caller-declared extent. All
     // other operands are unchanged; vector offsets never enter scalar D.
-    PrimExpr pointer = pto::MakeIndexedMemoryDescriptor(owner, !is_gather);
+    PrimExpr pointer = pto::MakeIndexedMemoryDescriptor(
+        owner, owner.buffer->dtype, !is_gather);
     Array<PrimExpr> args;
     args.reserve(call->args.size());
     for (size_t index = 0; index < call->args.size(); ++index) {
