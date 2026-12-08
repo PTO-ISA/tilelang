@@ -147,8 +147,10 @@ public:
       return StmtExprMutator::VisitStmt_(op);
     }
     // Clearing must precede the fold: folding builds stores without the field.
-    Stmt normalized =
-        HasParallelUnit(op->body) ? NormalizePredicates(op->body) : op->body;
+    auto scan = pto::ScanPtoRegion(op->body);
+    Stmt normalized = (HasParallelUnit(op->body) || scan.has_region_float_math)
+                          ? NormalizePredicates(op->body)
+                          : op->body;
     // No region-level gate: every rewrite below is gated on `in_parallel_`, so
     // a hand-written VMI region (SIMD_VF without a unit) stays untouched.
     bool saved = in_simd_vf_;

@@ -180,12 +180,13 @@ def runtime_float_computation_axis(
 
 
 @pytest.mark.pto
-def test_candidate_keeps_runtime_float_computation_vectorized():
+def test_candidate_can_broadcast_runtime_float_computation():
     _, captured = lower_case("runtime_float_computation_axis", runtime_float_computation_axis)
-    assert_vector_axis(captured["VerifyParallelToPTO_before"], 1)
+    assert_vector_axis(captured["VerifyParallelToPTO_before"], 0)
     converted = captured["VectorizeParallelToPTO_after"]
-    assert len(calls(converted, "tl.vmi.vadd")) == 1
-    assert not calls(converted, "tl.vmi.vscatter")
+    adds = [add for add in calls(converted, "tl.vmi.vadd") if add.dtype.type_code == tvm.DataType("float32").type_code]
+    assert len(adds) == 1 and adds[0].dtype.lanes == 1
+    assert len(calls(converted, "tl.vmi.vscatter")) == 2
 
 
 @T.prim_func

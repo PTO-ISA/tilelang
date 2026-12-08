@@ -909,6 +909,7 @@ private:
     // definition environment, classification cache and guards.
     pto_analysis::LaneUseContext MakeLaneUseContext() {
       pto_analysis::LaneUseContext ctx;
+      ctx.scalar_address = checking_address_;
       ctx.storage_values = &parent_->reducers_.storage_values;
       ctx.value_infos = &value_infos_;
       ctx.storage = &parent_->storage_;
@@ -1074,10 +1075,6 @@ private:
         oss << what << " has unsupported scalar dtype " << value.dtype();
         parent_->Fail("dtype", oss.str());
       }
-      if (parent_->reducers_.accumulators.empty())
-        return use == pto::LaneUse::kVarying
-                   ? pto::ValueInfo::Vmi(mapping_.lanes)
-                   : pto::ValueInfo{pto::ValueKind::kScalar, 1};
       return pto::AnalyzeComputeValue(value, &ctx);
     }
 
@@ -1272,7 +1269,8 @@ private:
       if (a == pto_analysis::LaneUse::kUnknown) {
         return;
       }
-      const bool vector_op = a == pto_analysis::LaneUse::kVarying;
+      const bool vector_op = a == pto_analysis::LaneUse::kVarying ||
+                             (!checking_address_ && pto::IsFloatFamily(dtype));
       if (pto_analysis::IsSupportedFloat8(dtype)) {
         std::ostringstream oss;
         oss << op_name << " on "
@@ -1318,7 +1316,8 @@ private:
         return;
       }
       bool vector_op = (a == pto_analysis::LaneUse::kVarying ||
-                        b == pto_analysis::LaneUse::kVarying);
+                        b == pto_analysis::LaneUse::kVarying ||
+                        (!checking_address_ && pto::IsFloatFamily(dtype)));
       // FP8 arithmetic is rejected in both forms, and deliberately before the
       // generic matrix: the conversion matrix admits FP8 operands, so "not in
       // the VMI op matrix" alone would be an opaque reason. No implicit
@@ -1394,17 +1393,21 @@ private:
             return;
           }
           pto_analysis::CastContext context;
-          if (use == pto_analysis::LaneUse::kUniform) {
+          context.allow_point_float_conversion =
+              !parent_->checking_address_ &&
+              parent_->mapping_.logical_extent == 1;
+          if (use == pto_analysis::LaneUse::kUniform &&
+              pto::IsPtoFloatToIndex(GetRef<PrimExpr>(op))) {
+            context.value_kind = pto::CastValueKind::kVectorVmi;
+            context.logical_lanes = 1;
+          } else if (use == pto_analysis::LaneUse::kUniform) {
             context.value_kind = pto_analysis::CastValueKind::kScalar;
             context.logical_lanes = 1;
           } else {
             context.value_kind = pto_analysis::CastValueKind::kVectorVmi;
-            context.logical_lanes = parent_->mapping_.lanes;
-            if (!parent_->parent_->reducers_.accumulators.empty()) {
-              auto ctx = parent_->MakeLaneUseContext();
-              context.logical_lanes =
-                  pto::AnalyzeComputeValue(op->value, &ctx).logical_lanes;
-            }
+            context.logical_lanes =
+                pto::AnalyzeComputeValue(op->value, &lane_context)
+                    .logical_lanes;
           }
           std::string why;
           auto plan = pto_analysis::PlanValueCast(op, context, &why);
@@ -1436,22 +1439,38 @@ private:
     // as store values and Bind RHSs, including for continuous accesses. Stop
     // at loads: their indices and physical view metadata are checked when the
     // unit visitor reaches that load.
-    void CheckAddressValues(const PrimExpr &address) {
-      PreOrderVisit(address, [&](const ObjectRef &node) {
-        if (node.as<BufferLoadNode>()) {
-          return false;
-        }
-        if (auto value = node.as<PrimExpr>()) {
-          const auto *cast = value->as<CastNode>();
-          if (!pto_analysis::IsFloatFamily(value->dtype()) &&
-              !(cast && pto_analysis::IsFloatFamily(cast->value.dtype()))) {
-            return true;
+    void CheckAddressValues(const PrimExpr &address, bool scalar_address) {
+      std::vector<PrimExpr> pending{address};
+      std::set<const VarNode *> visited;
+      checking_address_ = scalar_address;
+      while (!pending.empty()) {
+        PrimExpr expr = pending.back();
+        pending.pop_back();
+        PreOrderVisit(expr, [&](const ObjectRef &node) {
+          if (node.as<BufferLoadNode>()) {
+            return false;
           }
-          CheckComputeValue(*value, "address value");
-          return false;
-        }
-        return true;
-      });
+          // A saved integer coordinate can also be emitted as a scalar
+          // expression. Check its definition once, just like an inline index.
+          if (auto var = node.as<Var>();
+              var && pto::IsPtoIndexDType((*var).dtype()) &&
+              bind_env_.count(*var) && visited.insert(var->get()).second) {
+            pending.push_back(bind_env_[*var]);
+            return false;
+          }
+          if (auto value = node.as<PrimExpr>()) {
+            const auto *cast = value->as<CastNode>();
+            if (!pto_analysis::IsFloatFamily(value->dtype()) &&
+                !(cast && pto_analysis::IsFloatFamily(cast->value.dtype()))) {
+              return true;
+            }
+            CheckComputeValue(*value, "address value");
+            return false;
+          }
+          return true;
+        });
+      }
+      checking_address_ = false;
     }
 
     void VerifyFp4Access(const pto_analysis::MemoryAccess &access,
@@ -1517,13 +1536,13 @@ private:
                                              std::string(buffer->name));
         return;
       }
-      for (const PrimExpr &index : indices) {
-        CheckAddressValues(index);
-      }
       try {
         const bool packed = buffer->dtype == DataType::Float4E2M1FN();
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, bind_env_);
+        for (const PrimExpr &index : indices)
+          CheckAddressValues(index, access.pattern !=
+                                        pto_analysis::AccessPattern::kIndexed);
         if (packed) {
           VerifyFp4Access(access, predicate);
         }
@@ -1561,7 +1580,12 @@ private:
           if (expr.as<IntImmNode>())
             return;
           CheckDefinedVars(expr);
-          CheckAddressValues(expr);
+          if (pto::NeedsVmiIndexValue(expr, mapping_, bind_env_))
+            parent_->Fail(
+                "expression",
+                "view metadata requires a scalar; explicitly store the VMI "
+                "result in UB and reload it as a scalar of the same type");
+          CheckAddressValues(expr, true);
           if (!pto_analysis::IsSupportedAddressExpr(expr)) {
             parent_->Fail("expression",
                           "buffer `" + std::string(buffer->name) +
@@ -1593,6 +1617,7 @@ private:
     VerifyParallelToPTOImpl *parent_;
     const Var &loop_var_;
     const pto_analysis::PtoInverseMapping &mapping_;
+    bool checking_address_ = false;
     Map<Var, PrimExpr> bind_env_;
     int conditional_depth_ = 0;
     // Classification recorded at each Bind definition
@@ -1780,7 +1805,8 @@ private:
     // Shared region scan: same implementation as Vectorize.
     const Stmt &region = op->body;
     pto_analysis::PtoRegionScan scan = pto_analysis::ScanPtoRegion(region);
-    if (!scan.has_any_parallel && !scan.has_direct_reduce && !scan.has_fill) {
+    if (!scan.has_any_parallel && !scan.has_direct_reduce && !scan.has_fill &&
+        !scan.has_region_float_math) {
       // Pure hand-written VMI region (possibly with control flow): skipped
       // entirely; no lanes annotation required.
       defs_ = std::move(saved);
@@ -1813,7 +1839,8 @@ private:
     // Access-predicate admission, with the lexical facts a predicate may rest
     // on (enclosing loop ranges, scalar Bind values). A hand-written VMI region
     // without a unit keeps its old behaviour.
-    if (!units.empty()) {
+    if (!units.empty() || scan.has_region_float_math ||
+        !reducers_.accumulators.empty()) {
       AdmitPredicates(region);
     }
 
@@ -1942,7 +1969,7 @@ private:
                             reducers_.storage_values);
     for (const auto &[var, info] : region_values_)
       if (info.IsVmi())
-        mapping.vmi_registers.insert(var.get());
+        mapping.vmi_registers[var.get()] = info.logical_lanes;
     if (mapping.lanes != lanes) {
       std::ostringstream oss;
       oss << "layout lanes (" << mapping.lanes
@@ -2204,15 +2231,16 @@ private:
   pto::ValueInfo CheckRegionInput(const PrimExpr &value) {
     using pto::ValueKind;
     if (value.as<IntImmNode>() || value.as<FloatImmNode>())
-      return {};
+      return {ValueKind::kScalar, 1};
     if (const auto *var = value.as<VarNode>()) {
       auto it = region_values_.find(GetRef<Var>(var));
-      return it == region_values_.end() ? pto::ValueInfo{} : it->second;
+      return it == region_values_.end() ? pto::ValueInfo{ValueKind::kScalar, 1}
+                                        : it->second;
     }
     if (const auto *load = value.as<BufferLoadNode>()) {
-      if (load->predicate.defined() && !is_one(load->predicate.value()))
-        Fail("memory access", "region-level predicated load is unsupported");
       auto kind = storage_.Classify(load->buffer);
+      if (kind == pto::StorageClass::kUB)
+        CheckRegionAddress(load->buffer, load->indices);
       if (kind == pto::StorageClass::kExternal)
         storage_.ResolveSlot(load->buffer, load->indices, analyzer_);
       else if (kind != pto::StorageClass::kUB)
@@ -2224,41 +2252,77 @@ private:
                "VL-lane reducer state cannot be a region-level input");
         return it->second;
       }
-      return {};
+      return {ValueKind::kScalar, 1};
+    }
+    if (pto::IsPtoFloatToIndex(value)) {
+      const auto *cast = value.as<CastNode>();
+      CheckRegionInput(cast->value);
+      std::string why;
+      if (!pto::PlanValueCast(cast, {pto::CastValueKind::kVectorVmi, 1}, &why))
+        Fail("dtype", why);
+      return pto::ValueInfo::Vmi(1);
+    }
+    if (auto op = pto::MatchPtoRegionOp(value)) {
+      bool vector = pto::IsFloatFamily(value.dtype());
+      for (const auto &arg : op->operands)
+        vector |= CheckRegionInput(arg).IsVmi();
+      if (!vector)
+        return {ValueKind::kScalar, 1};
+      if (const auto *call = value.as<CallNode>())
+        pto::CheckPtoValueCall(GetRef<Call>(call));
+      else if (!pto::IsSupportedVectorBinaryOp(op->name, value.dtype()))
+        Fail("dtype",
+             std::string(op->name) + " has unsupported one-lane element type");
+      for (const auto &arg : op->operands)
+        pto::CheckBroadcastDType(arg.dtype(), op->name);
+      return pto::ValueInfo::Vmi(1);
     }
     Fail("expression",
          "ordinary data arithmetic outside Parallel unit is unsupported");
   }
 
-  void CheckRegionCondition(const PrimExpr &condition, const char *wrapper) {
-    SetRegionContext();
-    CheckRegionExprDefined(condition, std::string("region-level ") + wrapper +
-                                          " condition");
-    if (reducers_.accumulators.empty())
-      return;
-    DataType dtype = condition.dtype();
-    if (!dtype.is_scalar() ||
-        !(dtype.is_bool() || dtype.is_int() || dtype.is_uint()))
-      Fail("control flow",
-           std::string(wrapper) + " requires a scalar integer predicate");
-    // UsesVar also visits the data Var of each BufferLoad. A UB load keeps
-    // its scalar storage identity even if a one-lane vstore wrote the value.
-    UsesVar(condition, [&](const VarNode *node) {
+  void RequireScalar(const PrimExpr &expr, const std::string &use) {
+    CheckRegionExprDefined(expr, use);
+    UsesVar(expr, [&](const VarNode *node) {
       Var var = GetRef<Var>(node);
-      auto alias = region_values_.find(var);
-      auto storage = reducers_.storage_values.find(var);
-      if ((alias != region_values_.end() && alias->second.IsVmi()) ||
-          (storage != reducers_.storage_values.end() &&
-           storage->second.IsVmi())) {
-        std::ostringstream message;
-        message
-            << "region-level " << wrapper << " condition " << condition
-            << " depends on VMI value " << var
-            << "; use a scalar predicate or compare the result inside Parallel";
-        Fail("control flow", message.str());
+      if (pto::GetValueInfo(var, region_values_).IsVmi() ||
+          pto::GetValueInfo(var, reducers_.storage_values).IsVmi()) {
+        Fail("expression", use + " depends on VMI value " +
+                               std::string(var->name_hint) +
+                               "; explicitly store the result in UB and reload "
+                               "it as a scalar of the same type");
       }
       return false;
     });
+    PostOrderVisit(expr, [&](const ObjectRef &node) {
+      if (auto part = node.as<PrimExpr>();
+          part &&
+          (pto::MatchPtoFloatOp(*part) || pto::IsPtoFloatToIndex(*part))) {
+        Fail("expression",
+             use + " requires a scalar; explicitly store the VMI result in UB "
+                   "and reload it as a scalar of the same type");
+      }
+    });
+  }
+
+  void CheckRegionAddress(const Buffer &buffer,
+                          const Array<PrimExpr> &indices) {
+    for (const PrimExpr &expr : indices)
+      RequireScalar(expr, "region-level buffer address");
+    for (const PrimExpr &expr :
+         pto_analysis::PtoAddressMetadata(buffer, indices))
+      RequireScalar(expr, "region-level buffer address");
+  }
+
+  void CheckRegionCondition(const PrimExpr &condition, const char *wrapper) {
+    SetRegionContext();
+    if (!condition.dtype().is_scalar() ||
+        !(condition.dtype().is_bool() || condition.dtype().is_int() ||
+          condition.dtype().is_uint()))
+      Fail("control flow",
+           std::string(wrapper) + " requires a scalar integer predicate");
+    RequireScalar(condition,
+                  std::string("region-level ") + wrapper + " condition");
   }
 
   void WalkRegion(const Stmt &stmt, const std::vector<For> &units,
@@ -2291,10 +2355,10 @@ private:
       // The step is one as well (the base statement visitors do
       // not descend into For::step).
       SetRegionContext();
-      CheckRegionExprDefined(for_node->min, "serial loop min");
-      CheckRegionExprDefined(for_node->extent, "serial loop extent");
+      RequireScalar(for_node->min, "serial loop min");
+      RequireScalar(for_node->extent, "serial loop extent");
       if (for_node->step.defined()) {
-        CheckRegionExprDefined(for_node->step.value(), "serial loop step");
+        RequireScalar(for_node->step.value(), "serial loop step");
       }
       std::set<const VarNode *> saved = defs_;
       auto saved_values = region_values_;
@@ -2313,8 +2377,7 @@ private:
       // walked; an assertion *inside* a unit stays rejected by the unit
       // statement visitor.
       SetRegionContext();
-      CheckRegionExprDefined(assertion->condition,
-                             "region-level assert condition");
+      RequireScalar(assertion->condition, "region-level assert condition");
       return;
     }
     if (const auto *seq = stmt.as<SeqStmtNode>()) {
@@ -2329,11 +2392,10 @@ private:
       SetRegionContext();
       if (auto ne = attr->node.try_cast<ObjectRef>()) {
         if (const auto *pe = ne.value().as<PrimExprNode>()) {
-          CheckRegionExprDefined(GetRef<PrimExpr>(pe),
-                                 "region-level AttrStmt metadata");
+          RequireScalar(GetRef<PrimExpr>(pe), "region-level AttrStmt metadata");
         }
       }
-      CheckRegionExprDefined(attr->value, "region-level AttrStmt metadata");
+      RequireScalar(attr->value, "region-level AttrStmt metadata");
       // The body is a nested statement scope.
       {
         std::set<const VarNode *> saved = defs_;
@@ -2403,7 +2465,8 @@ private:
              "lowering inside SIMD_VF; put the casts directly in T.fill or "
              "use a lane-varying T.Parallel value");
       }
-      if (!reducers_.accumulators.empty())
+      if (!reducers_.accumulators.empty() ||
+          pto::NeedsRegionValueLowering(bind->value, region_values_))
         region_values_[bind->var] = CheckRegionInput(bind->value);
       defs_.insert(bind->var.get());
       return;
@@ -2425,11 +2488,11 @@ private:
     if (const auto *store = stmt.as<BufferStoreNode>()) {
       SetRegionContext();
       CheckRegionExprDefined(store->value, "region-level store value");
-      if (!reducers_.accumulators.empty()) {
+      if (!reducers_.accumulators.empty() ||
+          pto::NeedsRegionValueLowering(store->value, region_values_)) {
         auto info = CheckRegionInput(store->value);
-        if (store->predicate.defined() && !is_one(store->predicate.value()))
-          Fail("memory access", "region-level predicated store is unsupported");
         auto kind = storage_.Classify(store->buffer);
+
         if (kind != pto::StorageClass::kExternal &&
             kind != pto::StorageClass::kUB)
           Fail("memory access", "unsupported region-level destination storage");
@@ -2459,9 +2522,7 @@ private:
             store->buffer.scope() == "local.var")
           storage_.ResolveSlot(store->buffer, store->indices, analyzer_);
       }
-      for (const auto &idx : store->indices) {
-        CheckRegionExprDefined(idx, "region-level store index");
-      }
+      CheckRegionAddress(store->buffer, store->indices);
       // The predicate (references and provable truth) is admitted by
       // AdmitPredicates for every load and store alike.
       return;

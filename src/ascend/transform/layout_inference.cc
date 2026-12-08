@@ -1287,6 +1287,8 @@ private:
       if (const auto *load = op->value.as<BufferLoadNode>()) {
         if (values.results.count(load->buffer->data))
           values.aliases[op->var] = pto::ValueInfo::Vmi(1);
+      } else if (pto::NeedsRegionValueLowering(op->value, values.aliases)) {
+        values.aliases[op->var] = pto::ValueInfo::Vmi(1);
       } else if (auto var = op->value.as<Var>();
                  var && values.aliases.count(var.value())) {
         values.aliases[op->var] = pto::ValueInfo::Vmi(1);

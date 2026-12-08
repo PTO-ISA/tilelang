@@ -929,8 +929,6 @@ def _runtime_uniform_float_kernel(n, lanes):
             T.copy(S, s_ub)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(n):
-                    # Both operands are runtime lane-uniform floats: this
-                    # stays scalar and must be rejected at Verify.
                     c_ub[i] = s_ub[0] / s_ub[1]
             T.copy(c_ub, C)
 
@@ -938,12 +936,139 @@ def _runtime_uniform_float_kernel(n, lanes):
 
 
 @pytest.mark.pto
-def test_verify_runtime_uniform_float_div_rejected():
-    with pytest.raises(
-        Exception,
-        match=r"runtime lane-uniform float computation.*scalar float ALU",
-    ):
-        _lower(_runtime_uniform_float_kernel(256, 128), target="pto")
+def test_uniform_float_div_broadcasts_one_result():
+    mod, _ = _lower_capture(_runtime_uniform_float_kernel(256, 128))
+    _assert_singleton_broadcast(mod, "tl.vmi.vdiv")
+
+
+def _assert_singleton_broadcast(mod, operation):
+    calls = _vmi_calls(mod)
+    (op,) = calls[operation]
+    producers = {b.var: b.value for b in _collect(mod, lambda n: isinstance(n, tvm.tirx.Bind))}
+    mask = producers[op.args[-1]]
+    assert op.dtype.lanes == 1 and int(mask.args[0]) == int(mask.annotations["size"]) == 1
+    (store,) = calls["tl.vmi.vstore"]
+    broadcast = producers[store.args[0]]
+    assert broadcast.op.name == "tl.vmi.vbrc" and producers[broadcast.args[0]].same_as(op)
+    assert int(broadcast.annotations["group"]) == 1 and int(broadcast.annotations["size"]) == 128
+
+
+def _single_element_float_kernel(parallel, offset, dtype):
+    @T.prim_func
+    def main(A: T.Tensor((128,), dtype), O: T.Tensor((128,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), dtype)
+            out = T.alloc_shared((128,), dtype)
+            T.copy(A, a)
+            T.copy(O, out)
+            with T.SimdVF(lanes=128):
+                if parallel:
+                    for i in T.Parallel(1):
+                        out[i + offset] = T.sqrt(a[offset] * T.Cast(dtype, 0.25))
+                else:
+                    out[offset] = T.sqrt(a[offset] * T.Cast(dtype, 0.25))
+            T.copy(out, O)
+
+    return main
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("parallel", [False, True], ids=["vf", "parallel1"])
+@pytest.mark.parametrize("offset", [0, 1, 127])
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+def test_single_element_float_arithmetic(parallel, offset, dtype):
+    mod, _ = _lower_capture(_single_element_float_kernel(parallel, offset, dtype))
+    calls = _vmi_calls(mod)
+    binds = {b.var: b.value for b in _collect(mod, lambda n: isinstance(n, tvm.tirx.Bind))}
+    (load,) = calls["tl.vmi.vload"]
+    (store,) = calls["tl.vmi.vstore"]
+    (mul,) = calls["tl.vmi.vmul"]
+    (sqrt,) = calls["tl.vmi.vsqrt"]
+    assert int(load.annotations["size"]) == int(load.args[0].args[1]) == 1
+    assert binds[mul.args[0]].same_as(load) and binds[sqrt.args[0]].same_as(mul)
+    assert binds[store.args[0]].same_as(sqrt) and len(store.args) == 3
+    assert int(store.args[1].args[1]) == 1
+    mask = binds[mul.args[-1]]
+    assert mask.op.name == "tl.vmi.create_mask" and int(mask.args[0]) == int(mask.annotations["size"]) == 1
+    assert sqrt.args[-1].same_as(mul.args[-1]) and mul.dtype.lanes == sqrt.dtype.lanes == 1
+
+
+def _single_element_float_cast_kernel(offset):
+    @T.prim_func
+    def main(A: T.Tensor((128,), "float32"), O: T.Tensor((128,), "float16")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            out = T.alloc_shared((128,), "float16")
+            T.copy(A, a)
+            T.copy(O, out)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(1):
+                    out[offset + i] = T.cast(a[offset + i] + T.float32(1), "float16")
+            T.copy(out, O)
+
+    return main
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("offset", [0, 127])
+def test_single_element_float_cast(offset):
+    mod, _ = _lower_capture(_single_element_float_cast_kernel(offset))
+    calls = _vmi_calls(mod)
+    (load,) = calls["tl.vmi.vload"]
+    (convert,) = calls["tl.vmi.vcvt"]
+    (store,) = calls["tl.vmi.vstore"]
+    assert int(load.annotations["size"]) == convert.dtype.lanes == 1
+    assert len(store.args) == 3 and int(store.args[1].args[1]) == 1
+
+
+def _guarded_point_kernel():
+    @T.prim_func
+    def main(A: T.Tensor((128,), "float32"), O: T.Tensor((128,), "float32"), k: T.int32):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            out = T.alloc_shared((128,), "float32")
+            T.copy(A, a)
+            T.copy(O, out)
+            with T.SimdVF(lanes=128):
+                if k >= 0 and k < 128:
+                    scale = T.bind(a[k] * T.float32(0.25))
+                    out[k] = T.sqrt(scale)
+            T.copy(out, O)
+
+    return main
+
+
+@pytest.mark.pto
+def test_guarded_point_load_stays_inside_if():
+    mod, _ = _lower_capture(_guarded_point_kernel())
+    (load,) = _vmi_calls(mod)["tl.vmi.vload"]
+    branches = _collect(mod, lambda n: isinstance(n, tvm.tirx.IfThenElse))
+    guarded = []
+    for branch in branches:
+        tvm.tirx.stmt_functor.post_order_visit(branch.then_case, guarded.append)
+    assert any(load.same_as(node) for node in guarded)
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("saved", [False, True], ids=["inline", "bind"])
+def test_single_iteration_scalar_float_in_address_is_rejected(saved):
+    @T.prim_func
+    def main(A: T.Tensor((128,), "float32"), C: T.Tensor((1,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            c = T.alloc_shared((1,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(1):
+                    if saved:
+                        offset = T.bind(T.reinterpret(a[0] + T.float32(1), "uint32") & T.uint32(15))
+                        c[i] = a[offset]
+                    else:
+                        c[i] = a[T.reinterpret(a[0] + T.float32(1), "uint32") & T.uint32(15)]
+            T.copy(c, C)
+
+    with pytest.raises(Exception, match=r"VerifyParallelToPTO.*runtime lane-uniform float computation"):
+        _lower(main, target="pto")
 
 
 def _integer_bitwise_kernel(dtype, bits, extent, uniform=False):
@@ -1102,11 +1227,7 @@ def _chunk_uniform_float_kernel(n, lanes):
             T.copy(A, a_ub)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(n):
-                    # The address is uniform within a chunk (i // 128 * 128)
-                    # but the expression mentions the loop var. The
-                    # lane-use analysis classifies the load as uniform, so
-                    # the float arithmetic must be rejected even though a
-                    # syntactic loop-var check would have skipped it.
+                    # Each 128-element chunk reads a different base.
                     c_ub[i] = a_ub[(i // 128) * 128] + 1.0
             T.copy(c_ub, C)
 
@@ -1114,9 +1235,6 @@ def _chunk_uniform_float_kernel(n, lanes):
 
 
 @pytest.mark.pto
-def test_chunk_uniform_float_rejected():
-    with pytest.raises(
-        Exception,
-        match=r"runtime lane-uniform float computation.*scalar float ALU",
-    ):
-        _lower(_chunk_uniform_float_kernel(256, 128), target="pto")
+def test_chunk_uniform_float_broadcast():
+    mod, _ = _lower_capture(_chunk_uniform_float_kernel(256, 128))
+    _assert_singleton_broadcast(mod, "tl.vmi.vadd")
