@@ -4,6 +4,7 @@
  */
 
 #include "pto_parallel_layout.h"
+#include "op/utils.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/runtime/logging.h>
@@ -59,10 +60,8 @@ public:
   PtoAccessCollector(const pto::ParallelStorageQuery &storage, const For &root)
       : storage_(storage), root_(root) {}
   bool IsMemory(const Buffer &b, const Array<PrimExpr> &indices) {
-    if (b.scope() == "local.reducer") {
-      has_reducer = true;
+    if (b.scope() == "local.reducer")
       return false;
-    }
     auto kind = storage_.Classify(b, root_);
     if (kind == pto::StorageClass::kPrivate ||
         kind == pto::StorageClass::kExternal) {
@@ -87,7 +86,12 @@ public:
     Map<Var, PrimExpr> bind_env;
     Optional<Var> binding;
   };
-  bool has_reducer = false;
+  struct Contribution {
+    Buffer buffer;
+    Optional<PrimExpr> index;
+    bool conditional;
+  };
+  std::vector<Contribution> reducers;
   std::vector<Access> accesses;
   Array<PrimExpr> serial_bounds;
 
@@ -151,6 +155,14 @@ public:
     bind_env_.Set(op->var, op->value);
   }
   void VisitStmt_(const EvaluateNode *op) final {
+    if (auto call = op->value.as<Call>();
+        call && (*call)->op.same_as(reducer_update())) {
+      auto update = ParseReducerUpdate(call.value().get());
+      auto projection = update.indices.size() == 1
+                            ? ResolveIndexAliases(update.indices[0], bind_env_)
+                            : Optional<PrimExpr>();
+      reducers.push_back({update.reducer, projection, conditional_});
+    }
     CollectValueOperations_(op->value);
     tirx::StmtExprVisitor::VisitStmt_(op);
   }
@@ -389,11 +401,23 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
     const bool select_inner = axes != ParallelAxes::kOuter;
     Candidate candidate;
     if (fused &&
-        (collector.has_reducer || M > std::numeric_limits<int32_t>::max() / N ||
-         M * N % lanes != 0)) {
+        (M > std::numeric_limits<int32_t>::max() / N || M * N % lanes != 0)) {
       candidate.rejection_reason =
           "fused layout requires complete supported chunks";
       return candidate;
+    }
+    if (fused) {
+      for (const auto &update : collector.reducers) {
+        if (update.conditional || !update.index ||
+            !analyzer->CanProveEqual(update.index.value(), iv) ||
+            update.buffer->shape.size() != 1 ||
+            !analyzer->CanProveEqual(update.buffer->shape[0], Integer(M)) ||
+            !CanGroupPtoReducer(update.buffer->dtype, lanes, N, M)) {
+          candidate.rejection_reason =
+              "unsupported grouped reducer projection or finalize";
+          return candidate;
+        }
+      }
     }
     const int64_t selected_extent = fused ? M * N : (select_inner ? N : M);
     const Var &selected_var = select_inner ? jv : iv;
@@ -425,6 +449,40 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
       mapping.coordinates.Set(jv, floormod(inverse, IntImm(dtype, N)));
     } else {
       mapping.coordinates.Set(selected_var, inverse);
+    }
+    for (const auto &update : collector.reducers) {
+      if (is_one(update.buffer->shape[0]))
+        continue;
+      try {
+        if (!update.index ||
+            !analyzer->CanProveEqual(update.index.value(), iv) ||
+            update.buffer->shape.size() != 1 ||
+            !analyzer->CanProveEqual(update.buffer->shape[0], Integer(M)))
+          throw PtoAnalysisError(
+              "multi-output reducer requires acc[g] in Parallel(G, S)");
+        if (auto seed = values.seeds.Get(update.buffer->data)) {
+          if (!(*seed).dtype().is_scalar() ||
+              (*seed).dtype() != update.buffer->dtype)
+            throw PtoAnalysisError(
+                "PTO reducer seed must match its accumulator dtype");
+          CheckBroadcastDType(update.buffer->dtype, "reducer seed");
+        }
+        auto partial = ProjectPtoReducer(update.buffer, mapping);
+        auto plan = PlanPtoReducerLayout(partial, lanes);
+        auto finalize = values.finalizes.Get(update.buffer->data);
+        if (!finalize)
+          throw PtoAnalysisError(
+              "reducer candidate has no finalize destination");
+        auto destination = NormalizeToBufferRegion((*finalize)->args[1]);
+        CheckPtoReducerResult(destination, update.buffer, plan,
+                              FindAllocationOwner(active_allocations,
+                                                  destination->buffer,
+                                                  "PTO reducer candidate"),
+                              buffer_versions, analyzer);
+      } catch (const std::exception &error) {
+        candidate.rejection_reason = error.what();
+        return candidate;
+      }
     }
     for (const PrimExpr &bound : collector.serial_bounds) {
       if (UsesVar(bound, [&](const VarNode *var) {

@@ -118,7 +118,11 @@ def test_parallel_point_writeback(mode, dtype, op, horizontal_op, monkeypatch):
     after = _capture_stages(result_consumer_kernel(mode, dtype, op), monkeypatch)["VectorizeParallelToPTO"]
     (store,) = calls(after, "tl.vmi.vstore")
     value, ptr, offset = store.args
-    assert int(ptr.args[1]) == 1 and int(offset) == 0
+    analyzer = tvm.arith.Analyzer()
+    for loop in nodes(after, tvm.tirx.For):
+        analyzer.bind(loop.loop_var, tvm.ir.Range.from_min_extent(loop.min, loop.extent))
+    assert analyzer.can_prove_equal(ptr.args[1], 1)
+    assert analyzer.can_prove_equal(offset, 0)
 
     binds = {b.var: b.value for b in nodes(after, tvm.tirx.Bind)}
     while isinstance(value, tvm.tirx.Var):
@@ -569,6 +573,12 @@ def test_mixed_direct_reduce():
 
 
 def _capture_stages(f, monkeypatch):
+    snapshots = _watch_stages(monkeypatch)
+    _lower(f)
+    return snapshots
+
+
+def _watch_stages(monkeypatch):
     from tilelang import transform
     from tilelang.ascend import transform as ascend
 
@@ -590,7 +600,6 @@ def _capture_stages(f, monkeypatch):
             return wrapped
 
         monkeypatch.setattr(owner, name, factory)
-    _lower(f)
     return snapshots
 
 
@@ -746,3 +755,317 @@ def test_finalize_regions_checked(monkeypatch, damage, match):
     changed = tvm.IRModule({g: f.with_body(ir_transform(f.body, None, rewrite)) for g, f in mod.functions.items()})
     with pytest.raises(Exception, match=match):
         ascend.VerifyParallelToPTO()(changed)
+
+
+def row_reducer(groups, width, lanes=128, op="sum", seed=7):
+    # Transpose the source for the outer-axis case so loads are contiguous.
+    outer = groups >= lanes
+    size = groups * width
+
+    @T.prim_func
+    def main(A: T.Tensor((size,), "float32"), Out: T.Tensor((groups,), "float32")):
+        with T.Kernel(1):
+            src = T.alloc_shared((size,), "float32")
+            result = T.alloc_shared((groups,), "float32")
+            out = T.alloc_shared((groups,), "float32")
+            T.copy(A, src)
+            with T.SimdVF(lanes=lanes):
+                acc = T.alloc_reducer((groups,), "float32", op=op)
+                T.reducer_init(acc, T.float32(seed))
+                for g, j in T.Parallel(groups, width):
+                    T.reducer_update(acc[g], src[j * groups + g if outer else g * width + j])
+                T.finalize_reducer(acc, result)
+                for g in T.Parallel(groups):
+                    out[g] = result[g] * T.float32(2)
+            T.copy(out, Out)
+
+    return main
+
+
+def test_grouped_reducer_falls_back_for_unsupported_batch():
+    # Sixteen outputs fit one full chunk, but no 16-slot store is available.
+    source = _lower(row_reducer(16, 8, op="max")).kernel_source
+    # One output per active lane on the outer-axis fallback.
+    assert "pto.vmi.create_mask(16, size=128)" in source
+    assert "pto.vmi.vcmax" not in source and "group=16" not in source
+
+
+def local_fill_result(self_fill=False, prior_scalar=False):
+    size = 256 if prior_scalar else 128
+
+    @T.prim_func
+    def main(A: T.Tensor((size,), "float32"), Out: T.Tensor((size,), "float32")):
+        with T.Kernel(1):
+            src = T.alloc_shared((size,), "float32")
+            dst = T.alloc_shared((size,), "float32")
+            T.copy(A, src)
+            with T.SimdVF(lanes=128):
+                acc = T.alloc_reducer((1,), "float32", op="max")
+                result = T.alloc_local((1,), "float32")
+                bias = T.alloc_local((1,), "float32")
+                if prior_scalar:
+                    T.fill(bias, T.float32(5))
+                    for i in T.Parallel(128):
+                        dst[i] = src[i] + bias[0]
+                T.reducer_init(acc)
+                for i in T.Parallel(128):
+                    T.reducer_update(acc[0], src[i])
+                T.finalize_reducer(acc, result)
+                if self_fill:
+                    T.fill(result, result[0])
+                else:
+                    T.fill(bias, result[0])
+                for i in T.Parallel(128):
+                    idx = i + (128 if prior_scalar else 0)
+                    dst[idx] = src[idx] + (result[0] if self_fill else bias[0])
+            T.copy(dst, Out)
+
+    return main
+
+
+def test_local_fill_preserves_prior_scalar(monkeypatch):
+    from tilelang import tvm
+    from testing.ascend._ir import nodes
+
+    stages = _capture_stages(local_fill_result(prior_scalar=True), monkeypatch)
+    after = stages["VectorizeParallelToPTO"]
+    vf = next(b for b in nodes(after, tvm.tirx.SBlock) if b.name_hint == "SIMD_VF")
+    scalar = next(b for b in vf.alloc_buffers if b.name == "bias")
+    vector = next(b for b in vf.alloc_buffers if b.name == "bias_v")
+    assert scalar.scope() == "local" and vector.scope() == "local.var"
+    loads = nodes(after, tvm.tirx.BufferLoad)
+    assert any(load.buffer.data.same_as(scalar.data) for load in loads)
+    assert any(load.buffer.data.same_as(vector.data) for load in loads)
+
+
+def reducer_result_region(groups=8, early=False, initialized=False):
+    width = 32
+    size = groups * width
+    # The result region is surrounded by eight guard elements on either side.
+    total = groups + 16
+    outer = groups >= 128
+
+    @T.prim_func
+    def main(A: T.Tensor((size,), "float32"), Out: T.Tensor((total,), "float32")):
+        with T.Kernel(1):
+            src = T.alloc_shared((size,), "float32")
+            result = T.alloc_shared((total,), "float32")
+            T.copy(A, src)
+            if initialized:
+                T.copy(Out, result)
+            with T.SimdVF(lanes=128):
+                acc = T.alloc_reducer((groups,), "float32", op="sum")
+                T.reducer_init(acc, T.float32(7))
+                if early:
+                    for g in T.Parallel(groups):
+                        result[g + 8] = result[g + 8] * T.float32(2)
+                for g, j in T.Parallel(groups, width):
+                    T.reducer_update(acc[g], src[j * groups + g if outer else g * width + j])
+                T.finalize_reducer(acc, result[8 : groups + 8])
+                for g in T.Parallel(groups):
+                    result[g + 8] = result[g + 8] * T.float32(2)
+            T.copy(result, Out)
+
+    return main
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_ub_read_before_finalize(initialized):
+    kernel = reducer_result_region(early=True, initialized=initialized)
+    if initialized:
+        assert "pto.vmi.vload" in _lower(kernel).kernel_source
+    else:
+        with pytest.raises(Exception, match="before publication"):
+            _lower(kernel)
+
+
+def reducer_result_slices(prefix_size=8):
+    @T.prim_func
+    def main(A: T.Tensor((256,), "float32"), Out: T.Tensor((24,), "float32")):
+        with T.Kernel(1):
+            src = T.alloc_shared((256,), "float32")
+            result = T.alloc_shared((24,), "float32")
+            T.copy(A, src)
+            T.copy(A[16:24], result[16:24])
+            T.copy(A[:prefix_size], result[:prefix_size])
+            with T.SimdVF(lanes=128):
+                acc = T.alloc_reducer((8,), "float32", op="sum")
+                T.reducer_init(acc)
+                for g, j in T.Parallel(8, 32):
+                    T.reducer_update(acc[g], src[g * 32 + j])
+                T.finalize_reducer(acc, result[8:16])
+            T.copy(result, Out)
+
+    return main
+
+
+def test_result_slices_with_gap():
+    with pytest.raises(Exception, match="before publication"):
+        _lower(reducer_result_slices(prefix_size=7))
+
+
+def vmi_initialized_reducer_result(read_index=7, pointer=False, initial_read=False):
+    @T.prim_func
+    def main(A: T.Tensor((256,), "float32"), Out: T.Tensor((9,), "float32")):
+        with T.Kernel(1):
+            src = T.alloc_shared((256,), "float32")
+            result = T.alloc_shared((256,), "float32")
+            probe = T.alloc_shared((1,), "float32")
+            T.copy(A, src)
+            with T.SimdVF(lanes=128):
+                mask = T.vmi.create_mask(8, size=128)
+                if initial_read:
+                    initial = T.vmi.vload(result[8], size=128)
+                else:
+                    initial = T.vmi.vbrc(T.float32(5), size=128)
+                if pointer:
+                    address = T.access_ptr(result[0], "w", extent=256)
+                    T.vmi.vstore(initial, address, 8, mask)
+                else:
+                    T.vmi.vstore(initial, result[8], mask)
+            if read_index is not None:
+                with T.SimdVF(lanes=128):
+                    for i in T.Parallel(1):
+                        probe[i] = result[8 + read_index]
+            with T.SimdVF(lanes=128):
+                acc = T.alloc_reducer((8,), "float32", op="sum")
+                T.reducer_init(acc)
+                for g, j in T.Parallel(8, 32):
+                    T.reducer_update(acc[g], src[g * 32 + j])
+                T.finalize_reducer(acc, result[8:16])
+            T.copy(result[8:16], Out[:8])
+            if read_index is not None:
+                T.copy(probe, Out[8:9])
+
+    return main
+
+
+@pytest.mark.parametrize("pointer", [False, True])
+@pytest.mark.parametrize("read_index", [None, 8])
+def test_vmi_store_before_finalize(pointer, read_index):
+    kernel = vmi_initialized_reducer_result(read_index, pointer)
+    if read_index == 8:
+        with pytest.raises(Exception, match="before publication"):
+            _lower(kernel)
+    else:
+        assert "pto.vmi.vstore" in _lower(kernel).kernel_source
+
+
+def test_vmi_store_value_still_requires_initialized_read():
+    with pytest.raises(Exception, match="before publication"):
+        _lower(vmi_initialized_reducer_result(initial_read=True))
+
+
+def test_multi_output_stage_contract(monkeypatch):
+    stages = _capture_stages(row_reducer(8, 32), monkeypatch)
+    _assert_multi_output_stages(stages, groups=8, combine=32, batch=4, slots=2)
+
+
+def _assert_multi_output_stages(stages, groups, combine, batch, slots):
+    from testing.ascend._ir import calls, nodes
+
+    from tilelang import tvm
+
+    tir = tvm.tirx
+    vf = next(b for b in nodes(stages["AscendLayoutInference"], tir.SBlock) if b.name_hint == "SIMD_VF")
+    (partial,) = [layout for b, layout in vf.annotations["layout_map"].items() if b.scope() == "local.reducer"]
+    (finalize,) = calls(stages["ReducerPlanAndMaterialize"], "tl.tileop.pto_finalize_reducer")
+    contribution = finalize.annotations["contribution_layout"]
+    assert contribution.is_equal(partial)
+    assert int(contribution.get_input_shape()[0]) == groups
+    (acc,) = [b for block in nodes(stages["ReducerPlanAndMaterialize"], tir.SBlock) for b in block.alloc_buffers if b.name.endswith("_acc")]
+    assert int(acc.shape[0]) == groups
+    result = finalize.annotations["result_layout"]
+    q, lane = tir.Var("q", "int32"), tir.Var("lane", "int32")
+    assert [int(x) for x in result.get_input_shape()] == [slots, batch]
+    analyzer = tvm.arith.Analyzer()
+    analyzer.bind(lane, tvm.ir.Range(0, batch))
+    assert analyzer.can_prove_equal(result.map_forward_index([q, lane])[0], q * batch + lane)
+    assert [int(x) for x in finalize.annotations["plan_steps"]] == ([] if combine == 1 else [combine, 1])
+    after = stages["VectorizeParallelToPTO"]
+    assert not calls(after, "tl.tileop.pto_finalize_reducer")
+    (vf,) = [b for b in nodes(after, tir.SBlock) if b.name_hint == "SIMD_VF"]
+    (physical,) = [b for b in vf.alloc_buffers if "_acc_v" in b.name]
+    assert int(physical.shape[0]) == slots and str(physical.dtype) == "float32x128"
+    if combine == 1:
+        assert not calls(after, "tl.vmi.vcadd")
+        binds = {b.var: b.value for b in nodes(after, tir.Bind)}
+        publish = next(c for c in calls(after, "tl.vmi.vstore") if len(c.args) == 4)
+        seeded = binds[publish.args[0]]
+        assert seeded.op.name == "tl.vmi.vadd"
+        assert seeded.args[2].same_as(publish.args[3])
+        mask = binds[publish.args[3]]
+        assert int(mask.annotations["size"]) == 128
+
+
+def mixed_reducer_producers():
+    @T.prim_func
+    def main(A: T.Tensor((256,), "float32"), Out: T.Tensor((8,), "float32")):
+        with T.Kernel(1):
+            src = T.alloc_shared((256,), "float32")
+            first = T.alloc_shared((8,), "float32")
+            second = T.alloc_shared((8,), "float32")
+            dst = T.alloc_shared((8,), "float32")
+            T.copy(A, src)
+            with T.SimdVF(lanes=128):
+                a = T.alloc_reducer((8,), "float32", op="max")
+                b = T.alloc_reducer((8,), "float32", op="max")
+                T.reducer_init(a, T.float32(7))
+                T.reducer_init(b)
+                for g, j in T.Parallel(8, 32):
+                    T.reducer_update(a[g], src[g * 32 + j])
+                T.finalize_reducer(a, first)
+                for g, j in T.Parallel(8, 16):
+                    T.reducer_update(b[g], src[g * 16 + j])
+                T.finalize_reducer(b, second)
+                for g in T.Parallel(8):
+                    dst[g] = first[g] + second[g]
+            T.copy(dst, Out)
+
+    return main
+
+
+@pytest.mark.parametrize("damage", ["contribution", "result", "missing"])
+def test_multi_output_mapping_checked(monkeypatch, damage):
+    from tilelang import tvm
+    from tilelang.ascend import transform as ascend
+    from tilelang.layout import Layout, PartialFragment
+    from tvm.tirx.stmt_functor import ir_transform
+
+    mod = _capture_stages(row_reducer(8, 32), monkeypatch)["VectorizeParallelToPTO_before"]
+
+    def rewrite(node):
+        if isinstance(node, tvm.tirx.Call) and node.op.name == "tl.tileop.pto_finalize_reducer":
+            annotations = dict(node.annotations)
+            if damage == "missing":
+                annotations.pop("result_layout")
+            elif damage == "result":
+                annotations["result_layout"] = Layout([2, 4], lambda q, lane: q * 4 + 3 - lane)
+            else:
+                annotations["contribution_layout"] = PartialFragment(
+                    [8],
+                    forward_index_fn=lambda g: g // 4,
+                    forward_thread_fn=lambda g, rep: g % 4 * 32 + 31 - rep,
+                    replicate=32,
+                    combine=32,
+                )
+            return tvm.tirx.Call(node.dtype, node.op, node.args, annotations=annotations)
+
+    changed = tvm.IRModule({g: f.with_body(ir_transform(f.body, None, rewrite)) for g, f in mod.functions.items()})
+    with pytest.raises(Exception, match="contribution|result mapping"):
+        ascend.VerifyParallelToPTO()(changed)
+
+
+def test_local_fill_scalar_cast():
+    @T.prim_func
+    def main(Out: T.Tensor((128,), "float32"), seed: T.int32):
+        with T.Kernel(1):
+            dst = T.alloc_shared((128,), "float32")
+            with T.SimdVF(lanes=128):
+                bias = T.alloc_local((1,), "float32")
+                T.fill(bias, T.Cast("float32", seed))
+                for i in T.Parallel(128):
+                    dst[i] = bias[0]
+            T.copy(dst, Out)
+
+    assert "pto.vmi.vbrc" in _lower(main).kernel_source

@@ -28,9 +28,9 @@
  * unsupported structure is rejected by Verify.
  *
  * Non-divisible extents use a per-chunk mask in the same loop. Continuous
- * vload is unmasked and descriptors describe the active prefix; inactive lanes
- * can read past a logical row. Indexed gather and scatter consume the
- * per-chunk mask directly to limit accesses to active lanes.
+ * vload reads a full vector, so the final load needs readable padding even
+ * when the descriptor covers only the active prefix. Indexed gathers and
+ * scatters use the per-chunk mask to limit accesses to active lanes.
  */
 
 #include <tvm/tirx/analysis.h>
@@ -379,7 +379,8 @@ private:
     auto saved_masks = full_masks_;
     auto saved_prelude = mask_prelude_;
     int64_t saved_lanes = lanes_;
-    reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), storage_);
+    reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), storage_,
+                                          buffer_versions_);
     lanes_ = reducers_.lanes;
     vf_buffers_.clear();
     full_masks_.clear();
@@ -388,15 +389,20 @@ private:
       if (!info.IsVmi())
         continue;
       Buffer old = storage_.Allocation(data);
+      auto shape = old->shape;
+      if (auto batch = reducers_.outputs_per_slot.Get(data))
+        shape.Set(0, analyzer_->Simplify(ceildiv(shape[0], batch.value())));
       vf_buffers_.emplace(
           old->data,
-          decl_buffer(old->shape, old->dtype.with_lanes(info.logical_lanes),
+          decl_buffer(shape, old->dtype.with_lanes(info.logical_lanes),
                       old->name + "_v",
                       info.logical_lanes == 1 ? "local.var" : "local"));
     }
     Stmt body = ConvertRegion(region);
     std::unordered_set<const VarNode *> visited_results;
     for (const auto &site : reducers_.finalizes) {
+      if (site->result->buffer.scope() != "local")
+        continue;
       const Buffer &slot = vf_buffers_.at(site->result->buffer->data);
       if (!visited_results.insert(slot->data.get()).second)
         continue;
@@ -412,14 +418,6 @@ private:
     ICHECK(!residual.has_direct_reduce && !residual.has_fill)
         << "[VectorizeParallelToPTO] direct tileops "
            "must be standalone Evaluate(Call) statements";
-    if (!vf_buffers_.empty()) {
-      ICHECK(!UsesVar(body,
-                      [&](const VarNode *var) {
-                        return vf_buffers_.count(GetRef<Var>(var));
-                      }))
-          << "[VectorizeParallelToPTO] lowered body still references a "
-             "replaced reducer allocation";
-    }
     auto wrap = [&](Stmt inner) {
       inner = SeqStmt::Flatten(mask_prelude_, inner);
       for (const auto &[old, replacement] : vf_buffers_) {
@@ -439,6 +437,16 @@ private:
     Array<Buffer> allocations;
     for (const auto &old : op->alloc_buffers) {
       auto it = vf_buffers_.find(old->data);
+      // A later one-lane Fill can promote an ordinary local after earlier
+      // statements used its scalar storage. Those statements keep that value.
+      if (it != vf_buffers_.end() && UsesVar(body, [&](const VarNode *var) {
+            return old->data.same_as(GetRef<Var>(var));
+          })) {
+        ICHECK(!reducers_.storage_values.count(old->data))
+            << "[VectorizeParallelToPTO] lowered body still references a "
+               "replaced reducer allocation";
+        allocations.push_back(old);
+      }
       allocations.push_back(it == vf_buffers_.end() ? old : it->second);
     }
     auto annotations = op->annotations;
@@ -529,51 +537,89 @@ private:
   }
 
   Stmt ConvertPtoFinalize(const PtoFinalizeReducerOp &op) {
-    pto::AnalyzePtoFinalize(op, reducers_);
+    int64_t batch = pto::AnalyzePtoFinalize(op, reducers_);
+    const Buffer &dst = op->result->buffer;
+    Var q("finalize_slot", DataType::Int(32));
+    bool local = dst.scope() == "local";
+    PrimExpr slot = local ? PrimExpr(Integer(0)) : PrimExpr(q);
     Array<Stmt> out;
     Buffer acc = vf_buffers_.at(op->accumulator->buffer->data);
     PrimExpr value =
-        EmitBind("partial_snapshot", BufferLoad(acc, {Integer(0)}), &out);
+        EmitBind("partial_snapshot", BufferLoad(acc, {slot}), &out);
     const DataType elem = acc->dtype.element_of();
     // The VMI collectives take 16- or 32-bit integer operands. Extend byte
     // partials with their original signedness and return the low byte below.
-    if (elem.bits() == 8) {
-      DataType wide = elem.with_bits(16);
-      value = EmitBind("wide_partials",
-                       Call(wide.with_lanes(lanes_), VmiOp("vcvt"), {value},
-                            {{"to_dtype", StringImm(TvmDtypeName(wide))}}),
-                       &out);
-    }
-    const char *names[] = {"vcadd", "vcmax", "vcmin"};
-    Map<String, ObjectRef> attrs{{"group", Integer(1)}};
-    if (op->op == ReducerV2OpType::kSum && elem.is_float())
-      attrs.Set("reassoc", Bool(true));
-    PrimExpr result = EmitBind("reduced_one",
-                               Call(value.dtype().element_of(),
-                                    VmiOp(names[static_cast<int>(op->op)]),
-                                    {value, GetFullMask(lanes_)}, attrs),
-                               &out);
-    if (elem.bits() == 8) {
-      result = EmitBind("narrow_result",
-                        Call(elem, VmiOp("vcvt"), {result},
-                             {{"to_dtype", StringImm(TvmDtypeName(elem))},
-                              {"saturate", StringImm("NOSAT")}}),
+    PrimExpr result = value;
+    if (!op->plan_steps.empty()) {
+      if (elem.bits() == 8) {
+        DataType wide = elem.with_bits(16);
+        value = EmitBind("wide_partials",
+                         Call(wide.with_lanes(lanes_), VmiOp("vcvt"), {value},
+                              {{"to_dtype", StringImm(TvmDtypeName(wide))}}),
+                         &out);
+      }
+      const char *names[] = {"vcadd", "vcmax", "vcmin"};
+      Map<String, ObjectRef> attrs{{"group", Integer(batch)}};
+      if (op->op == ReducerV2OpType::kSum && elem.is_float())
+        attrs.Set("reassoc", Bool(true));
+      result = EmitBind("reduced_one",
+                        Call(value.dtype().with_lanes(batch),
+                             VmiOp(names[static_cast<int>(op->op)]),
+                             {value, GetFullMask(lanes_)}, attrs),
                         &out);
+      if (elem.bits() == 8) {
+        result = EmitBind("narrow_result",
+                          Call(elem, VmiOp("vcvt"), {result},
+                               {{"to_dtype", StringImm(TvmDtypeName(elem))},
+                                {"saturate", StringImm("NOSAT")}}),
+                          &out);
+      }
+    }
+    PrimExpr start =
+        analyzer_->Simplify(op->result_layout->Forward({q, Integer(0)})[0]);
+    PrimExpr output_mask;
+    if (op->plan_steps.empty()) {
+      output_mask = EmitBind("output_mask",
+                             Call(DataType::Bool(batch), VmiOp("create_mask"),
+                                  {op->result->region.back()->extent - start},
+                                  {{"size", Integer(batch)}}),
+                             &out);
     }
     if (op->seed.defined()) {
       auto seed = ReadRegionValue(
           BufferLoad(op->seed.value()->buffer, {Integer(0)}), &out);
-      seed = ToVmiWidth(seed, 1, &out);
+      seed = ToVmiWidth(seed, batch, &out);
       const char *combine[] = {"vadd", "vmax", "vmin"};
-      result = EmitBind("seed_combine",
-                        Call(result.dtype(),
-                             VmiOp(combine[static_cast<int>(op->op)]),
-                             {result, seed, GetFullMask(1)}),
-                        &out);
+      result = EmitBind(
+          "seed_combine",
+          Call(result.dtype(), VmiOp(combine[static_cast<int>(op->op)]),
+               {result, seed,
+                output_mask.defined() ? output_mask : GetFullMask(batch)}),
+          &out);
     }
-    out.push_back(BufferStore(vf_buffers_.at(op->result->buffer->data), result,
-                              {Integer(0)}));
-    return SeqStmt::Flatten(out);
+    if (local) {
+      out.push_back(
+          BufferStore(vf_buffers_.at(dst->data), result, {Integer(0)}));
+      return SeqStmt::Flatten(out);
+    }
+    Array<PrimExpr> indices;
+    for (const Range &axis : op->result->region)
+      indices.push_back(axis->min);
+    indices.Set(indices.size() - 1, indices.back() + start);
+    PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
+                        {BufferLoad(dst, indices), Integer(batch), Integer(2)});
+    Array<PrimExpr> args{result, ptr, Integer(0)};
+    Map<String, ObjectRef> store_attrs;
+    if (batch > 1 && !op->plan_steps.empty()) {
+      store_attrs.Set("group", Integer(batch));
+      store_attrs.Set("stride", Integer(1));
+    } else if (output_mask.defined()) {
+      args.push_back(output_mask);
+    }
+    out.push_back(
+        Evaluate(Call(DataType::Void(), VmiOp("vstore"), args, store_attrs)));
+    return For(q, Integer(0), acc->shape[0], ForKind::kSerial,
+               SeqStmt::Flatten(out));
   }
 
   Stmt LowerDirectReduce(const Call &call, int64_t lanes) {
@@ -833,6 +879,37 @@ private:
   }
 
   Stmt LowerFill(const Call &call, int64_t lanes) {
+    Buffer destination = NormalizeToBufferRegion(call->args[0])->buffer;
+    if (destination.scope() == "local") {
+      Buffer slots = vf_buffers_.count(destination->data)
+                         ? vf_buffers_.at(destination->data)
+                         : destination;
+      Array<Stmt> stmts;
+      PrimExpr value = ReadRegionValue(call->args[1], &stmts);
+      auto info = Info(value);
+      auto width =
+          pto::LocalFillWidth(call, storage_, reducers_, info, analyzer_);
+      if (slots.same_as(destination) && info.IsVmi()) {
+        slots = decl_buffer(destination->shape, destination->dtype,
+                            destination->name + "_v", "local.var");
+        vf_buffers_.emplace(destination->data, slots);
+      }
+      if (!info.IsVmi())
+        value = cast(destination->dtype, value);
+      if (slots.same_as(destination)) {
+        stmts.push_back(BufferStore(slots, value, {Integer(0)}));
+        return SeqStmt::Flatten(stmts);
+      }
+      PrimExpr identity = ToVmiWidth(value, width, &stmts);
+      if (is_one(slots->shape[0])) {
+        stmts.push_back(BufferStore(slots, identity, {Integer(0)}));
+        return SeqStmt::Flatten(stmts);
+      }
+      Var q("fill_slot", DataType::Int(32));
+      stmts.push_back(For(q, Integer(0), slots->shape[0], ForKind::kSerial,
+                          BufferStore(slots, identity, {q})));
+      return SeqStmt::Flatten(stmts);
+    }
     pto_analysis::PtoFillPlan plan =
         pto_analysis::PlanPtoFill(call, analyzer_, buffer_versions_);
     auto i32 = [](int64_t value) { return IntImm(DataType::Int(32), value); };
@@ -1658,14 +1735,23 @@ private:
       auto kind = storage_.Classify(store->buffer, current_unit_);
       bool accumulator = reducers_.accumulators.count(store->buffer->data);
       if (kind == pto::StorageClass::kPrivate || accumulator) {
-        auto slot = storage_.ResolveSlot(store->buffer, store->indices,
-                                         analyzer_, bind_env_);
+        PrimExpr slot =
+            accumulator ? BindChunkToQ(pto::AnalyzeReducerAccess(
+                                           reducers_, store->buffer,
+                                           store->indices, storage_,
+                                           unit_mapping_, analyzer_, bind_env_)
+                                           .value())
+                        : PrimExpr(Integer(
+                              storage_
+                                  .ResolveSlot(store->buffer, store->indices,
+                                               analyzer_, bind_env_)
+                                  .slot));
         Buffer target = accumulator ? vf_buffers_.at(store->buffer->data)
                                     : promoted_.at(store->buffer->data);
         value = ToVmiWidth(value, lanes_, &pre);
         if (accumulator && unit_mapping_.tail_lanes != 0) {
-          auto old = EmitBind("previous_partial",
-                              BufferLoad(target, {Integer(slot.slot)}), &pre);
+          auto old =
+              EmitBind("previous_partial", BufferLoad(target, {slot}), &pre);
           value = EmitBind(
               "preserve_partial",
               Call(target->dtype, VmiOp("vsel"), {ActiveMask(), value, old}),
@@ -1676,8 +1762,7 @@ private:
         for (const Stmt &stmt : pre)
           out->push_back(stmt);
         InvalidateFloorReads(store->buffer->data);
-        out->push_back(
-            BufferStore(target, value, {IntImm(DataType::Int(32), slot.slot)}));
+        out->push_back(BufferStore(target, value, {slot}));
         return;
       }
       ICHECK(kind != pto::StorageClass::kExternal)
@@ -1825,6 +1910,14 @@ private:
                            pre);
     }
     if (const auto *load = expr.as<BufferLoadNode>()) {
+      if (auto slot = pto::AnalyzeReducerAccess(
+              reducers_, load->buffer, load->indices, storage_, unit_mapping_,
+              analyzer_, bind_env_)) {
+        return EmitBind("partial_snapshot",
+                        BufferLoad(vf_buffers_.at(load->buffer->data),
+                                   {BindChunkToQ(slot.value())}),
+                        pre);
+      }
       if (vf_buffers_.count(load->buffer->data))
         return ReadRegionValue(expr, pre);
       auto kind = storage_.Classify(load->buffer, current_unit_);

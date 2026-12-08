@@ -49,6 +49,10 @@ using ffi::Optional;
 
 namespace pto {
 
+// Whether one fused chunk can publish all FP32 group results with a slot store.
+bool CanGroupPtoReducer(DataType dtype, int64_t lanes, int64_t width,
+                        int64_t outputs);
+
 /*! Scope the analyzer to a For body, including symbolic min and extent. */
 class ScopedPtoLoopBounds {
 public:
@@ -396,6 +400,8 @@ enum class WidthAdaptation { kKeep, kBroadcastScalar, kBroadcastOneLane };
 struct ReducerLayoutValues {
   ValueInfoMap results;
   ValueInfoMap aliases;
+  Map<Var, Call> finalizes;
+  Map<Var, PrimExpr> seeds;
 };
 
 /*! Adapt only scalar or one-lane values to a consumer's logical width.
@@ -403,21 +409,35 @@ struct ReducerLayoutValues {
 WidthAdaptation PlanWidthAdaptation(const ValueInfo &value, int64_t lanes);
 
 struct PtoReducerStates {
+  Map<Var, int> buffer_versions;
   int64_t lanes{0};
   Map<Var, Buffer> accumulators;
+  Map<Var, Integer> outputs_per_slot;
+  Map<Var, PartialFragment> contribution_layouts;
+  Map<Var, Layout> result_layouts;
   Array<PtoFinalizeReducerOp> finalizes;
   ValueInfoMap storage_values;
 };
+int64_t LocalFillWidth(const Call &call, const ParallelStorageQuery &storage,
+                       const PtoReducerStates &states, const ValueInfo &source,
+                       arith::Analyzer *analyzer);
 PtoReducerStates CollectReducerStates(const SBlock &vf,
-                                      const ParallelStorageQuery &storage);
+                                      const ParallelStorageQuery &storage,
+                                      const Map<Var, int> &versions);
+PartialFragment ProjectPtoReducer(const Buffer &buffer,
+                                  const PtoInverseMapping &mapping);
+void CheckPtoReducerResult(const BufferRegion &result,
+                           const Buffer &accumulator,
+                           const PtoReducerLayoutPlan &plan,
+                           const Buffer &owner, const Map<Var, int> &versions,
+                           arith::Analyzer *analyzer);
 int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
                            const PtoReducerStates &states);
-Optional<Buffer> AnalyzeReducerAccess(const PtoReducerStates &states,
-                                      const Buffer &buffer,
-                                      const Array<PrimExpr> &indices,
-                                      const ParallelStorageQuery &storage,
-                                      arith::Analyzer *analyzer,
-                                      const Map<Var, PrimExpr> &bind_env = {});
+Optional<PrimExpr> AnalyzeReducerAccess(
+    const PtoReducerStates &states, const Buffer &buffer,
+    const Array<PrimExpr> &indices, const ParallelStorageQuery &storage,
+    const PtoInverseMapping &mapping, arith::Analyzer *analyzer,
+    const Map<Var, PrimExpr> &bind_env = {});
 
 /*! Value category of one value-Cast position.  The kind is supplied by the
  * caller (Verify from AnalyzeLaneUse, Vectorize from the converted input

@@ -4,6 +4,8 @@ import pytest
 import torch
 import tilelang
 from testing.ascend.language.pto.test_pto_simd_reducer import (
+    _assert_multi_output_stages,
+    _watch_stages,
     integer_reducer_kernel,
     reducer_2d_consumer,
     reducer_after_serial,
@@ -231,3 +233,123 @@ def test_integer_reducer_unseeded_point(dtype, op, n):
     expected = np.full(lanes, 42, dtype=dtype)
     expected[0] = n * value if op == "sum" else value
     np.testing.assert_array_equal(out.cpu().numpy(), expected)
+
+
+def _compile_row_reducer(monkeypatch, groups, width, lanes=128, op="sum"):
+    from testing.ascend.language.pto.test_pto_simd_reducer import row_reducer
+
+    func = row_reducer(groups, width, lanes, op=op)
+    # Check the inner-axis, grouped and outer-axis plans during the device build.
+    plans = {
+        (3, 257, 128, "sum"): (128, 1, 3),
+        (16, 32, 128, "sum"): (32, 4, 4),
+        (130, 32, 128, "sum"): (1, 128, 2),
+    }
+    plan = plans.get((groups, width, lanes, op))
+    if plan is None:
+        return tilelang.compile(func, target="pto")
+    monkeypatch.setenv("TILELANG_DISABLE_CACHE", "1")
+    stages = _watch_stages(monkeypatch)
+    kernel = tilelang.compile(func, target="pto")
+    _assert_multi_output_stages(stages, groups, *plan)
+    return kernel
+
+
+@pytest.mark.parametrize("groups,width", [(3, 257), (5, 30), (130, 32)])
+def test_multi_output_reducer(groups, width, monkeypatch):
+    cpu = torch.arange(groups * width, dtype=torch.float32).reshape(groups, width) % 13
+    src = cpu.T.contiguous() if groups >= 128 else cpu
+    kernel = _compile_row_reducer(monkeypatch, groups, width)
+    out = torch.full((groups,), float("nan")).npu()
+    kernel(src.flatten().npu(), out)
+    torch.testing.assert_close(out.cpu(), 2 * (cpu.sum(1) + 7), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("groups,lanes,op", [(4, 128, "max"), (8, 128, "max"), (16, 64, "max"), (16, 128, "sum"), (16, 256, "min")])
+def test_grouped_reducer(groups, lanes, op, monkeypatch):
+    cpu = torch.arange(groups * 32, dtype=torch.float32).reshape(groups, 32) % 31
+    cpu[::2] -= 64
+    rows = torch.arange(1, groups, 2)
+    cpu[rows, (rows * 7) % 32] = 64 + rows.float()
+    kernel = _compile_row_reducer(monkeypatch, groups, 32, lanes, op)
+    source = kernel.get_kernel_source()
+    batch = lanes // 32
+    collective = {"sum": "vcadd", "max": "vcmax", "min": "vcmin"}[op]
+    assert any(f"pto.vmi.{collective}(" in line and f"group={batch}" in line for line in source.splitlines())
+    assert any("pto.vmi.vstore(" in line and f"group={batch}" in line and "stride=1" in line for line in source.splitlines())
+    out = torch.full((groups,), float("nan")).npu()
+    kernel(cpu.flatten().npu(), out)
+    expected = {"max": cpu.amax(1).clamp_min(7), "min": cpu.amin(1).clamp_max(7), "sum": cpu.sum(1) + 7}[op]
+    torch.testing.assert_close(out.cpu(), 2 * expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("groups", [8, 130])
+def test_reducer_region_guards(groups):
+    from testing.ascend.language.pto.test_pto_simd_reducer import reducer_result_region
+
+    x = (torch.arange(groups * 32).view(groups, 32) % 57 - 31).float()
+    src = x.T.contiguous() if groups >= 128 else x
+    kernel = tilelang.compile(reducer_result_region(groups, initialized=True), target="pto")
+    for sentinel in (137, -931):
+        expected = torch.arange(groups + 16).float() + sentinel
+        out = expected.npu()
+        expected[8:-8] = 2 * (x.sum(1) + 7)
+        kernel(src.flatten().npu(), out)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+def test_adjacent_result_slices_numerics():
+    from testing.ascend.language.pto.test_pto_simd_reducer import reducer_result_slices
+
+    x = torch.arange(256, dtype=torch.float32) - 37
+    out = torch.full((24,), float("nan")).npu()
+    kernel = tilelang.compile(reducer_result_slices(), target="pto")
+    assert "pto.vmi.vcadd" in kernel.get_kernel_source()
+    kernel(x.npu(), out)
+    expected = torch.cat((x[:8], x.view(8, 32).sum(1), x[16:24]))
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("self_fill,prior_scalar", [(False, False), (True, False), (False, True)])
+def test_local_fill_result_numerics(self_fill, prior_scalar):
+    from testing.ascend.language.pto.test_pto_simd_reducer import local_fill_result
+
+    x = torch.arange(256 if prior_scalar else 128, dtype=torch.float32) - 53
+    out = torch.empty_like(x).npu()
+    kernel = tilelang.compile(local_fill_result(self_fill, prior_scalar), target="pto")
+    source = kernel.get_kernel_source()
+    assert "pto.vmi.vcmax" in source
+    assert "result_snapshot" in source
+    assert "group=1" in source
+    kernel(x.npu(), out)
+    expected = x + x[:128].max()
+    if prior_scalar:
+        expected[:128] = x[:128] + 5
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("pointer", [False, True])
+def test_vmi_store_before_finalize_numerics(pointer):
+    from testing.ascend.language.pto.test_pto_simd_reducer import vmi_initialized_reducer_result
+
+    x = (torch.arange(256) % 23 - 9).float()
+    out = torch.full((9,), float("nan")).npu()
+    kernel = tilelang.compile(vmi_initialized_reducer_result(pointer=pointer), target="pto")
+    assert "pto.vmi.vstore" in kernel.get_kernel_source()
+    kernel(x.npu(), out)
+    expected = torch.cat((x.view(8, 32).sum(1), torch.tensor([5.0])))
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+def test_mixed_reducer_producers():
+    from testing.ascend.language.pto.test_pto_simd_reducer import mixed_reducer_producers
+
+    x = (torch.arange(256).view(8, 32) % 19 - 12 + torch.arange(8)[:, None]).float()
+    out = torch.empty(8).npu()
+    kernel = tilelang.compile(mixed_reducer_producers(), target="pto")
+    source = kernel.get_kernel_source().splitlines()
+    for batch in (4, 8):
+        assert any("pto.vmi.vcmax(" in line and f"group={batch}" in line for line in source)
+    kernel(x.flatten().npu(), out)
+    expected = x.amax(1).clamp_min(7) + x.flatten()[:128].view(8, 16).amax(1)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
