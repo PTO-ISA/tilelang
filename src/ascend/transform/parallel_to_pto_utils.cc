@@ -726,6 +726,82 @@ PtoDirectReducePlan PlanPtoDirectReduce(const Call &call,
   return plan;
 }
 
+int64_t MemoryAccess::VectorLoadWidth(int64_t extent, int64_t lanes) const {
+  if (extent == 1 && IsFloatFamily(buffer->dtype) &&
+      (buffer->dtype.bits() == 16 || buffer->dtype.bits() == 32) &&
+      (pattern == AccessPattern::kLaneUniform ||
+       pattern == AccessPattern::kContinuous))
+    return 1;
+  if (pattern == AccessPattern::kContinuous ||
+      (pattern == AccessPattern::kLaneUniform && extent == 1 &&
+       is_zero(original_offset)))
+    return lanes;
+  return 0;
+}
+
+std::optional<PtoArithmeticOp> MatchPtoFloatOp(const PrimExpr &expr) {
+  if (!expr.dtype().is_scalar() || !IsFloatFamily(expr.dtype()))
+    return std::nullopt;
+  if (const auto *op = expr.as<AddNode>())
+    return PtoArithmeticOp{"vadd", {op->a, op->b}};
+  if (const auto *op = expr.as<SubNode>())
+    return PtoArithmeticOp{"vsub", {op->a, op->b}};
+  if (const auto *op = expr.as<MulNode>())
+    return PtoArithmeticOp{"vmul", {op->a, op->b}};
+  if (const auto *op = expr.as<DivNode>())
+    return PtoArithmeticOp{"vdiv", {op->a, op->b}};
+  if (const auto *call = expr.as<CallNode>()) {
+    if (const char *name = GetPtoUnaryOp(GetRef<Call>(call)))
+      return PtoArithmeticOp{name, call->args};
+  }
+  return std::nullopt;
+}
+
+bool IsPtoFloatToIndex(const PrimExpr &expr) {
+  const auto *cast = expr.as<CastNode>();
+  return cast && cast->value.dtype() == DataType::Float(32) &&
+         cast->dtype == DataType::Int(32);
+}
+
+std::optional<PtoArithmeticOp> MatchPtoRegionOp(const PrimExpr &expr) {
+  if (auto op = MatchPtoFloatOp(expr))
+    return op;
+  auto type = expr.dtype();
+  if (!(type.is_int() || type.is_uint()) ||
+      (type.bits() != 16 && type.bits() != 32))
+    return std::nullopt;
+  if (auto op = expr.as<AddNode>())
+    return PtoArithmeticOp{"vadd", {op->a, op->b}};
+  if (auto op = expr.as<SubNode>())
+    return PtoArithmeticOp{"vsub", {op->a, op->b}};
+  if (auto op = expr.as<MulNode>())
+    return PtoArithmeticOp{"vmul", {op->a, op->b}};
+  return std::nullopt;
+}
+
+bool NeedsRegionValueLowering(const PrimExpr &expr,
+                              const ValueInfoMap &values) {
+  bool needed = false;
+  PreOrderVisit(expr, [&](const ObjectRef &node) {
+    if (auto part = node.as<PrimExpr>()) {
+      // Explicit SIMD calls own their operands, and addresses are checked
+      // separately from the loaded data.
+      if (auto call = part->as<CallNode>()) {
+        if (auto op = call->op.as<OpNode>();
+            op && (op->name.starts_with("tl.vmi.") ||
+                   op->name.starts_with("tl.simd.")))
+          return false;
+      }
+      needed |= IsPtoFloatToIndex(*part) ||
+                MatchPtoFloatOp(*part).has_value() ||
+                GetValueInfo(*part, values).IsVmi();
+      return !needed && !part->as<BufferLoadNode>();
+    }
+    return !needed;
+  });
+  return needed;
+}
+
 std::string AccessPatternToString(AccessPattern pattern) {
   switch (pattern) {
   case AccessPattern::kContinuous:
@@ -1759,7 +1835,7 @@ void SetPtoIndexStorage(PtoInverseMapping *mapping,
     mapping->private_indices.insert(buffer->data.get());
   for (const auto &[data, info] : storage_values)
     if (info.IsVmi())
-      mapping->vmi_registers.insert(data.get());
+      mapping->vmi_registers[data.get()] = info.logical_lanes;
 }
 
 MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
@@ -2225,7 +2301,7 @@ bool CanGenerateUint16Offsets(const PrimExpr &offset,
     } else if (auto var = expr.as<Var>()) {
       // The direct uint16 VCI path represents a single vectorized axis.
       // A fused source coordinate must go through its quotient or remainder.
-      if (bind_env.count(*var) ||
+      if (bind_env.count(*var) || mapping.vmi_registers.count(var->get()) ||
           (mapping.fused && mapping.coordinates.count(*var))) {
         return false;
       }
@@ -2385,6 +2461,8 @@ TryPlanPtoOffsets(const MemoryAccess &access, const PrimExpr &offset,
         return std::nullopt;
       }
     }
+    if (NeedsVmiIndexValue(base, mapping, bind_env))
+      return std::nullopt;
     if (!is_zero(base) && !valid_rebase(base, offsets)) {
       return std::nullopt;
     }
@@ -2517,6 +2595,9 @@ PtoOffsetPlanResult TryPlanPtoVersionSlot(
            "version axis";
   }
   const PrimExpr &version = access.source_indices[0];
+  if (NeedsVmiIndexValue(version, mapping, bind_env))
+    return "a VMI register cannot supply a scalar version selector; explicitly "
+           "store the result in UB and reload it as a scalar of the same type";
   if (!IsPtoLaneUniform(version, loop_var, mapping, bind_env)) {
     return "indexed access to padded versioned storage requires a "
            "lane-uniform version selector";
@@ -2572,7 +2653,7 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(const MemoryAccess &access,
                                           const Map<Var, int> &buffer_versions,
                                           const Map<Var, PrimExpr> &bind_env) {
   CheckPtoIndexedDType(access.buffer->dtype);
-  if (!IsSupportedAddressExpr(access.original_offset)) {
+  if (!IsSupportedAddressExpr(access.original_offset, mapping)) {
     throw PtoAnalysisError(
         "complete indexed offset contains an unsupported call or index load");
   }
@@ -3043,17 +3124,48 @@ PtoRegionScan ScanPtoRegion(const Stmt &region) {
     explicit TileOpScanner(PtoRegionScan *scan) : scan_(scan) {}
     void VisitStmt_(const AttrStmtNode *op) final {
       if (auto node = op->node.try_cast<PrimExpr>()) {
+        ScanRegionExpr(node.value());
         VisitExpr(node.value());
       }
+      ScanRegionExpr(op->value);
+      StmtExprVisitor::VisitStmt_(op);
+    }
+    void VisitStmt_(const AssertStmtNode *op) final {
+      ScanRegionExpr(op->condition);
+      StmtExprVisitor::VisitStmt_(op);
+    }
+    void ScanRegionExpr(const PrimExpr &expr) {
+      if (parallel_depth_ == 0 && !scan_->has_region_float_math)
+        scan_->has_region_float_math = NeedsRegionValueLowering(expr, {});
+    }
+    void ScanUbAddress(const Buffer &buffer, const Array<PrimExpr> &indices) {
+      if (parallel_depth_ != 0 || scan_->has_region_float_math ||
+          !IsOrdinaryUbScope(buffer.scope()))
+        return;
+      for (const auto &index : indices)
+        ScanRegionExpr(index);
+      // The default visitor follows indices, but not the view metadata
+      // used by this access. A stride or offset can itself load another view.
+      for (const auto &expr : PtoAddressMetadata(buffer, indices)) {
+        ScanRegionExpr(expr);
+        if (!scan_->has_region_float_math)
+          VisitExpr(expr);
+      }
+    }
+    void VisitStmt_(const BindNode *op) final {
+      ScanRegionExpr(op->value);
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitStmt_(const BufferStoreNode *op) final {
+      ScanRegionExpr(op->value);
+      ScanUbAddress(op->buffer, op->indices);
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
       }
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitExpr_(const BufferLoadNode *op) final {
+      ScanUbAddress(op->buffer, op->indices);
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
       }
@@ -3073,19 +3185,31 @@ PtoRegionScan ScanPtoRegion(const Stmt &region) {
     void VisitStmt_(const ForNode *op) final {
       scan_->has_any_parallel |=
           op->kind == ForKind::kParallel && !UsesExplicitSIMD(op->body);
+      if (op->kind == ForKind::kSerial || op->kind == ForKind::kUnrolled) {
+        ScanRegionExpr(op->min);
+        ScanRegionExpr(op->extent);
+        if (op->step.defined())
+          ScanRegionExpr(op->step.value());
+      }
       int saved = forbidden_depth_;
+      if (op->kind == ForKind::kParallel)
+        ++parallel_depth_;
       if (op->kind != ForKind::kSerial && op->kind != ForKind::kUnrolled) {
         ++forbidden_depth_;
       }
       StmtExprVisitor::VisitStmt_(op);
       forbidden_depth_ = saved;
+      if (op->kind == ForKind::kParallel)
+        --parallel_depth_;
     }
     void VisitStmt_(const IfThenElseNode *op) final {
+      ScanRegionExpr(op->condition);
       ++forbidden_depth_;
       StmtExprVisitor::VisitStmt_(op);
       --forbidden_depth_;
     }
     void VisitStmt_(const WhileNode *op) final {
+      ScanRegionExpr(op->condition);
       ++forbidden_depth_;
       StmtExprVisitor::VisitStmt_(op);
       --forbidden_depth_;
@@ -3109,6 +3233,7 @@ PtoRegionScan ScanPtoRegion(const Stmt &region) {
   private:
     PtoRegionScan *scan_;
     int forbidden_depth_ = 0;
+    int parallel_depth_ = 0;
   };
   TileOpScanner tileop_scanner(&scan);
   tileop_scanner(region);
@@ -3313,6 +3438,12 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       auto access = AnalyzeBufferAccess(
           load->buffer, load->indices, /*is_write=*/false, ctx->loop_var,
           ctx->mapping, ctx->bind_env, ctx->analyzer);
+      if (!metadata_mode && !ctx->scalar_address &&
+          IsFloatFamily(load->dtype) && IsSupportedElementDType(load->dtype) &&
+          access.VectorLoadWidth(ctx->mapping.logical_extent,
+                                 ctx->mapping.lanes)) {
+        return LaneUse::kVarying;
+      }
       if (access.pattern == AccessPattern::kLaneUniform) {
         return LaneUse::kUniform;
       }
@@ -3369,7 +3500,11 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       return use;
     }
     if (GetPtoUnaryOp(ref)) {
-      return AnalyzeLaneUseImpl(call->args[0], ctx, reason, metadata_mode);
+      auto use = AnalyzeLaneUseImpl(call->args[0], ctx, reason, metadata_mode);
+      if (use == LaneUse::kUniform && !metadata_mode && !ctx->scalar_address &&
+          IsFloatFamily(expr.dtype()))
+        return LaneUse::kVarying;
+      return use;
     }
     if (const auto *op = call->op.as<OpNode>();
         op && (op->name == "tl.infinity" || op->name == "tir.infinity")) {
@@ -3462,6 +3597,8 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       }
       return LaneUse::kUnknown;
     }
+    if (!metadata_mode && !ctx->scalar_address && MatchPtoFloatOp(expr))
+      return LaneUse::kVarying;
     return (lhs == LaneUse::kUniform && rhs == LaneUse::kUniform)
                ? LaneUse::kUniform
                : LaneUse::kVarying;
@@ -3489,7 +3626,10 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
                : LaneUse::kVarying;
   }
   if (const auto *cast = expr.as<CastNode>()) {
-    return AnalyzeLaneUseImpl(cast->value, ctx, reason, metadata_mode);
+    auto use = AnalyzeLaneUseImpl(cast->value, ctx, reason, metadata_mode);
+    if (use == LaneUse::kUniform && !metadata_mode && IsPtoFloatToIndex(expr))
+      return LaneUse::kVarying;
+    return use;
   }
   if (reason != nullptr) {
     std::ostringstream oss;
@@ -3517,8 +3657,29 @@ ValueInfo AnalyzeComputeValue(const PrimExpr &expr, LaneUseContext *ctx) {
         return it->second;
     }
   }
-  if (const auto *cast = expr.as<CastNode>())
-    return AnalyzeComputeValue(cast->value, ctx);
+  if (const auto *load = expr.as<BufferLoadNode>();
+      load && !ctx->scalar_address && ctx->mapping.logical_extent == 1 &&
+      IsFloatFamily(load->dtype) && IsOrdinaryUbScope(load->buffer.scope())) {
+    auto access =
+        AnalyzeBufferAccess(load->buffer, load->indices, false, ctx->loop_var,
+                            ctx->mapping, ctx->bind_env, ctx->analyzer);
+    if (access.VectorLoadWidth(1, ctx->mapping.lanes) == 1)
+      return ValueInfo::Vmi(1);
+  }
+  if (!ctx->scalar_address) {
+    if (auto op = MatchPtoFloatOp(expr)) {
+      int64_t width = 1;
+      for (const auto &arg : op->operands)
+        width = std::max(width, AnalyzeComputeValue(arg, ctx).logical_lanes);
+      return ValueInfo::Vmi(width);
+    }
+  }
+  if (const auto *cast = expr.as<CastNode>()) {
+    auto input = AnalyzeComputeValue(cast->value, ctx);
+    if (IsPtoFloatToIndex(expr) && !input.IsVmi())
+      return ValueInfo::Vmi(1);
+    return input;
+  }
   auto merge = [](ValueInfo a, ValueInfo b) {
     if (a.IsVmi() || b.IsVmi()) {
       return ValueInfo::Vmi(std::max(a.logical_lanes, b.logical_lanes));
@@ -3550,6 +3711,9 @@ ValueInfo AnalyzeComputeValue(const PrimExpr &expr, LaneUseContext *ctx) {
     rhs = &op->b;
   }
   if (const auto *call = expr.as<CallNode>()) {
+    if (const auto *op = call->op.as<OpNode>();
+        op && (op->name == "tl.infinity" || op->name == "tir.infinity"))
+      return {ValueKind::kScalar, 1};
     if (call->args.size() == 1) {
       return AnalyzeComputeValue(call->args[0], ctx);
     }
@@ -4132,12 +4296,21 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
                     std::to_string(context.logical_lanes));
     }
   } else {
-    if (context.logical_lanes == 1) {
+    const auto is_point_float = [](DataType type) {
+      return type == DataType::Float(32) || type == DataType::Float(16) ||
+             type.is_bfloat16();
+    };
+    const bool point_conversion =
+        context.logical_lanes == 1 &&
+        ((context.allow_point_float_conversion && is_point_float(from) &&
+          is_point_float(to)) ||
+         (from == DataType::Float(32) && to == DataType::Int(32)));
+    if (context.logical_lanes == 1 && !point_conversion) {
       return reject(pair +
                     ": casting a one-lane VMI value (such as a finalized "
                     "reducer result) is unsupported");
     }
-    if (!IsVmiLogicalLaneCount(context.logical_lanes)) {
+    if (!point_conversion && !IsVmiLogicalLaneCount(context.logical_lanes)) {
       return reject(pair +
                     ": a VMI cast context requires logical lanes "
                     "64/128/256, got " +

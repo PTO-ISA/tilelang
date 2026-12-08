@@ -49,9 +49,13 @@ PrimExpr SubstituteVar(const PrimExpr &expr, const VarNode *from, PrimExpr to);
 Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
                                        const Map<Var, PrimExpr> &bind_env);
 
+struct PtoInverseMapping;
+
 /*! Check the address expression whitelist, including ordinary UB and local
  * loads. Opaque and side-effecting calls remain unsupported. */
 bool IsSupportedAddressExpr(const PrimExpr &expr);
+bool IsSupportedAddressExpr(const PrimExpr &expr,
+                            const PtoInverseMapping &mapping);
 
 /*! Ordinary UB scope ("shared" / "shared.dyn") for indexed memory payloads. */
 bool IsOrdinaryUbScope(const std::string &scope);
@@ -59,8 +63,6 @@ bool IsOrdinaryUbScope(const std::string &scope);
 /*! Integer widths supported for per-lane element offsets. A uniform scalar
  * used to compute an address may also be a 64-bit integer. */
 bool IsPtoIndexDType(DataType dtype);
-
-struct PtoInverseMapping;
 
 /*! Pure scalar address arithmetic independent of the parallel unit's values.
  * Preserve these coordinates as scalar expressions, including
@@ -71,6 +73,10 @@ bool IsPtoScalarCoordinate(const PrimExpr &expr, const Var &vector_var,
                            const PtoInverseMapping &mapping);
 
 struct MemoryAccess;
+
+/*! True if evaluation requires a VMI data register. */
+bool NeedsVmiIndexValue(const PrimExpr &expr, const PtoInverseMapping &mapping,
+                        const Map<Var, PrimExpr> &bind_env);
 
 /*! Prove an integer coordinate is uniform within the canonical lane/chunk
  * domain. Loaded Bind definitions retain the same SSA symbols as address

@@ -57,7 +57,18 @@ def test_byte_view_offsets_use_source_signedness_in_address_arithmetic(kind, ind
 def test_b16_view_keeps_unsigned_byte_relative_offsets(kind, uniform_index, index_dtype, index_cast):
     kernel = byte_offset_view_kernel(kind, index_cast, payload="float16", index_dtype=index_dtype, origin=32, uniform_index=uniform_index)
     _, captured = lower_case(f"b16_byte_view_{kind}_{index_dtype}", kernel)
-    (indexed,) = calls(captured["VectorizeParallelToPTO_after"], f"tl.vmi.v{kind}")
+    mod = captured["VectorizeParallelToPTO_after"]
+    if uniform_index:
+        # T.Parallel(1) writes a single FP16 element at the scalar view index.
+        (store,) = calls(mod, "tl.vmi.vstore")
+        value, pointer, offset = store.args
+        start, extent, _ = pointer.args
+        assert str(value.dtype) == "float16" and int(extent) == 1
+        assert int(start.buffer.elem_offset) == 32 and int(offset) == 0
+        assert str(start.indices[0].dtype) == "uint8"
+        assert not calls(mod, "tl.vmi.vscatter")
+        return
+    (indexed,) = calls(mod, f"tl.vmi.v{kind}")
     base, offsets = indexed.args[1:3] if kind == "gather" else indexed.args[2:4]
     assert int(base) == 32
     assert str(offsets.dtype) == "uint8x128"
