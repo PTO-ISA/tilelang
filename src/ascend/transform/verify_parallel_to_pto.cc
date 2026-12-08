@@ -705,7 +705,8 @@ private:
               // The lane variable disappears with the conversion, and a var
               // bound inside the unit is re-bound by Vectorize; either way a
               // copied bound would dangle.
-              if (v == loop_var_.get() || bind_env_.count(GetRef<Var>(v))) {
+              if (mapping_.coordinates.count(GetRef<Var>(v)) ||
+                  bind_env_.count(GetRef<Var>(v))) {
                 uses_local_var = true;
               }
             }
@@ -989,7 +990,7 @@ private:
           // metadata remap, so a direct metadata reference stays legal.
           return;
         }
-        if (v == parent_->loop_var_.get()) {
+        if (parent_->mapping_.coordinates.count(GetRef<Var>(v))) {
           if (metadata_) {
             parent_->parent_->Fail(
                 "expression",

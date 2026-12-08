@@ -604,6 +604,22 @@ PrimExpr PtoInverseMapping::ActiveLanes(const PrimExpr &chunk) const {
   return min(make_const(chunk.dtype(), logical_extent) - chunk * width, width);
 }
 
+PrimExpr PtoInverseMapping::MapCoordinates(const PrimExpr &expr) const {
+  return Substitute(expr, coordinates);
+}
+
+void PtoInverseMapping::BindDomain(arith::Analyzer *analyzer) const {
+  auto bind = [&](const Var &var, int64_t extent) {
+    analyzer->Bind(var, Range::FromMinExtent(make_zero(var.dtype()),
+                                             IntImm(var.dtype(), extent)));
+  };
+  bind(chunk_var, chunk_count);
+  bind(lane_var, lanes);
+  if (auto kept = SerialVar()) {
+    bind(*kept, SerialExtent());
+  }
+}
+
 PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
   auto anno = loop->annotations.Get(attr::kPtoParallelLoopLayout);
   if (!anno.has_value()) {
@@ -852,6 +868,7 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
     mapping.chunk_count = padded / lanes;
     mapping.tail_lanes = outer_extent % lanes;
     mapping.index_expr = logical[0];
+    mapping.coordinates.Set(loop->loop_var, logical[0]);
     return mapping;
   }
 
@@ -908,6 +925,30 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
   };
   const bool inner_ok = matches(/*select_inner=*/true);
   const bool outer_ok = matches(/*select_inner=*/false);
+  mapping.is_2d = true;
+  mapping.outer_var = loop->loop_var;
+  mapping.inner_var = inner_node->loop_var;
+  mapping.outer_extent = M;
+  mapping.inner_extent = N;
+  if (!inner_ok && !outer_ok && M > 0 && N > 0 &&
+      M <= std::numeric_limits<int32_t>::max() / N && (M * N) % lanes == 0 &&
+      *as_const_int(input_shape[0]) == M &&
+      *as_const_int(input_shape[1]) == N) {
+    arith::Analyzer proof;
+    bind_probe(&proof, M * N / lanes);
+    PrimExpr row = floordiv(t, IntImm(t.dtype(), N));
+    PrimExpr col = floormod(t, IntImm(t.dtype(), N));
+    if (proof.CanProveEqual(logical[0], row) &&
+        proof.CanProveEqual(logical[1], col)) {
+      mapping.fused = true;
+      mapping.logical_extent = mapping.padded_extent = M * N;
+      mapping.chunk_count = M * N / lanes;
+      mapping.index_expr = t;
+      mapping.coordinates.Set(mapping.outer_var, proof.Simplify(row));
+      mapping.coordinates.Set(mapping.inner_var, proof.Simplify(col));
+      return mapping;
+    }
+  }
   if (!inner_ok && !outer_ok) {
     std::ostringstream oss;
     oss << "pto_parallel_loop_layout does not use a canonical 2D mapping "
@@ -925,11 +966,8 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
   const int64_t sel_extent = select_inner ? N : M;
   const auto [pad_sel, P_sel] = CheckedPtoPadding(sel_extent, lanes);
   (void)pad_sel;
-  mapping.is_2d = true;
-  mapping.outer_var = loop->loop_var;
-  mapping.inner_var = inner_node->loop_var;
-  mapping.outer_extent = M;
-  mapping.inner_extent = N;
+  mapping.coordinates.Set(select_inner ? mapping.inner_var : mapping.outer_var,
+                          t);
   mapping.select_inner = select_inner;
   mapping.logical_extent = sel_extent;
   mapping.padded_extent = P_sel;
@@ -1665,6 +1703,16 @@ void BindPtoExtent(arith::Analyzer *proof, const Var &var, int64_t extent) {
                                         IntImm(var.dtype(), extent)));
 }
 
+void BindSourceDomain(arith::Analyzer *proof, const Var &loop_var,
+                      const PtoInverseMapping &mapping) {
+  if (mapping.is_2d) {
+    BindPtoExtent(proof, mapping.outer_var, mapping.outer_extent);
+    BindPtoExtent(proof, mapping.inner_var, mapping.inner_extent);
+  } else {
+    BindPtoExtent(proof, loop_var, mapping.logical_extent);
+  }
+}
+
 // Inactive tail lanes may produce arbitrary offsets. Try the rectangular
 // domain first, then check the full chunks and the tail separately if needed.
 bool CheckActivePtoLanes(arith::Analyzer *proof,
@@ -1776,8 +1824,8 @@ public:
 private:
   PrimExpr VisitExpr(const PrimExpr &expr) final {
     if (auto var = expr.as<Var>()) {
-      if (var->same_as(loop_var_)) {
-        return mapping_.index_expr;
+      if (auto coordinate = mapping_.coordinates.Get(*var)) {
+        return *coordinate;
       }
       return bind_env_.count(*var) ? Save_(expr) : expr;
     }
@@ -1873,7 +1921,9 @@ bool CanGenerateUint16Offsets(const PrimExpr &offset,
         return false;
       }
     } else if (auto var = expr.as<Var>()) {
-      if (bind_env.count(*var)) {
+      // The direct uint16 VCI path represents a single vectorized axis.
+      // A fused source coordinate must go through its quotient or remainder.
+      if (bind_env.count(*var) || (mapping.fused && mapping.coordinates.count(*var))) {
         return false;
       }
     } else if (const auto *select = expr.as<SelectNode>()) {
@@ -1906,12 +1956,9 @@ TryPlanPtoOffsets(const MemoryAccess &access, const PrimExpr &offset,
   auto offset_proof = [&] {
     if (!proof) {
       proof = analyzer->Clone();
-      BindPtoExtent(proof.get(), loop_var, mapping.logical_extent);
+      BindSourceDomain(proof.get(), loop_var, mapping);
       BindPtoExtent(proof.get(), mapping.chunk_var, mapping.chunk_count);
       BindPtoExtent(proof.get(), mapping.lane_var, mapping.lanes);
-      if (auto serial = mapping.SerialVar()) {
-        BindPtoExtent(proof.get(), *serial, mapping.SerialExtent());
-      }
     }
     return proof.get();
   };
@@ -1950,8 +1997,7 @@ TryPlanPtoOffsets(const MemoryAccess &access, const PrimExpr &offset,
         })) {
       return false;
     }
-    PrimExpr mapped_base =
-        SubstituteVar(base, loop_var.get(), mapping.index_expr);
+    PrimExpr mapped_base = mapping.MapCoordinates(base);
     mapped_base =
         SubstituteVar(mapped_base, lane.get(), make_zero(lane.dtype()));
     if (CheckActivePtoLanes(range_proof, mapping, [&] {
@@ -2198,10 +2244,7 @@ PtoOffsetPlanResult TryPlanPtoVersionSlot(
     selected_version =
         expr_analyzer.Simplify(cast(slot_extent.dtype(), version) + slot_shift);
     auto proof = analyzer->Clone();
-    BindPtoExtent(proof.get(), loop_var, mapping.logical_extent);
-    if (auto serial = mapping.SerialVar()) {
-      BindPtoExtent(proof.get(), *serial, mapping.SerialExtent());
-    }
+    BindSourceDomain(proof.get(), loop_var, mapping);
     if (!proof->CanProve(selected_version >= 0) ||
         !proof->CanProve(selected_version < versions)) {
       return "indexed view selects a version outside the padded allocation";
@@ -2871,7 +2914,7 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       if (it != ctx->value_infos->end() && it->second.IsVmi())
         return LaneUse::kVarying;
     }
-    if (var == ctx->loop_var.get()) {
+    if (ctx->mapping.coordinates.count(GetRef<Var>(var))) {
       return LaneUse::kVarying;
     }
     if (auto serial = ctx->mapping.SerialVar();

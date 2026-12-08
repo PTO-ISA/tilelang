@@ -1120,3 +1120,52 @@ def test_chunk_uniform_float_rejected():
         match=r"runtime lane-uniform float computation.*scalar float ALU",
     ):
         _lower(_chunk_uniform_float_kernel(256, 128), target="pto")
+
+
+def _flat_chunk_kernel(rows, bind_index):
+    columns = 30
+    size = rows * columns
+    # The fallback's last unmasked load starts at (rows - 1) * columns.
+    # Round its end up to a 32-byte GM-to-UB copy boundary.
+    if size % 128:
+        size = ((rows - 1) * columns + 128 + 7) // 8 * 8
+    # For the partial shape, use an aligned row stride for the single-axis store.
+    stride = columns if rows == 64 else 32
+
+    @T.prim_func
+    def main(A: T.Tensor((size,), "int32"), B: T.Tensor((rows * stride,), "int32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((size,), "int32")
+            b = T.alloc_shared((rows * stride,), "int32")
+            T.copy(A, a)
+            if stride != columns:
+                T.copy(B, b)
+            with T.SimdVF(lanes=128):
+                for g, j in T.Parallel(rows, columns):
+                    if bind_index:
+                        pos = T.bind(g * columns + j)
+                        b[pos] = a[pos] * 2
+                    else:
+                        b[g * stride + j] = a[g * columns + j] * 2
+            T.copy(b, B)
+
+    return main
+
+
+@pytest.mark.pto
+def test_2d_complete_flat_chunks():
+    mod, _ = _lower_capture(_flat_chunk_kernel(64, False))
+    _assert_flat_chunk_structure(mod, 64)
+
+
+def _assert_flat_chunk_structure(mod, rows):
+    calls = _vmi_calls(mod)
+    assert "tl.vmi.vload" in calls and "tl.vmi.vstore" in calls
+    assert "tl.vmi.vgather" not in calls and "tl.vmi.vscatter" not in calls
+    loops = _collect(mod, lambda n: isinstance(n, tvm.tirx.For))
+    extents = [_as_int(loop.extent) for loop in loops]
+    if rows == 64:
+        assert 15 in extents and 64 not in extents
+        assert _REMAINING not in _buffers(mod)
+    else:
+        assert 3 in extents and _REMAINING in _buffers(mod)

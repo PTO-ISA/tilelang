@@ -172,7 +172,7 @@ def runtime_float_computation_axis(
         T.copy(C, y)
         T.copy(D, z)
         with T.SimdVF(lanes=128):
-            for i, j in T.Parallel(32, 4):
+            for i, j in T.Parallel(31, 4):
                 y[i, j] = x[j]
                 z[i, j] = b[j] + T.float32(1)
         T.copy(y, C)
@@ -345,11 +345,12 @@ def cross_version_slot_store_axis(A: T.Tensor((128,), "float16"), C: T.Tensor((2
 
 @pytest.mark.pto
 @pytest.mark.parametrize("auto_schedule", [False, True])
-def test_candidate_rejects_continuous_store_across_version_slot(auto_schedule):
+def test_candidate_uses_inner_axis_for_manual_slot_stores(auto_schedule):
     _, captured = lower_case("cross_version_slot_store_axis", cross_version_slot_store_axis, auto_schedule=auto_schedule)
-    assert_vector_axis(captured["VerifyParallelToPTO_before"], 0)
+    assert_vector_axis(captured["VerifyParallelToPTO_before"], 1)
     converted = captured["VectorizeParallelToPTO_after"]
-    assert len(calls(converted, "tl.vmi.vscatter")) == 1
+    assert len(calls(converted, "tl.vmi.vstore")) == 1
+    assert not calls(converted, "tl.vmi.vscatter")
 
 
 @T.prim_func
@@ -368,7 +369,9 @@ def no_b16_candidate(A: T.Tensor((256,), "float16"), I: T.Tensor((128, 128), "in
 
 @pytest.mark.pto
 def test_rejected_candidates_report_each_axis_failure():
-    with pytest.raises(Exception, match=r"inner \(j\).*implicit narrowing.*outer \(i\).*implicit narrowing"):
+    with pytest.raises(
+        Exception, match=r"inner \(j\).*implicit narrowing.*outer \(i\).*implicit narrowing.*fused \(i,j\).*implicit narrowing"
+    ):
         lower_case("no_b16_candidate", no_b16_candidate)
 
 
@@ -443,3 +446,49 @@ def test_empty_axis_reports_loop_extent_before_padding():
     target = normalize_pto_target("pto")
     with target, pytest.raises(Exception, match="positive compile-time constant loop extents, got 0 for loop j"):
         ascend_transform.AscendLayoutInference()(tvm.IRModule.from_expr(main.with_attr("target", target)))
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("serial_bound", [False, True])
+def test_flat_candidate_preserves_legal_inner_axis(serial_bound):
+    @T.prim_func
+    def main(A: T.Tensor((128,), "int32"), C: T.Tensor((128,), "int32")):
+        with T.Kernel(1):
+            x = T.alloc_shared((128,), "int32")
+            y = T.alloc_shared((128,), "int32")
+            T.copy(A, x)
+            T.copy(C, y)
+            with T.SimdVF(lanes=128):
+                for g, j in T.Parallel(8, 16):
+                    if serial_bound:
+                        for k in T.serial(g + 1):
+                            y[16 * g + j] = x[j] + k
+                    else:
+                        if x[16 * g + j] > 0:
+                            y[16 * g + j] = x[j]
+            T.copy(y, C)
+
+    _, captured = lower_case("conditional_or_serial_inner", main)
+    assert_vector_axis(captured["VerifyParallelToPTO_before"], 1)
+
+
+@pytest.mark.pto
+def test_fused_b16_repeated_column_gather():
+    @T.prim_func
+    def main(A: T.Tensor((128,), "uint16"), C: T.Tensor((128,), "uint16")):
+        with T.Kernel(1):
+            x = T.alloc_shared((128,), "uint16")
+            y = T.alloc_shared((128,), "uint16")
+            T.copy(A, x)
+            with T.SimdVF(lanes=128):
+                for g, j in T.Parallel(8, 16):
+                    y[16 * g + j] = x[j]
+            T.copy(y, C)
+
+    _, captured = lower_case("fused_b16_repeated_column", main)
+    mod = captured["VectorizeParallelToPTO_after"]
+    # A fused gather must repeat offsets 0..15 for each row.
+    if calls(mod, "tl.vmi.vgather"):
+        assert calls(mod, "tl.vmi.vand") or calls(mod, "tl.vmi.vfloormod")
+    else:
+        assert_vector_axis(captured["VerifyParallelToPTO_before"], 1)

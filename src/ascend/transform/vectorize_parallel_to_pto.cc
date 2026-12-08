@@ -1329,8 +1329,7 @@ private:
     private:
       VectorizeParallelToPTOImpl *parent_;
     } remap(this);
-    PrimExpr scalar = pto_analysis::SubstituteVar(
-        expr, loop_var_.get(), BindChunkToQ(unit_mapping_.index_expr));
+    PrimExpr scalar = BindChunkToQ(unit_mapping_.MapCoordinates(expr));
     scalar = analyzer_->Simplify(SubstituteLaneZero(scalar));
     return analyzer_->Simplify(remap(scalar));
   }
@@ -1345,8 +1344,8 @@ private:
           // when its logical indices are constant.
           remap_metadata = true;
         } else if (const auto *var = node.as<VarNode>()) {
-          remap_metadata |=
-              var == loop_var_.get() || value_map_.count(GetRef<Var>(var));
+          remap_metadata |= unit_mapping_.coordinates.count(GetRef<Var>(var)) ||
+                            value_map_.count(GetRef<Var>(var));
         }
       });
     };
@@ -1805,6 +1804,26 @@ private:
   // Expression conversion (index vars resolve through bind_env_)
   // ------------------------------------------------------------------
   PrimExpr ConvertExpr(const PrimExpr &expr, Array<Stmt> *pre) {
+    if (unit_mapping_.fused && pto_analysis::IsPtoIndexDType(expr.dtype()) &&
+        !expr.as<BufferLoadNode>() && !expr.as<CallNode>()) {
+      // Simplify whole coordinate expressions before generating lane
+      // arithmetic. Preserve loads and SSA values at their original program
+      // points.
+      bool pure = true;
+      bool mapped = false;
+      PostOrderVisit(expr, [&](const ObjectRef &node) {
+        if (auto var = node.as<Var>()) {
+          mapped |= unit_mapping_.coordinates.count(*var);
+          pure &= !value_map_.count(*var);
+        }
+        pure &= !node.as<BufferLoadNode>() && !node.as<CallNode>() &&
+                !node.as<CastNode>();
+      });
+      if (pure && mapped)
+        return ConvertExpr(analyzer_->Simplify(BindChunkToQ(
+                               unit_mapping_.MapCoordinates(expr))),
+                           pre);
+    }
     if (const auto *load = expr.as<BufferLoadNode>()) {
       if (vf_buffers_.count(load->buffer->data))
         return ReadRegionValue(expr, pre);
@@ -1933,8 +1952,7 @@ private:
         coordinate_uniform = false;
       }
       if (coordinate_uniform) {
-        PrimExpr coordinate = pto_analysis::SubstituteVar(
-            expr, loop_var_.get(), unit_mapping_.index_expr);
+        PrimExpr coordinate = unit_mapping_.MapCoordinates(expr);
         return ConvertScalarExpr(BindChunkToQ(coordinate));
       }
       // Lane-varying int value choices fall through to the vsel lowering.
@@ -2072,7 +2090,7 @@ private:
       return current;
     }
     if (pto_analysis::IsPtoScalarCoordinate(expr, loop_var_, bind_env_,
-                                            unit_mapping_.lane_var)) {
+                                            unit_mapping_)) {
       return ConvertScalarExpr(expr);
     }
     if (const auto *andn = expr.as<AndNode>()) {

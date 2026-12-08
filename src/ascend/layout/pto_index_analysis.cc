@@ -174,7 +174,7 @@ bool IsPtoIndexDType(DataType dtype) {
 
 bool IsPtoScalarCoordinate(const PrimExpr &expr, const Var &vector_var,
                            const Map<Var, PrimExpr> &bind_env,
-                           const Var &lane_var) {
+                           const PtoInverseMapping &mapping) {
   bool scalar = IsPtoIndexDType(expr.dtype());
   PostOrderVisit(expr, [&](const ObjectRef &node) {
     if (node.as<BufferLoadNode>() || node.as<CallNode>() ||
@@ -183,7 +183,8 @@ bool IsPtoScalarCoordinate(const PrimExpr &expr, const Var &vector_var,
     } else if (const auto *op = node.as<VarNode>()) {
       Var var = GetRef<Var>(op);
       scalar &= var.dtype().lanes() == 1 && !var.same_as(vector_var) &&
-                !var.same_as(lane_var) && !bind_env.count(var);
+                !var.same_as(mapping.lane_var) && !mapping.coordinates.count(var) &&
+                !bind_env.count(var);
     }
   });
   return scalar;
@@ -253,14 +254,7 @@ public:
   LoadedValueProof(const Var &vector_var, const PtoInverseMapping &mapping,
                    const Map<Var, PrimExpr> &bind_env)
       : vector_var_(vector_var), mapping_(mapping), bind_env_(bind_env) {
-    auto bind_extent = [&](const Var &var, int64_t extent) {
-      analyzer_.Bind(var, Range::FromMinExtent(make_zero(var.dtype()),
-                                               IntImm(var.dtype(), extent)));
-    };
-    bind_extent(mapping.lane_var, mapping.lanes);
-    bind_extent(mapping.chunk_var, mapping.chunk_count);
-    if (auto kept = mapping.SerialVar())
-      bind_extent(*kept, mapping.SerialExtent());
+    mapping.BindDomain(&analyzer_);
   }
 
   // Compare each expression with the same saved values at lane zero.
@@ -282,8 +276,8 @@ public:
 private:
   PrimExpr VisitExpr_(const VarNode *op) final {
     Var var = GetRef<Var>(op);
-    if (var.same_as(vector_var_)) {
-      return mapping_.index_expr;
+    if (auto coordinate = mapping_.coordinates.Get(var)) {
+      return *coordinate;
     }
     if (mapping_.vmi_registers.count(var.get()))
       throw PtoAnalysisError("a VMI register is not an ordinary local index");
@@ -297,11 +291,16 @@ private:
       throw PtoAnalysisError("cyclic or too deep loaded index Bind definition");
     }
     visiting_.insert(var);
-    bool uniform = IsUniform(bind_env_[var]);
+    auto resolved = ResolveIndexAliases(var, bind_env_);
+    if (!resolved) {
+      throw PtoAnalysisError("too deep loaded index Bind definition");
+    }
+    PrimExpr result = resolved.value().same_as(var)
+                          ? MakeSymbol(var.dtype(), IsUniform(bind_env_[var]))
+                          : VisitExpr(*resolved);
     visiting_.erase(var);
     // Preserve the entire definition's identity, even for an arithmetic alias
     // of a saved index; it is evaluated where the Bind appears in the source.
-    PrimExpr result = MakeSymbol(var.dtype(), uniform);
     symbols_.Set(var, result);
     return result;
   }
@@ -354,9 +353,9 @@ private:
 // coordinate node merely because continuous scalar addressing can handle it.
 class IndexedExprCheck : public ExprFunctor<bool(const PrimExpr &)> {
 public:
-  IndexedExprCheck(const Var &vector_var, const Var &lane_var, int64_t lanes,
+  IndexedExprCheck(const Var &vector_var, const PtoInverseMapping &mapping,
                    const Map<Var, PrimExpr> &bind_env, LoadedValueProof &proof)
-      : vector_var_(vector_var), lane_var_(lane_var), lanes_(lanes),
+      : vector_var_(vector_var), mapping_(mapping), lanes_(mapping.lanes),
         bind_env_(bind_env), proof_(proof) {}
 
   Array<PrimExpr> Check(const PrimExpr &expr) {
@@ -369,7 +368,7 @@ private:
   // Algebraic uniformity alone does not turn an operation on VMI operands
   // into a scalar operation.
   bool RequiresVmi(const PrimExpr &expr) {
-    if (IsPtoScalarCoordinate(expr, vector_var_, bind_env_, lane_var_)) {
+    if (IsPtoScalarCoordinate(expr, vector_var_, bind_env_, mapping_)) {
       return false;
     }
     return VisitExpr(expr);
@@ -390,7 +389,8 @@ private:
       bind_requires_vmi_.Set(var, requires_vmi);
       return requires_vmi;
     }
-    return var.same_as(vector_var_) || var.same_as(lane_var_);
+    return var.same_as(vector_var_) || var.same_as(mapping_.lane_var) ||
+           mapping_.coordinates.count(var);
   }
 
   bool VisitExpr_(const BufferLoadNode *op) final {
@@ -498,7 +498,7 @@ private:
   }
 
   const Var &vector_var_;
-  const Var &lane_var_;
+  const PtoInverseMapping &mapping_;
   int64_t lanes_;
   const Map<Var, PrimExpr> &bind_env_;
   LoadedValueProof &proof_;
@@ -521,7 +521,7 @@ Array<PrimExpr> CheckPtoIndexedOffsetExpr(const PrimExpr &offset,
                                           const PtoInverseMapping &mapping,
                                           const Map<Var, PrimExpr> &bind_env) {
   LoadedValueProof proof(vector_var, mapping, bind_env);
-  IndexedExprCheck checker(vector_var, mapping.lane_var, mapping.lanes,
+  IndexedExprCheck checker(vector_var, mapping,
                            bind_env, proof);
   return checker.Check(offset);
 }
@@ -563,8 +563,7 @@ MemoryAccess AnalyzePtoAddress(const Buffer &buffer,
                              "call or index load");
     }
     resolved.push_back(alias.value());
-    PrimExpr inverse =
-        SubstituteVar(alias.value(), vector_var.get(), mapping.index_expr);
+    PrimExpr inverse = mapping.MapCoordinates(alias.value());
     result.start_indices.push_back(SubstituteVar(
         inverse, mapping.lane_var.get(), make_zero(mapping.lane_var.dtype())));
   }
