@@ -322,6 +322,40 @@ def test_grouped_coefficient_read(flat, lanes, width):
     torch.testing.assert_close(out.cpu(), x * coeff.repeat_interleave(width), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("flat,per_token_seed", [(False, False), (True, False), (False, True)], ids=["2d", "1d", "2d-token-seed"])
+def test_per_token_quant(flat, per_token_seed):
+    from testing.ascend.language.pto.test_pto_simd_reducer import per_token_quant
+
+    groups, width, tokens = 8, 32, 3
+    kernel = tilelang.compile(per_token_quant(groups, flat, tokens, per_token_seed), target="pto")
+    source = kernel.get_kernel_source()
+    assert "pto.vmi.vcmax" in source and "pto.vmi.vgather" not in source
+    for op in ("vstore", "vload", "vbrc"):
+        assert any(f"pto.vmi.{op}(" in line and "group=4" in line for line in source.splitlines())
+    assert any("pto.vmi.vcvt(" in line and 'saturate="SAT"' in line and 'rounding="R"' in line for line in source.splitlines())
+    # Decreasing token magnitudes exercise reuse; zero and tiny groups exercise the seed.
+    values = torch.arange(groups * width).reshape(groups, width) % 31 - 15
+    x = (values * torch.tensor([2.0, 1e-5, 0.5])[:, None, None]).to(torch.bfloat16)
+    x[:, 4:, -1] = torch.tensor([32, 64, 128, 256]) * torch.tensor([2.0, 1e-5, 0.5])[:, None]
+    x[:, 0] = 0
+    x[1, 1] = 1e-5
+    x[:, 1, 0] = torch.tensor([448, 1e-5, 2], dtype=x.dtype)
+    x[:, 2, -1] = torch.tensor([-480, -2e-4, -3], dtype=x.dtype)
+    x[2, 3, :5] = torch.tensor([448, 432, 1.0625, -1.0625, 1.1875], dtype=x.dtype)
+    floor = torch.tensor([1e-4, 2e-4, 5e-5]) if per_token_seed else torch.full((tokens,), 1e-4)
+    amax = torch.maximum(x.float().abs().amax(-1), floor[:, None])
+    inv = torch.div(torch.full_like(amax, 448), amax)
+    ref = (x.float() * inv.unsqueeze(-1)).clamp(-448, 448).to(torch.float8_e4m3fn)
+    q = torch.empty((tokens, groups * width), dtype=torch.uint8).npu().view(torch.float8_e4m3fn)
+    scale = torch.full((tokens, groups), float("nan"))
+    if per_token_seed:
+        scale[:, 0] = floor
+    scale = scale.npu()
+    kernel(x.reshape(tokens, -1).npu(), q, scale)
+    torch.testing.assert_close(scale.cpu(), amax / 448, rtol=2e-6, atol=0)
+    assert torch.equal(q.view(torch.uint8).cpu(), ref.view(torch.uint8).reshape_as(q))
+
+
 @pytest.mark.parametrize("groups", [8, 130])
 def test_reducer_region_guards(groups):
     from testing.ascend.language.pto.test_pto_simd_reducer import reducer_result_region
