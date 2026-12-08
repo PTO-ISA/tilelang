@@ -99,7 +99,8 @@ public:
     if (op->kind == ForKind::kSerial) {
       serial_bounds.push_back(op->min);
       serial_bounds.push_back(op->extent);
-      if (op->step) serial_bounds.push_back(op->step.value());
+      if (op->step)
+        serial_bounds.push_back(op->step.value());
     }
     auto saved = bind_env_;
     StmtExprVisitor::VisitStmt_(op);
@@ -113,7 +114,8 @@ public:
     VisitExpr(op->condition);
     VisitStmt(op->then_case);
     bind_env_ = env;
-    if (op->else_case) VisitStmt(op->else_case.value());
+    if (op->else_case)
+      VisitStmt(op->else_case.value());
     bind_env_ = std::move(env);
     conditional_ = saved;
   }
@@ -128,8 +130,8 @@ public:
 
   void VisitStmt_(const BufferStoreNode *op) final {
     if (IsMemory(op->buffer, op->indices)) {
-      accesses.push_back(
-          {op->buffer, op->indices, /*is_write=*/true, conditional_ || op->predicate.defined(), bind_env_});
+      accesses.push_back({op->buffer, op->indices, /*is_write=*/true,
+                          conditional_ || op->predicate.defined(), bind_env_});
       VisitAddressMetadata(op->buffer, op->indices);
     }
     CollectValueOperations_(op->value);
@@ -137,8 +139,8 @@ public:
   }
   void VisitExpr_(const BufferLoadNode *op) final {
     if (IsMemory(op->buffer, op->indices)) {
-      accesses.push_back(
-          {op->buffer, op->indices, /*is_write=*/false, conditional_ || op->predicate.defined(), bind_env_});
+      accesses.push_back({op->buffer, op->indices, /*is_write=*/false,
+                          conditional_ || op->predicate.defined(), bind_env_});
       VisitAddressMetadata(op->buffer, op->indices);
     }
     tirx::StmtExprVisitor::VisitExpr_(op);
@@ -379,7 +381,7 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
 
   PtoInverseMapping common_mapping;
   SetPtoIndexStorage(&common_mapping, storage.PrivateAllocations(root),
-                     values.results);
+                     values.results, active_allocations, buffer_versions);
   for (const auto &[var, info] : values.aliases)
     if (info.IsVmi())
       common_mapping.vmi_registers.insert(var.get());
@@ -488,7 +490,8 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
       if (UsesVar(bound, [&](const VarNode *var) {
             return mapping.coordinates.count(GetRef<Var>(var));
           })) {
-        candidate.rejection_reason = "serial bound uses a vectorized coordinate";
+        candidate.rejection_reason =
+            "serial bound uses a vectorized coordinate";
         return candidate;
       }
     }
@@ -500,11 +503,14 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
         MemoryAccess analysis =
             AnalyzeBufferAccess(access.buffer, access.indices, access.is_write,
                                 selected_var, mapping, access.bind_env);
+        if (access.conditional &&
+            (analysis.RequiresIndexedInstruction() ||
+             analysis.pattern == AccessPattern::kGroupedRead)) {
+          candidate.rejection_reason =
+              "conditional gather/scatter is not yet supported";
+          return candidate;
+        }
         if (analysis.RequiresIndexedInstruction()) {
-          if (access.conditional) {
-            candidate.rejection_reason = "conditional gather/scatter is not yet supported";
-            return candidate;
-          }
           // A view may be legal for scalar/continuous access but not for an
           // indexed instruction, e.g. when it reinterprets the owner's dtype.
           Buffer allocation = FindAllocationOwner(

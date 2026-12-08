@@ -283,6 +283,45 @@ def test_grouped_reducer(groups, lanes, op, monkeypatch):
     torch.testing.assert_close(out.cpu(), 2 * expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("flat,lanes,width", [(True, 128, 32), (False, 128, 32), (False, 64, 32), (True, 128, 16)])
+def test_grouped_coefficient_read(flat, lanes, width):
+    from tilelang.ascend import language as T
+
+    groups = 16
+    size = groups * width
+    batch = lanes // width
+
+    @T.prim_func
+    def main(A: T.Tensor((size,), "float32"), C: T.Tensor((groups,), "float32"), Out: T.Tensor((size,), "float32")):
+        with T.Kernel(1):
+            x = T.alloc_shared((size,), "float32")
+            coeff = T.alloc_shared((groups,), "float32")
+            dst = T.alloc_shared((size,), "float32")
+            T.copy(A, x)
+            T.copy(C, coeff)
+            with T.SimdVF(lanes=lanes):
+                if flat:
+                    for i in T.Parallel(size):
+                        group = i // width
+                        dst[i] = x[i] * coeff[group]
+                else:
+                    for g, j in T.Parallel(groups, width):
+                        pos = g * width + j
+                        dst[pos] = x[pos] * coeff[g]
+            T.copy(dst, Out)
+
+    kernel = tilelang.compile(main, target="pto")
+    source = kernel.get_kernel_source()
+    assert any("pto.vmi.vload(" in line and f"group={batch}" in line and "stride=1" in line for line in source.splitlines())
+    assert any("pto.vmi.vbrc(" in line and f"group={batch}" in line for line in source.splitlines())
+    assert "pto.vmi.vgather" not in source
+    x = torch.arange(size, dtype=torch.float32) - 2
+    coeff = torch.arange(groups, dtype=torch.float32) - 7
+    out = torch.empty_like(x).npu()
+    kernel(x.npu(), coeff.npu(), out)
+    torch.testing.assert_close(out.cpu(), x * coeff.repeat_interleave(width), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("groups", [8, 130])
 def test_reducer_region_guards(groups):
     from testing.ascend.language.pto.test_pto_simd_reducer import reducer_result_region
