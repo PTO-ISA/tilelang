@@ -28,9 +28,9 @@
  * unsupported structure is rejected by Verify.
  *
  * Non-divisible extents use a per-chunk mask in the same loop. Continuous
- * vload is unmasked: the caller must provide initialized readable padding
- * for every complete logical vector. Indexed gather and scatter consume
- * the per-chunk mask directly to limit memory accesses to active lanes.
+ * vload is unmasked and descriptors describe the active prefix; inactive lanes
+ * can read past a logical row. Indexed gather and scatter consume the
+ * per-chunk mask directly to limit accesses to active lanes.
  */
 
 #include <tvm/tirx/analysis.h>
@@ -468,6 +468,21 @@ private:
     full_masks_.emplace(lanes, mask);
     return mask;
   }
+
+  Var MaskForWidth(int64_t width) {
+    if (unit_mapping_.tail_lanes == 0) {
+      return GetFullMask(width);
+    }
+    const bool packed = width != lanes_;
+    std::optional<Var> &slot = packed ? fp4_pair_tail_mask_ : tail_mask_;
+    if (!slot.has_value()) {
+      slot = Var(packed ? "fp4_pair_mask" : "mask",
+                 DataType::Bool(static_cast<int>(width)));
+    }
+    return *slot;
+  }
+
+  Var ActiveMask() { return MaskForWidth(lanes_); }
 
   pto::ValueInfo Info(const PrimExpr &value) const {
     if (const auto *var = value.as<VarNode>()) {
@@ -1105,6 +1120,9 @@ private:
     // Reset per-unit conversion state.
     current_unit_ = loop;
     promoted_.clear();
+    tail_mask_.reset();
+    fp4_pair_tail_mask_.reset();
+    active_extent_ = {};
     for (const Buffer &old : storage_.PrivateAllocations(loop)) {
       storage_.CheckStorageV1(old);
       Buffer b = decl_buffer(old->shape, old->dtype.with_lanes(mapping.lanes),
@@ -1185,20 +1203,18 @@ private:
     }
     With<arith::ConstraintContext> unit_scope(analyzer_, unit_bounds);
 
-    // Decide once from the static extent. A tail-bearing unit keeps the
-    // existing element-wise remaining-mask loop, including its full chunks.
     const bool has_tail = mapping.tail_lanes != 0;
     Buffer remaining;
+    PrimExpr remaining_count;
     if (has_tail) {
       remaining =
           tirx::decl_buffer({IntImm(DataType::Int(32), 1)}, DataType::Int(32),
                             "remaining", "local.var");
-      mask_var_ = Var("mask", DataType::Bool(static_cast<int>(lanes_)));
-    } else {
-
-      mask_var_ = GetFullMask(lanes_);
+      remaining_count = BufferLoad(remaining, {make_zero(DataType::Int(32))});
+      // Descriptors cover the logical prefix in the compact version slot.
+      // The vload instruction still reads the full width.
+      active_extent_ = mapping.ActiveLanes(chunk);
     }
-
     Array<Stmt> statements;
     const Stmt &source = inner.defined() ? inner.value()->body : loop->body;
     floor_groups_.clear();
@@ -1207,22 +1223,35 @@ private:
     Stmt converted = DeadBindElim()(SeqStmt::Flatten(statements));
     converted = ShareFloorDivMod(converted);
     Array<Stmt> chunk_body;
-    if (has_tail) {
-      PrimExpr count = BufferLoad(remaining, {make_zero(DataType::Int(32))});
-      chunk_body.push_back(
-          Bind(mask_var_, Call(mask_var_.dtype(), VmiOp("create_mask"), {count},
-                               {{"size", IntImm(DataType::Int(32), lanes_)}})));
-      chunk_body.push_back(converted);
-      chunk_body.push_back(
-          BufferStore(remaining, count - IntImm(DataType::Int(32), lanes_),
-                      {make_zero(DataType::Int(32))}));
-    } else {
-      chunk_body.push_back(converted);
+    const bool uses_remaining =
+        has_tail && (tail_mask_.has_value() || fp4_pair_tail_mask_.has_value());
+    if (uses_remaining) {
+      if (tail_mask_.has_value()) {
+        chunk_body.push_back(Bind(
+            *tail_mask_,
+            Call((*tail_mask_).dtype(), VmiOp("create_mask"), {remaining_count},
+                 {{"size", IntImm(DataType::Int(32), lanes_)}})));
+      }
+      if (fp4_pair_tail_mask_.has_value()) {
+        const int64_t pair_width =
+            pto_analysis::PtoPhysicalLanes(DataType::Float4E2M1FN(), lanes_);
+        chunk_body.push_back(
+            Bind(*fp4_pair_tail_mask_,
+                 Call((*fp4_pair_tail_mask_).dtype(), VmiOp("create_mask"),
+                      {floordiv(remaining_count, IntImm(DataType::Int(32), 2))},
+                      {{"size", IntImm(DataType::Int(32), pair_width)}})));
+      }
+    }
+    chunk_body.push_back(converted);
+    if (uses_remaining) {
+      chunk_body.push_back(BufferStore(
+          remaining, remaining_count - IntImm(DataType::Int(32), lanes_),
+          {make_zero(DataType::Int(32))}));
     }
     Stmt body = For(chunk, make_zero(chunk.dtype()),
                     IntImm(chunk.dtype(), mapping.chunk_count),
                     ForKind::kSerial, SeqStmt::Flatten(chunk_body));
-    if (has_tail) {
+    if (uses_remaining) {
       Stmt init = BufferStore(remaining,
                               IntImm(DataType::Int(32), mapping.logical_extent),
                               {make_zero(DataType::Int(32))});
@@ -1236,7 +1265,8 @@ private:
                  IntImm(serial_var.dtype(), mapping.SerialExtent()),
                  ForKind::kSerial, body);
     }
-    return has_tail ? SeqStmt::Flatten(AllocBuffer(remaining), body) : body;
+    return uses_remaining ? SeqStmt::Flatten(AllocBuffer(remaining), body)
+                          : body;
   }
 
   // Substitute the analysis chunk placeholder with the unified loop's q.
@@ -1639,7 +1669,7 @@ private:
                               BufferLoad(target, {Integer(slot.slot)}), &pre);
           value = EmitBind(
               "preserve_partial",
-              Call(target->dtype, VmiOp("vsel"), {mask_var_, value, old}),
+              Call(target->dtype, VmiOp("vsel"), {ActiveMask(), value, old}),
               &pre);
         }
         ICHECK(value.dtype() == target->dtype)
@@ -1669,20 +1699,25 @@ private:
             unit_mapping_.logical_extent == 1 &&
             Info(value).kind == pto::ValueKind::kOneLaneVmi;
         const int64_t extent = point_store ? 1 : lanes_;
-        PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
-                            {ScalarBufferLoad(store->buffer, starts),
-                             Integer(extent), Integer(2)});
+        PrimExpr ptr =
+            Call(DataType::Handle(), tl::access_ptr(),
+                 {ScalarBufferLoad(store->buffer, starts),
+                  active_extent_.defined() ? active_extent_
+                                           : PrimExpr(Integer(extent)),
+                  Integer(2)});
         Array<PrimExpr> args = {ToVmiWidth(value, extent, &pre), ptr,
                                 Integer(0)};
-        if (!point_store)
-          args.push_back(mask_var_);
+        if (!point_store) {
+          args.push_back(MaskForWidth(
+              pto_analysis::PtoPhysicalLanes(store->buffer->dtype, lanes_)));
+        }
         call = Call(DataType::Void(), VmiOp("vstore"), args);
       } else {
         value = ToVmiWidth(value, lanes_, &pre);
         IndexedOperands operands = LowerIndexed(access, &pre);
         call = Call(DataType::Void(), VmiOp("vscatter"),
                     {value, operands.pointer, operands.base, operands.offsets,
-                     mask_var_});
+                     ActiveMask()});
       }
       for (const Stmt &stmt : pre)
         out->push_back(stmt);
@@ -1794,16 +1829,14 @@ private:
            is_zero(access.original_offset))) {
         Array<PrimExpr> starts = access.start_indices.Map(
             [&](const PrimExpr &index) { return BindChunkToQ(index); });
-        PrimExpr ptr =
-            Call(DataType::Handle(), tl::access_ptr(),
-                 {ScalarBufferLoad(load->buffer, starts),
-                  IntImm(DataType::Int(32), static_cast<int>(lanes_)),
-                  IntImm(DataType::Int(32), 1)});
+        PrimExpr width = Integer(lanes_);
+        PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
+                            {ScalarBufferLoad(load->buffer, starts),
+                             active_extent_.defined() ? active_extent_ : width,
+                             Integer(1)});
         return EmitBind("vload",
                         Call(VectorDType(load->dtype, lanes_), VmiOp("vload"),
-                             {ptr, IntImm(DataType::Int(32), 0)},
-                             {{"size", IntImm(DataType::Int(32),
-                                              static_cast<int>(lanes_))}}),
+                             {ptr, Integer(0)}, {{"size", width}}),
                         pre);
       }
       if (access.pattern == pto_analysis::AccessPattern::kIndexed) {
@@ -1813,12 +1846,13 @@ private:
             byte_payload ? (load->dtype.is_int() ? DataType::Int(16)
                                                  : DataType::UInt(16))
                          : load->dtype;
-        PrimExpr gathered = EmitBind(
-            "gather",
-            Call(VectorDType(result_dtype, lanes_), VmiOp("vgather"),
-                 {operands.pointer, operands.base, operands.offsets, mask_var_},
-                 {{"pmode", StringImm("zero")}}),
-            pre);
+        PrimExpr gathered =
+            EmitBind("gather",
+                     Call(VectorDType(result_dtype, lanes_), VmiOp("vgather"),
+                          {operands.pointer, operands.base, operands.offsets,
+                           ActiveMask()},
+                          {{"pmode", StringImm("zero")}}),
+                     pre);
         if (byte_payload) {
           // Byte gathers zero-extend into B16 even for signed sources. Restore
           // source bits before any user Cast, arithmetic or saved Bind sees it.
@@ -1950,7 +1984,7 @@ private:
       return EmitBind(unary,
                       Call(VectorDType(expr.dtype().element_of(), width),
                            VmiOp(unary),
-                           {a, width == 1 ? GetFullMask(1) : mask_var_}),
+                           {a, width == 1 ? GetFullMask(1) : ActiveMask()}),
                       pre);
     }
     if (const auto *cast = expr.as<CastNode>()) {
@@ -2004,7 +2038,7 @@ private:
             return EmitBind(
                 op,
                 Call(current.dtype(), VmiOp(op),
-                     {current, IntImm(step.from, value), mask_var_}),
+                     {current, IntImm(step.from, value), ActiveMask()}),
                 pre);
           };
           current = bound("vmaxs", -128);
@@ -2233,14 +2267,15 @@ private:
     if (a_vec && !b_vec) {
       return EmitBind(
           "vcmps",
-          Call(mask_ty, VmiOp("vcmps"), {a, b, mask_var_, StringImm(cmp)}),
+          Call(mask_ty, VmiOp("vcmps"), {a, b, ActiveMask(), StringImm(cmp)}),
           pre);
     }
     if (!a_vec && b_vec) {
       a = BroadcastToLanes("brc", a, pre);
     }
     return EmitBind(
-        "vcmp", Call(mask_ty, VmiOp("vcmp"), {a, b, mask_var_, StringImm(cmp)}),
+        "vcmp",
+        Call(mask_ty, VmiOp("vcmp"), {a, b, ActiveMask(), StringImm(cmp)}),
         pre);
   }
 
@@ -2271,7 +2306,7 @@ private:
       int64_t width = value_info.logical_lanes;
       return EmitBind("vnot",
                       Call(VectorDType(dtype, width), VmiOp("vnot"),
-                           {value, width == 1 ? GetFullMask(1) : mask_var_}),
+                           {value, width == 1 ? GetFullMask(1) : ActiveMask()}),
                       pre);
     }
     PrimExpr rhs = ConvertExpr(call->args[1], pre);
@@ -2293,7 +2328,7 @@ private:
       return EmitBind(name,
                       Call(VectorDType(dtype, width), VmiOp(name),
                            {value, cast(DataType::Int(16), rhs),
-                            width == 1 ? GetFullMask(1) : mask_var_}),
+                            width == 1 ? GetFullMask(1) : ActiveMask()}),
                       pre);
     }
     return EmitBinary(std::move(value), std::move(rhs), name, name, pre);
@@ -2334,7 +2369,7 @@ private:
         "floordiv",
         Call(a.dtype(), VmiOp("vshrs"),
              {a, IntImm(DataType::Int(16), shift),
-              lhs_info.logical_lanes == 1 ? GetFullMask(1) : mask_var_}),
+              lhs_info.logical_lanes == 1 ? GetFullMask(1) : ActiveMask()}),
         pre);
   }
 
@@ -2366,7 +2401,7 @@ private:
     b = ToVmiWidth(b, width, pre);
     return EmitBind(result_name,
                     Call(a.dtype(), VmiOp(vmi_name),
-                         {a, b, width == 1 ? GetFullMask(1) : mask_var_}),
+                         {a, b, width == 1 ? GetFullMask(1) : ActiveMask()}),
                     pre);
   }
 
@@ -2437,7 +2472,9 @@ private:
   Var chunk_index_; // emitted chunk loop Var
   pto_analysis::PtoInverseMapping unit_mapping_;
   int64_t lanes_ = 0;
-  Var mask_var_;
+  std::optional<Var> tail_mask_;
+  std::optional<Var> fp4_pair_tail_mask_;
+  PrimExpr active_extent_;
   int tmp_counter_ = 0;
 
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> parameters_;
