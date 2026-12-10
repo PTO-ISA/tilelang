@@ -650,9 +650,9 @@ def test_scalar_float_widening_stays_scalar():
 
 
 @pytest.mark.pto
-def test_scalar_float_narrowing_stays_scalar():
+def test_uniform_float_binding_narrows_in_vector_registers():
     source = _lower_source(_ann_kernel("float32", "float16", 128, {}, uniform=True))
-    assert _cast_lines(source) == []
+    assert len(_cast_lines(source)) == 1
     assert "vbrc" in source
 
 

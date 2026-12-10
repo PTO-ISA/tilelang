@@ -1632,12 +1632,22 @@ private:
     }
     if (const auto *bind = body.as<BindNode>()) {
       Array<Stmt> pre;
+      bool saved_promotion = promote_uniform_float_;
+      promote_uniform_float_ =
+          bind->value.as<BufferLoadNode>() &&
+          (bind->value.dtype() == DataType::Float(32)) &&
+          !address_vars_.count(bind->var);
       PrimExpr value =
           address_vars_.count(bind->var) &&
                   pto_analysis::IsPtoIndexDType(bind->value.dtype()) &&
                   IsLaneUniformAddressExpr(bind->value)
               ? ConvertScalarExpr(bind->value)
               : ConvertExpr(bind->value, &pre);
+      promote_uniform_float_ = saved_promotion;
+      if (bind->value.as<BufferLoadNode>() &&
+          (bind->value.dtype() == DataType::Float(32)) &&
+          !address_vars_.count(bind->var))
+        value = ToVmiWidth(value, lanes_, &pre);
       // Pre-binds first, then the Bind itself.
       for (const auto &s : pre) {
         out->push_back(s);
@@ -1804,6 +1814,8 @@ private:
   // ------------------------------------------------------------------
   // Expression conversion (index vars resolve through bind_env_)
   // ------------------------------------------------------------------
+  bool promote_uniform_float_ = false;
+
   PrimExpr ConvertExpr(const PrimExpr &expr, Array<Stmt> *pre) {
     if (const auto *load = expr.as<BufferLoadNode>()) {
       if (vf_buffers_.count(load->buffer->data))
@@ -1874,6 +1886,19 @@ private:
       // buffer's own scalar dtype.
       Array<PrimExpr> indices = access.start_indices.Map(
           [&](const PrimExpr &index) { return BindChunkToQ(index); });
+      if (promote_uniform_float_ && (load->dtype == DataType::Float(32))) {
+        PrimExpr ptr = Call(
+            DataType::Handle(), tl::access_ptr(),
+            {ScalarBufferLoad(load->buffer, indices), Integer(1), Integer(1)});
+        PrimExpr one = EmitBind("uniform_load",
+                                Call(load->dtype, VmiOp("vload"),
+                                     {ptr, Integer(0)}, {{"size", Integer(1)}}),
+                                pre);
+        return EmitBind("uniform_broadcast",
+                        Call(VectorDType(load->dtype, lanes_), VmiOp("vbrc"),
+                             {one}, {{"size", Integer(lanes_)}}),
+                        pre);
+      }
       return EmitBind("sload", ScalarBufferLoad(load->buffer, indices), pre);
     }
     if (const auto *var = expr.as<VarNode>()) {
@@ -1976,9 +2001,16 @@ private:
       const char *unary = pto_analysis::GetPtoUnaryOp(value_call);
       ICHECK(unary) << "[VectorizeParallelToPTO] call without a VMI mapping: "
                     << call->op;
+      bool saved_promotion = promote_uniform_float_;
+      promote_uniform_float_ = true;
       PrimExpr a = ConvertExpr(call->args[0], pre);
+      promote_uniform_float_ = saved_promotion;
       if (Info(a).kind == pto::ValueKind::kScalar) {
-        return Call(expr.dtype(), call->op, {a});
+        if ((a.dtype() == DataType::Float(32)) &&
+            pto_analysis::ContainsRuntimeValue(a))
+          a = ToVmiWidth(a, lanes_, pre);
+        else
+          return Call(expr.dtype(), call->op, {a});
       }
       auto width = Info(a).logical_lanes;
       return EmitBind(unary,
@@ -1990,7 +2022,10 @@ private:
     if (const auto *cast = expr.as<CastNode>()) {
       // Convert the input exactly once, then plan from the explicit shape of
       // that converted input (the original Cast carries the element types).
+      bool saved_promotion = promote_uniform_float_;
+      promote_uniform_float_ = false;
       PrimExpr value = ConvertExpr(cast->value, pre);
+      promote_uniform_float_ = saved_promotion;
       pto_analysis::CastContext context;
       int64_t cast_lanes = Info(value).logical_lanes;
       if (Info(value).kind == pto::ValueKind::kScalar) {
@@ -2237,8 +2272,11 @@ private:
   // a lane-varying operand becomes vcmp/vcmps.
   PrimExpr ConvertCompare(const PrimExpr &lhs, const PrimExpr &rhs,
                           const char *cmp, Array<Stmt> *pre) {
+    bool saved_promotion = promote_uniform_float_;
+    promote_uniform_float_ = true;
     PrimExpr a = ConvertExpr(lhs, pre);
     PrimExpr b = ConvertExpr(rhs, pre);
+    promote_uniform_float_ = saved_promotion;
     // Comparisons participate in the unit mask. Expand a finalized one-lane
     // data register before choosing the scalar or vector comparison form.
     if (Info(a).IsVmi() && a.dtype().lanes() == 1)
@@ -2336,8 +2374,11 @@ private:
 
   PrimExpr ConvertBinary(const PrimExpr &lhs, const PrimExpr &rhs,
                          const std::string &vmi_name, Array<Stmt> *pre) {
+    bool saved_promotion = promote_uniform_float_;
+    promote_uniform_float_ = true;
     PrimExpr a = ConvertExpr(lhs, pre);
     PrimExpr b = ConvertExpr(rhs, pre);
+    promote_uniform_float_ = saved_promotion;
     return EmitBinary(std::move(a), std::move(b), vmi_name, vmi_name, pre);
   }
 
@@ -2375,6 +2416,13 @@ private:
 
   PrimExpr EmitBinary(PrimExpr a, PrimExpr b, const std::string &vmi_name,
                       const std::string &result_name, Array<Stmt> *pre) {
+    if (!Info(a).IsVmi() && !Info(b).IsVmi() &&
+        (a.dtype() == DataType::Float(32)) &&
+        (pto_analysis::ContainsRuntimeValue(a) ||
+         pto_analysis::ContainsRuntimeValue(b))) {
+      a = ToVmiWidth(a, lanes_, pre);
+      b = ToVmiWidth(b, lanes_, pre);
+    }
     auto lhs_info = Info(a);
     auto rhs_info = Info(b);
     bool a_vec = lhs_info.IsVmi();

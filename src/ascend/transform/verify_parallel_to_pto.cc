@@ -1272,7 +1272,9 @@ private:
       if (a == pto_analysis::LaneUse::kUnknown) {
         return;
       }
-      const bool vector_op = a == pto_analysis::LaneUse::kVarying;
+      const bool vector_op = a == pto_analysis::LaneUse::kVarying ||
+                             (dtype == DataType::Float(32) &&
+                              pto_analysis::ContainsRuntimeValue(arg));
       if (pto_analysis::IsSupportedFloat8(dtype)) {
         std::ostringstream oss;
         oss << op_name << " on "
@@ -1318,7 +1320,10 @@ private:
         return;
       }
       bool vector_op = (a == pto_analysis::LaneUse::kVarying ||
-                        b == pto_analysis::LaneUse::kVarying);
+                        b == pto_analysis::LaneUse::kVarying ||
+                        (dtype == DataType::Float(32) &&
+                         (pto_analysis::ContainsRuntimeValue(lhs) ||
+                          pto_analysis::ContainsRuntimeValue(rhs))));
       // FP8 arithmetic is rejected in both forms, and deliberately before the
       // generic matrix: the conversion matrix admits FP8 operands, so "not in
       // the VMI op matrix" alone would be an opaque reason. No implicit
@@ -1347,9 +1352,6 @@ private:
           pto_analysis::CheckBroadcastDType(rhs.dtype(), op_name);
         return;
       }
-      // SIMD_VF has no scalar float ALU, so uniform float arithmetic
-      // requires foldable operands. For integer scalars, PTOAS and BiSheng
-      // determine the final instruction and execution scope.
       if (pto_analysis::IsFloatFamily(dtype) &&
           (pto_analysis::ContainsRuntimeValue(lhs) ||
            pto_analysis::ContainsRuntimeValue(rhs))) {
@@ -1361,6 +1363,8 @@ private:
                "gather/scatter milestone for vector write-back";
         parent_->Fail("dtype", oss.str());
       }
+      // Runtime uniform floats use the vector path above; integer scalars
+      // retain the mainline scalar dtype set, including int64/uint64.
       if (!pto_analysis::IsSupportedScalarDType(dtype)) {
         std::ostringstream oss;
         oss << "scalar " << op_name << " on " << dtype
@@ -1446,6 +1450,13 @@ private:
           if (!pto_analysis::IsFloatFamily(value->dtype()) &&
               !(cast && pto_analysis::IsFloatFamily(cast->value.dtype()))) {
             return true;
+          }
+          auto ctx = MakeLaneUseContext();
+          if (pto_analysis::ContainsRuntimeValue(*value) &&
+              pto_analysis::AnalyzeLaneUse(*value, &ctx, nullptr) ==
+                  pto_analysis::LaneUse::kUniform) {
+            parent_->Fail("dtype", "runtime lane-uniform float arithmetic in "
+                                   "an address is unsupported");
           }
           CheckComputeValue(*value, "address value");
           return false;
