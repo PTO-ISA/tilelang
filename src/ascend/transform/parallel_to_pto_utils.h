@@ -103,6 +103,9 @@ struct MemoryAccess {
   Array<PrimExpr> start_indices;
   AccessPattern pattern = AccessPattern::kUnknown;
 
+  // Width of an ordinary vector load, or zero for scalar/indexed lowering.
+  int64_t VectorLoadWidth(int64_t logical_extent, int64_t lanes) const;
+
   bool RequiresIndexedInstruction() const {
     return pattern == AccessPattern::kIndexed ||
            (is_write && pattern == AccessPattern::kLaneUniform);
@@ -122,7 +125,7 @@ struct PtoInverseMapping {
   std::set<const VarNode *> private_indices;
   // VMI-backed locals and their region-level Bind aliases have register
   // semantics even when the source type is a one-element integer.
-  std::set<const VarNode *> vmi_registers;
+  std::map<const VarNode *, int64_t> vmi_registers;
 
   /*! Lane variable of the enclosing SIMD_VF (analysis placeholder). */
   Var lane_var;
@@ -422,6 +425,7 @@ using CastValueKind = ValueKind;
 struct CastContext {
   ValueKind value_kind = ValueKind::kScalar;
   int64_t logical_lanes = 1;
+  bool allow_point_float_conversion = false;
 };
 
 /*! Scalar value-Cast plan: either keep the input (identity) or rebuild an
@@ -491,6 +495,17 @@ const char *VectorUnaryVmiOpName(const std::string &tirx_op_name);
 const char *GetPtoUnaryOp(const tirx::Call &call);
 bool IsSupportedVectorUnaryOp(const std::string &tirx_op, DataType dtype);
 bool IsSupportedVectorBinaryOp(const std::string &vmi_op, DataType dtype);
+// Floating arithmetic that can run on a single VMI lane.
+struct PtoArithmeticOp {
+  const char *name;
+  Array<PrimExpr> operands;
+};
+std::optional<PtoArithmeticOp> MatchPtoFloatOp(const PrimExpr &expr);
+
+std::optional<PtoArithmeticOp> MatchPtoRegionOp(const PrimExpr &expr);
+bool IsPtoFloatToIndex(const PrimExpr &expr);
+bool NeedsRegionValueLowering(const PrimExpr &expr, const ValueInfoMap &values);
+
 bool ContainsRuntimeValue(const PrimExpr &expr);
 bool IsFloatFamily(DataType dtype);
 
@@ -547,13 +562,15 @@ struct LaneUseContext {
   std::set<const VarNode *> visiting;
   /*! Recursion budget for on-demand bind analysis. */
   int budget = 256;
+  // Inline address computations keep their scalar UB loads.
+  bool scalar_address = false;
 };
 
 /*! Classify \p expr bottom-up. Constants and *known*
  * external scalar vars are Uniform; the loop var as a value is Varying;
  * Ordinary private BufferLoads are Varying and external scalar slots are
- * Uniform; UB loads use AnalyzeBufferAccess (uniform -> Uniform,
- * continuous -> Varying); Add/Mul/Cast propagate operands; original Bind
+ * Uniform; a floating-point UB value read by vload is Varying even when
+ * only one lane is active. Add/Mul/Cast propagate operands; original Bind
  * vars use their recorded classification (on-demand analysis is guarded
  * by the visiting set and budget; cycles and exhaustion -> Unknown).
  * \p reason is filled on kUnknown. */
@@ -677,6 +694,7 @@ struct PtoRegionScan {
   bool has_direct_reduce = false;
   /*! True when a region-level fill/clear occurs in the region. */
   bool has_fill = false;
+  bool has_region_float_math = false;
 };
 
 /*! Scan a SIMD_VF region body (the SBlock's body, including any scope

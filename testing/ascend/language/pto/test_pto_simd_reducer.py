@@ -133,9 +133,9 @@ def test_parallel_point_nonzero_uniform_offset(monkeypatch):
     from testing.ascend._ir import calls
 
     after = _capture_stages(result_consumer_kernel("point", "uint32", "max", offset=1), monkeypatch)["VectorizeParallelToPTO"]
-    (scatter,) = calls(after, "tl.vmi.vscatter")
-    assert scatter.args[0].dtype.lanes == 128
-    assert not calls(after, "tl.vmi.vstore")
+    (store,) = calls(after, "tl.vmi.vstore")
+    assert len(store.args) == 3 and store.args[0].dtype.lanes == int(store.args[1].args[1]) == 1
+    assert not calls(after, "tl.vmi.vscatter")
 
 
 def reducer_2d_consumer(mode):
@@ -224,10 +224,13 @@ def test_2d_reducer_consumer(mode, monkeypatch):
     assert [binds[s.value].op.name for s in writes] == (["tl.vmi.vbrc", "tl.vmi.vcadd"] if mode == "after_serial" else ["tl.vmi.vcadd"])
 
 
-@pytest.mark.parametrize("mode,reason", [("uniform", "scalar float ALU"), ("cast", "casting a one-lane VMI value")])
-def test_2d_reducer_candidate_rejections(mode, reason):
-    with pytest.raises(Exception, match=rf"PTO layout inference.*inner .*{reason}.*outer .*{reason}"):
-        _lower(reducer_2d_consumer(mode))
+def test_2d_reducer_uniform_data_arithmetic():
+    assert "pto.vmi.vdiv(" in _lower(reducer_2d_consumer("uniform")).kernel_source
+
+
+def test_2d_reducer_candidate_cast_rejection():
+    with pytest.raises(Exception, match="PTO layout inference.*casting a one-lane VMI value"):
+        _lower(reducer_2d_consumer("cast"))
 
 
 @pytest.mark.parametrize("mode,wrapper", [("if_result", "If"), ("while_result", "While")])
@@ -469,8 +472,8 @@ def unsupported_kernel(updates=1, arithmetic="none", seed=False):
                 if arithmetic == "store":
                     a[0] = result[0] / 4096
                 elif arithmetic == "bind":
-                    bad = result[0] / 4096
-                    a[0] = bad
+                    scaled = T.bind(result[0] / 4096)
+                    a[0] = scaled
                 else:
                     a[0] = result[0]
             T.copy(a, Out)
@@ -485,9 +488,18 @@ def test_update_count_diagnostic(updates, seed):
 
 
 @pytest.mark.parametrize("arithmetic", ["seed", "store", "bind"])
-def test_region_arithmetic_rejected(arithmetic):
-    with pytest.raises(Exception, match="ordinary data arithmetic outside Parallel"):
-        _lower(unsupported_kernel(arithmetic=arithmetic))
+def test_region_one_lane_arithmetic(arithmetic, monkeypatch):
+    from tilelang import tvm
+    from testing.ascend._ir import calls, nodes
+
+    mod = _capture_stages(unsupported_kernel(arithmetic=arithmetic), monkeypatch)["VectorizeParallelToPTO"]
+    binds = {b.var: b.value for b in nodes(mod, tvm.tirx.Bind)}
+    op_name = "vadd" if arithmetic == "seed" else "vdiv"
+    ops = [op for op in calls(mod, "tl.vmi." + op_name) if op.dtype.lanes == 1]
+    assert ops
+    for op in ops:
+        mask = binds[op.args[-1]]
+        assert mask.op.name == "tl.vmi.create_mask" and int(mask.args[0]) == int(mask.annotations["size"]) == 1
 
 
 @pytest.mark.parametrize("op", ["sum", "max", "min"])

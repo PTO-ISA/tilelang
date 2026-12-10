@@ -172,6 +172,34 @@ bool IsPtoIndexDType(DataType dtype) {
          (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32);
 }
 
+// A uniform value may still reside in a vector register. Follow saved Bind
+// values as well as inlined casts before selecting a scalar address operand.
+bool NeedsVmiIndexValue(const PrimExpr &expr, const PtoInverseMapping &mapping,
+                        const Map<Var, PrimExpr> &bind_env) {
+  std::vector<PrimExpr> pending{expr};
+  std::set<const VarNode *> seen;
+  while (!pending.empty()) {
+    PrimExpr current = pending.back();
+    pending.pop_back();
+    bool found = false;
+    PreOrderVisit(current, [&](const ObjectRef &node) {
+      if (auto part = node.as<PrimExpr>())
+        found |= IsPtoFloatToIndex(*part);
+      if (auto load = node.as<BufferLoadNode>())
+        found |= mapping.vmi_registers.count(load->buffer->data.get()) != 0;
+      if (auto var = node.as<Var>()) {
+        found |= mapping.vmi_registers.count(var->get()) != 0;
+        if (!found && bind_env.count(*var) && seen.insert(var->get()).second)
+          pending.push_back(bind_env[*var]);
+      }
+      return !found;
+    });
+    if (found)
+      return true;
+  }
+  return false;
+}
+
 bool IsPtoScalarCoordinate(const PrimExpr &expr, const Var &vector_var,
                            const Map<Var, PrimExpr> &bind_env,
                            const Var &lane_var) {
@@ -199,12 +227,15 @@ static bool IsIndexLoadScope(const Buffer &buffer) {
           IsSupportedScalarDType(buffer->dtype));
 }
 
-bool IsSupportedAddressExpr(const PrimExpr &expr) {
+static bool CheckAddressExpr(const PrimExpr &expr,
+                             const PtoInverseMapping *mapping) {
   // Existing coordinate arithmetic remains legal. Ordinary UB loads are
   // classified with their lane dependence separately; calls with no index
   // lowering and memory in other address spaces remain unsupported.
   class AddressCheck : public ExprVisitor {
   public:
+    explicit AddressCheck(const PtoInverseMapping *mapping)
+        : mapping_(mapping) {}
     bool supported = true;
     void VisitExpr_(const CallNode *op) final {
       if (!supported) {
@@ -229,17 +260,31 @@ bool IsSupportedAddressExpr(const PrimExpr &expr) {
       supported = false;
     }
     void VisitExpr_(const BufferLoadNode *op) final {
-      if (!IsIndexLoadScope(op->buffer)) {
+      if (!IsIndexLoadScope(op->buffer) &&
+          !(mapping_ &&
+            mapping_->vmi_registers.count(op->buffer->data.get()))) {
         supported = false;
         return;
       }
       ExprVisitor::VisitExpr_(op);
     }
     void VisitExprDefault_(const ffi::Object *) final { /* fine */ }
+
+  private:
+    const PtoInverseMapping *mapping_;
   };
-  AddressCheck checker;
+  AddressCheck checker(mapping);
   checker(expr);
   return checker.supported;
+}
+
+bool IsSupportedAddressExpr(const PrimExpr &expr) {
+  return CheckAddressExpr(expr, nullptr);
+}
+
+bool IsSupportedAddressExpr(const PrimExpr &expr,
+                            const PtoInverseMapping &mapping) {
+  return CheckAddressExpr(expr, &mapping);
 }
 
 namespace {
@@ -285,8 +330,13 @@ private:
     if (var.same_as(vector_var_)) {
       return mapping_.index_expr;
     }
-    if (mapping_.vmi_registers.count(var.get()))
-      throw PtoAnalysisError("a VMI register is not an ordinary local index");
+    if (auto it = mapping_.vmi_registers.find(var.get());
+        it != mapping_.vmi_registers.end()) {
+      if (it->second != 1)
+        throw PtoAnalysisError(
+            "a full-width VMI register is not an ordinary local index");
+      return var;
+    }
     if (!bind_env_.count(var)) {
       return var;
     }
@@ -309,8 +359,13 @@ private:
   PrimExpr VisitExpr_(const BufferLoadNode *op) final {
     if (mapping_.private_indices.count(op->buffer->data.get()))
       return MakeSymbol(op->dtype, false);
-    if (mapping_.vmi_registers.count(op->buffer->data.get()))
-      throw PtoAnalysisError("a VMI register is not an ordinary local index");
+    if (auto it = mapping_.vmi_registers.find(op->buffer->data.get());
+        it != mapping_.vmi_registers.end()) {
+      if (it->second != 1)
+        throw PtoAnalysisError(
+            "a full-width VMI register is not an ordinary local index");
+      return MakeSymbol(op->dtype, true);
+    }
     bool uniform = true;
     for (const PrimExpr &offset : op->buffer->ElemOffset(op->indices)) {
       uniform &= IsUniform(offset);
@@ -354,10 +409,10 @@ private:
 // coordinate node merely because continuous scalar addressing can handle it.
 class IndexedExprCheck : public ExprFunctor<bool(const PrimExpr &)> {
 public:
-  IndexedExprCheck(const Var &vector_var, const Var &lane_var, int64_t lanes,
+  IndexedExprCheck(const Var &vector_var, const PtoInverseMapping &mapping,
                    const Map<Var, PrimExpr> &bind_env, LoadedValueProof &proof)
-      : vector_var_(vector_var), lane_var_(lane_var), lanes_(lanes),
-        bind_env_(bind_env), proof_(proof) {}
+      : vector_var_(vector_var), mapping_(mapping), bind_env_(bind_env),
+        proof_(proof) {}
 
   Array<PrimExpr> Check(const PrimExpr &expr) {
     RequiresVmi(expr);
@@ -369,7 +424,9 @@ private:
   // Algebraic uniformity alone does not turn an operation on VMI operands
   // into a scalar operation.
   bool RequiresVmi(const PrimExpr &expr) {
-    if (IsPtoScalarCoordinate(expr, vector_var_, bind_env_, lane_var_)) {
+    if (IsPtoScalarCoordinate(expr, vector_var_, bind_env_,
+                              mapping_.lane_var) &&
+        !NeedsVmiIndexValue(expr, mapping_, bind_env_)) {
       return false;
     }
     return VisitExpr(expr);
@@ -390,10 +447,15 @@ private:
       bind_requires_vmi_.Set(var, requires_vmi);
       return requires_vmi;
     }
-    return var.same_as(vector_var_) || var.same_as(lane_var_);
+    return var.same_as(vector_var_) || var.same_as(mapping_.lane_var) ||
+           mapping_.vmi_registers.count(op);
   }
 
   bool VisitExpr_(const BufferLoadNode *op) final {
+    if (mapping_.vmi_registers.count(op->buffer->data.get())) {
+      // The dependence proof already checked that this register has one lane.
+      return true;
+    }
     if (!IsIndexLoadScope(op->buffer)) {
       throw PtoAnalysisError(
           "gather/scatter indices must be loaded from "
@@ -405,10 +467,18 @@ private:
   }
 
   bool VisitExpr_(const CastNode *op) final {
+    if (IsPtoFloatToIndex(GetRef<PrimExpr>(op)) &&
+        proof_.IsUniform(op->value)) {
+      std::string why;
+      if (!PlanValueCast(op, {CastValueKind::kVectorVmi, 1}, &why))
+        throw PtoAnalysisError(
+            "indexed offset Cast has no supported conversion: " + why);
+      return true;
+    }
     const bool requires_vmi = RequiresVmi(op->value);
     CastContext context{requires_vmi ? CastValueKind::kVectorVmi
                                      : CastValueKind::kScalar,
-                        requires_vmi ? lanes_ : 1};
+                        requires_vmi ? mapping_.lanes : 1};
     std::string why;
     if (!PlanValueCast(op, context, &why)) {
       throw PtoAnalysisError(
@@ -498,8 +568,7 @@ private:
   }
 
   const Var &vector_var_;
-  const Var &lane_var_;
-  int64_t lanes_;
+  const PtoInverseMapping &mapping_;
   const Map<Var, PrimExpr> &bind_env_;
   LoadedValueProof &proof_;
   Array<PrimExpr> signed_narrowing_inputs_;
@@ -521,8 +590,7 @@ Array<PrimExpr> CheckPtoIndexedOffsetExpr(const PrimExpr &offset,
                                           const PtoInverseMapping &mapping,
                                           const Map<Var, PrimExpr> &bind_env) {
   LoadedValueProof proof(vector_var, mapping, bind_env);
-  IndexedExprCheck checker(vector_var, mapping.lane_var, mapping.lanes,
-                           bind_env, proof);
+  IndexedExprCheck checker(vector_var, mapping, bind_env, proof);
   return checker.Check(offset);
 }
 
@@ -558,7 +626,7 @@ MemoryAccess AnalyzePtoAddress(const Buffer &buffer,
     if (!alias.defined()) {
       throw PtoAnalysisError("index Bind alias chain is too deep or cyclic");
     }
-    if (!IsSupportedAddressExpr(alias.value())) {
+    if (!IsSupportedAddressExpr(alias.value(), mapping)) {
       throw PtoAnalysisError("address expression contains an unsupported "
                              "call or index load");
     }
@@ -581,6 +649,14 @@ MemoryAccess AnalyzePtoAddress(const Buffer &buffer,
 
   LoadedValueProof proof(vector_var, mapping, bind_env);
   result.pattern = proof.Classify(result.original_offset);
+  // A one-element register can feed a gather's vector offsets. A continuous
+  // instruction would instead need to move it into a scalar base register.
+  if (result.pattern != AccessPattern::kIndexed &&
+      NeedsVmiIndexValue(result.original_offset, mapping, bind_env)) {
+    throw PtoAnalysisError("a VMI register cannot supply a scalar base; "
+                           "explicitly store the result in UB and reload it as "
+                           "a scalar of the same type");
+  }
   if (!result.RequiresIndexedInstruction()) {
     return result;
   }

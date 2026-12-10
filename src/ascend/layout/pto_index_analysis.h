@@ -51,7 +51,10 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
 
 /*! Check the address expression whitelist, including ordinary UB and local
  * loads. Opaque and side-effecting calls remain unsupported. */
+struct PtoInverseMapping;
 bool IsSupportedAddressExpr(const PrimExpr &expr);
+bool IsSupportedAddressExpr(const PrimExpr &expr,
+                            const PtoInverseMapping &mapping);
 
 /*! Ordinary UB scope ("shared" / "shared.dyn") for indexed memory payloads. */
 bool IsOrdinaryUbScope(const std::string &scope);
@@ -69,7 +72,10 @@ bool IsPtoScalarCoordinate(const PrimExpr &expr, const Var &vector_var,
                            const Var &lane_var = Var());
 
 struct MemoryAccess;
-struct PtoInverseMapping;
+
+/*! True if evaluation requires a VMI data register. */
+bool NeedsVmiIndexValue(const PrimExpr &expr, const PtoInverseMapping &mapping,
+                        const Map<Var, PrimExpr> &bind_env);
 
 /*! Prove an integer coordinate is uniform within the canonical lane/chunk
  * domain. Loaded Bind definitions retain the same SSA symbols as address

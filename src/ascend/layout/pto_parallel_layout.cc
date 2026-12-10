@@ -188,11 +188,15 @@ std::string CheckValueOperation(const PtoAccessCollector::ValueOperation &op,
   }
   const auto info = AnalyzeComputeValue(input, ctx);
   if (op.binding) {
-    (*bindings)[op.binding.value()] = info;
+    (*bindings)[op.binding.value()] =
+        cast_op ? AnalyzeComputeValue(op.expr, ctx) : info;
     return {};
   }
   if (cast_op) {
-    CastContext cast_context{info.kind, info.logical_lanes};
+    CastContext cast_context{info.kind, info.logical_lanes,
+                             ctx->mapping.logical_extent == 1};
+    if (IsPtoFloatToIndex(op.expr) && !info.IsVmi())
+      cast_context = {CastValueKind::kVectorVmi, 1};
     std::string why;
     if (!PlanValueCast(cast_op, cast_context, &why)) {
       return "Cast has no supported conversion: " + why;
@@ -330,7 +334,7 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
                      values.results);
   for (const auto &[var, info] : values.aliases)
     if (info.IsVmi())
-      common_mapping.vmi_registers.insert(var.get());
+      common_mapping.vmi_registers[var.get()] = info.logical_lanes;
   common_mapping.lanes = lanes;
   common_mapping.is_2d = true;
   common_mapping.outer_var = iv;
