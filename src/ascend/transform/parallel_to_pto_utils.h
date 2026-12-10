@@ -203,7 +203,7 @@ struct PtoInverseMapping {
 PtoInverseMapping InvertPtoLaneLayout(const For &loop);
 
 /*! Validate a packed FP4 contiguous access (even start/strides/allocation). */
-void CheckPtoFp4Access(const MemoryAccess &access, const Var &loop_var,
+void CheckPtoFp4Access(const MemoryAccess &access,
                        const PtoInverseMapping &mapping,
                        const std::vector<Buffer> &active_allocations,
                        arith::Analyzer *analyzer,

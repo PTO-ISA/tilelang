@@ -1771,7 +1771,7 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
                            bind_env, scope);
 }
 
-void CheckPtoFp4Access(const MemoryAccess &access, const Var &loop_var,
+void CheckPtoFp4Access(const MemoryAccess &access,
                        const PtoInverseMapping &mapping,
                        const std::vector<Buffer> &active_allocations,
                        arith::Analyzer *analyzer,
@@ -1814,15 +1814,11 @@ void CheckPtoFp4Access(const MemoryAccess &access, const Var &loop_var,
                              " requires even row and version pitches");
     }
   }
-  PrimExpr lane_zero = SubstituteVar(mapping.index_expr, mapping.lane_var.get(),
-                                     make_zero(mapping.lane_var.dtype()));
   auto chunk_proof = analyzer->Clone();
-  chunk_proof->Bind(mapping.chunk_var,
-                    Range::FromMinExtent(make_zero(mapping.chunk_var.dtype()),
-                                         IntImm(mapping.chunk_var.dtype(),
-                                                mapping.chunk_count)));
-  PrimExpr chunk_start = chunk_proof->Simplify(WidenToInt64(
-      SubstituteVar(access.original_offset, loop_var.get(), lane_zero)));
+  mapping.BindDomain(chunk_proof.get());
+  PrimExpr chunk_start = chunk_proof->Simplify(WidenToInt64(SubstituteVar(
+      mapping.MapCoordinates(access.original_offset), mapping.lane_var.get(),
+      make_zero(mapping.lane_var.dtype()))));
   if (!chunk_proof->CanProveEqual(floormod(chunk_start, 2), 0)) {
     std::ostringstream message;
     message << context << " requires an even logical start, got "

@@ -1491,8 +1491,8 @@ private:
                                            "` requires contiguous addresses");
       }
       pto_analysis::CheckPtoFp4Access(
-          access, loop_var_, mapping_, parent_->active_allocations_,
-          parent_->analyzer_, parent_->buffer_versions_);
+          access, mapping_, parent_->active_allocations_, parent_->analyzer_,
+          parent_->buffer_versions_);
     }
 
     void VerifyAccess(const Buffer &buffer, const Array<PrimExpr> &indices,

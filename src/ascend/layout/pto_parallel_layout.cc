@@ -503,6 +503,11 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
         MemoryAccess analysis = AnalyzeBufferAccess(
             access.buffer, access.indices, access.is_write, selected_var,
             mapping, access.bind_env, analyzer);
+        if (access.buffer->dtype.is_float4_e2m1fn() &&
+            analysis.pattern == AccessPattern::kContinuous) {
+          CheckPtoFp4Access(analysis, mapping, active_allocations, analyzer,
+                            buffer_versions);
+        }
         if (access.conditional &&
             (analysis.RequiresIndexedInstruction() ||
              analysis.pattern == AccessPattern::kGroupedRead)) {
