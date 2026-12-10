@@ -141,6 +141,11 @@ In `T.SimdVF`, finalize a multi-output reducer into a one-dimensional UB
 region with the same element count and dtype as the reducer. A contiguous
 slice such as `dst_ub[8:16]` can hold eight results. Output-axis vector
 stores require a 32-byte-aligned start and mask the last partial batch.
+A slice start can depend on an enclosing serial loop if its bounds and
+alignment can be proven for every iteration. The destination follows the
+usual UB initialization rules. Previously initialized elements can be read
+before finalize overwrites the slice.
+
 Grouped FP32 reduction and broadcast support 2, 4 or 8 complete groups
 per vector. After
 `T.finalize_reducer(acc, dst_ub)`, a subsequent `T.Parallel` can load

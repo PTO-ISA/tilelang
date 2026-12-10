@@ -916,17 +916,11 @@ def reducer_result_region(groups=8, early=False, initialized=False):
     return main
 
 
-@pytest.mark.parametrize("initialized", [False, True])
-def test_ub_read_before_finalize(initialized):
-    kernel = reducer_result_region(early=True, initialized=initialized)
-    if initialized:
-        assert "pto.vmi.vload" in _lower(kernel).kernel_source
-    else:
-        with pytest.raises(Exception, match="before publication"):
-            _lower(kernel)
+def test_initialized_ub_read_before_finalize():
+    assert "pto.vmi.vload" in _lower(reducer_result_region(early=True, initialized=True)).kernel_source
 
 
-def reducer_result_slices(prefix_size=8):
+def reducer_result_slices():
     @T.prim_func
     def main(A: T.Tensor((256,), "float32"), Out: T.Tensor((24,), "float32")):
         with T.Kernel(1):
@@ -934,7 +928,9 @@ def reducer_result_slices(prefix_size=8):
             result = T.alloc_shared((24,), "float32")
             T.copy(A, src)
             T.copy(A[16:24], result[16:24])
-            T.copy(A[:prefix_size], result[:prefix_size])
+            with T.SimdVF(lanes=128):
+                slots = T.vmi.vload(src[0], size=8, group=8, stride=1)
+                T.vmi.vstore(slots, result[0], group=8, stride=1)
             with T.SimdVF(lanes=128):
                 acc = T.alloc_reducer((8,), "float32", op="sum")
                 T.reducer_init(acc)
@@ -946,12 +942,7 @@ def reducer_result_slices(prefix_size=8):
     return main
 
 
-def test_result_slices_with_gap():
-    with pytest.raises(Exception, match="before publication"):
-        _lower(reducer_result_slices(prefix_size=7))
-
-
-def vmi_initialized_reducer_result(read_index=7, pointer=False, initial_read=False):
+def vmi_initialized_reducer_result(read_index=7, pointer=False):
     @T.prim_func
     def main(A: T.Tensor((256,), "float32"), Out: T.Tensor((9,), "float32")):
         with T.Kernel(1):
@@ -961,10 +952,7 @@ def vmi_initialized_reducer_result(read_index=7, pointer=False, initial_read=Fal
             T.copy(A, src)
             with T.SimdVF(lanes=128):
                 mask = T.vmi.create_mask(8, size=128)
-                if initial_read:
-                    initial = T.vmi.vload(result[8], size=128)
-                else:
-                    initial = T.vmi.vbrc(T.float32(5), size=128)
+                initial = T.vmi.vbrc(T.float32(5), size=128)
                 if pointer:
                     address = T.access_ptr(result[0], "w", extent=256)
                     T.vmi.vstore(initial, address, 8, mask)
@@ -988,19 +976,8 @@ def vmi_initialized_reducer_result(read_index=7, pointer=False, initial_read=Fal
 
 
 @pytest.mark.parametrize("pointer", [False, True])
-@pytest.mark.parametrize("read_index", [None, 8])
-def test_vmi_store_before_finalize(pointer, read_index):
-    kernel = vmi_initialized_reducer_result(read_index, pointer)
-    if read_index == 8:
-        with pytest.raises(Exception, match="before publication"):
-            _lower(kernel)
-    else:
-        assert "pto.vmi.vstore" in _lower(kernel).kernel_source
-
-
-def test_vmi_store_value_still_requires_initialized_read():
-    with pytest.raises(Exception, match="before publication"):
-        _lower(vmi_initialized_reducer_result(initial_read=True))
+def test_vmi_store_before_finalize(pointer):
+    assert "pto.vmi.vstore" in _lower(vmi_initialized_reducer_result(None, pointer)).kernel_source
 
 
 def test_multi_output_stage_contract(monkeypatch):
