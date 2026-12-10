@@ -54,16 +54,16 @@ public:
   void Verify(const PrimFunc &f) {
     storage_.Build(f->body);
     storage_.ValidateOwnerUses(f->body);
-    // Seed definitions from the signature. A bare Var in a parameter buffer
-    // shape is bound by the corresponding dimension of the argument tensor.
+    // Shape expressions introduce free variables at function entry. The host
+    // argument binder checks whether the runtime dimensions determine them.
     for (const auto &p : f->params) {
       defs_.insert(p.get());
     }
     for (const auto &kv : f->buffer_map) {
       defs_.insert(kv.second->data.get());
       for (const PrimExpr &dim : kv.second->shape) {
-        if (const auto *var = dim.as<VarNode>()) {
-          defs_.insert(var);
+        for (const Var &var : UndefinedVars(dim)) {
+          defs_.insert(var.get());
         }
       }
     }
