@@ -550,3 +550,32 @@ def test_verify_fp8_sub_rejected():
 def test_verify_fp8_div_rejected():
     with pytest.raises(Exception, match=r"FP8 arithmetic is not supported"):
         _lower(_binary_kernel(128, 128, "float8_e5m2", "div"), target="pto")
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("axis", [0, 1])
+def test_parallel_ub_index_uses_parameter_shape(axis):
+    n = T.dynamic("n")
+    shape = (n, 64) if axis == 0 else (2, n)
+
+    @T.prim_func
+    def kernel(x_handle: T.handle, out: T.Tensor[(1, 64), T.float32]):
+        x = T.match_buffer(x_handle, shape, T.float32)
+        with T.Kernel(1):
+            src = T.alloc_shared((2, 64), T.float32)
+            dst = T.alloc_shared((1, 64), T.float32)
+            T.copy(x[0, 0], src)
+            with T.SimdVF(lanes=64):
+                for j in T.Parallel(64):
+                    dst[0, j] = src[n % 2, j]
+            T.copy(dst, out)
+
+    mod, _ = _lower_capture(kernel)
+    # A different Var with the same name has no binding in the signature.
+    gv = mod.get_global_vars()[0]
+    func = mod[gv]
+    dim = next(buf.shape[axis] for buf in func.buffer_map.values() if buf.name == "x")
+    body = tvm.tirx.stmt_functor.substitute(func.body, {dim: tvm.tirx.Var("n", dim.dtype)})
+    unbound = tvm.IRModule({gv: func.with_body(body)})
+    with pytest.raises(tvm.error.InternalError, match="variable `n` is used but never defined"):
+        _run_verify_directly(unbound)

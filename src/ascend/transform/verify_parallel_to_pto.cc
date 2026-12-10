@@ -12,11 +12,11 @@
  * value-expression whitelist, element dtype constraints and region-level
  * rules (no GM access, no mixed hand-written VMI, no threadIdx binding).
  * References are checked against a lexical definition environment:
- * params and buffer data pointers at entry; outer loop vars,
- * thread_extent bindings, flat binds and buffer allocations registered
- * at their statement position and restored on scope exit, so a unit
- * sees exactly what is defined where it appears. The first error
- * terminates compilation with a `[VerifyParallelToPTO]` diagnostic.
+ * params, buffer data pointers and symbolic dimensions at entry; outer loop
+ * vars, thread_extent bindings, flat binds and buffer allocations registered at
+ * their statement position and restored on scope exit, so a unit sees exactly
+ * what is defined where it appears. The first error terminates compilation with
+ * a `[VerifyParallelToPTO]` diagnostic.
  *
  * Pure hand-written VMI regions without high-level operations and SIMT_VF
  * blocks are skipped entirely. Direct tile operations use the VF lanes
@@ -54,15 +54,18 @@ public:
   void Verify(const PrimFunc &f) {
     storage_.Build(f->body);
     storage_.ValidateOwnerUses(f->body);
-    // The definition environment starts at function entry with
-    // the params and the buffer data pointers. Every other definition is
-    // registered at its lexical position during the traversal below and
-    // removed when its scope exits.
+    // Seed definitions from the signature. A bare Var in a parameter buffer
+    // shape is bound by the corresponding dimension of the argument tensor.
     for (const auto &p : f->params) {
       defs_.insert(p.get());
     }
     for (const auto &kv : f->buffer_map) {
       defs_.insert(kv.second->data.get());
+      for (const PrimExpr &dim : kv.second->shape) {
+        if (const auto *var = dim.as<VarNode>()) {
+          defs_.insert(var);
+        }
+      }
     }
     CollectVolatileAllocs(f->body);
     CollectRemappedUbBuffers(f->body);
