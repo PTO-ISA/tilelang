@@ -147,7 +147,9 @@ usual UB initialization rules. Previously initialized elements can be read
 before finalize overwrites the slice.
 
 Grouped FP32 reduction and broadcast support 2, 4 or 8 complete groups
-per vector. After
+per vector. For a coefficient table with padded rows, an enclosing serial
+loop can select the row while the inner Parallel reads and broadcasts the
+contiguous group coefficients. After
 `T.finalize_reducer(acc, dst_ub)`, a subsequent `T.Parallel` can load
 `dst_ub[g]` using its own layout. A single-output reducer can also publish
 to a local buffer.

@@ -537,6 +537,8 @@ private:
   }
 
   Stmt ConvertPtoFinalize(const PtoFinalizeReducerOp &op) {
+    pto::CheckPtoFinalizeDestination(op, reducers_, storage_, buffer_versions_,
+                                     analyzer_);
     int64_t batch = pto::AnalyzePtoFinalize(op, reducers_);
     const Buffer &dst = op->result->buffer;
     Var q("finalize_slot", DataType::Int(32));
@@ -1775,7 +1777,7 @@ private:
           << "PTO external ordinary storage write";
       auto access = pto_analysis::AnalyzeBufferAccess(
           store->buffer, store->indices, /*is_write=*/true, loop_var_,
-          unit_mapping_, bind_env_);
+          unit_mapping_, bind_env_, analyzer_);
       PrimExpr call;
       if (access.pattern == pto_analysis::AccessPattern::kContinuous ||
           (access.pattern == pto_analysis::AccessPattern::kLaneUniform &&
@@ -1940,7 +1942,7 @@ private:
       }
       auto access = pto_analysis::AnalyzeBufferAccess(
           load->buffer, load->indices, /*is_write=*/false, loop_var_,
-          unit_mapping_, bind_env_);
+          unit_mapping_, bind_env_, analyzer_);
       if (access.pattern == pto_analysis::AccessPattern::kContinuous ||
           (access.pattern == pto_analysis::AccessPattern::kLaneUniform &&
            unit_mapping_.logical_extent == 1 &&

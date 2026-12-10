@@ -569,7 +569,8 @@ private:
       }
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
-            buffer, indices, is_write, loop_var_, mapping_, bind_env_);
+            buffer, indices, is_write, loop_var_, mapping_, bind_env_,
+            parent_->analyzer_);
         if (access.pattern == pto_analysis::AccessPattern::kGroupedRead) {
           FailAccess(buffer, indices, is_write,
                      "grouped read inside conditional");
@@ -1535,7 +1536,8 @@ private:
       try {
         const bool packed = buffer->dtype == DataType::Float4E2M1FN();
         auto access = pto_analysis::AnalyzeBufferAccess(
-            buffer, indices, is_write, loop_var_, mapping_, bind_env_);
+            buffer, indices, is_write, loop_var_, mapping_, bind_env_,
+            parent_->analyzer_);
         if (packed) {
           VerifyFp4Access(access, predicate);
         }
@@ -2513,8 +2515,11 @@ private:
           } catch (const pto_analysis::PtoAnalysisError &error) {
             Fail("fill/clear", error.what());
           }
-        } else if (!reducers_.accumulators.empty() &&
-                   !call->op.same_as(PtoFinalizeReducerOp::Get())) {
+        } else if (call->op.same_as(PtoFinalizeReducerOp::Get())) {
+          auto op = Downcast<PtoFinalizeReducerOp>(ParseOperator(call));
+          pto::CheckPtoFinalizeDestination(op, reducers_, storage_,
+                                           buffer_versions_, analyzer_);
+        } else if (!reducers_.accumulators.empty()) {
           CheckRegionInput(eval->value);
         }
       }

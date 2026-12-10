@@ -102,7 +102,8 @@ MemoryAccess AnalyzePtoAddress(const tirx::Buffer &buffer,
                                const ffi::Array<PrimExpr> &indices,
                                bool is_write, const Var &vector_var,
                                const PtoInverseMapping &mapping,
-                               const Map<Var, PrimExpr> &bind_env);
+                               const Map<Var, PrimExpr> &bind_env,
+                               arith::Analyzer *scope);
 
 /*! Compute the padded fragment-input extent P = ceil(E / lanes) * lanes with
  * the shared overflow guard. The final execution space is int32-bounded

@@ -226,7 +226,8 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
                                  const Array<PrimExpr> &indices, bool is_write,
                                  const Var &loop_var,
                                  const PtoInverseMapping &mapping,
-                                 const Map<Var, PrimExpr> &bind_env = {});
+                                 const Map<Var, PrimExpr> &bind_env,
+                                 arith::Analyzer *scope);
 
 /*! The existing allocation described by an indexed access. Resolving an owner
  * does not allocate, copy or initialize storage. */
@@ -440,6 +441,12 @@ void CheckPtoReducerResult(const BufferRegion &result,
                            const PtoReducerLayoutPlan &plan,
                            const Buffer &owner, const Map<Var, int> &versions,
                            arith::Analyzer *analyzer);
+void CheckPtoFinalizeDestination(const PtoFinalizeReducerOp &op,
+                                 const PtoReducerStates &states,
+                                 const ParallelStorageQuery &storage,
+                                 const Map<Var, int> &versions,
+                                 arith::Analyzer *analyzer);
+
 int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
                            const PtoReducerStates &states);
 Optional<PrimExpr> AnalyzeReducerAccess(

@@ -263,7 +263,7 @@ public:
     return analyzer_.CanProveEqual(value, AtLaneZero(value));
   }
 
-  AccessPattern Classify(MemoryAccess *access) {
+  AccessPattern Classify(MemoryAccess *access, arith::Analyzer *scope) {
     PrimExpr value = VisitExpr(access->original_offset);
     PrimExpr start = AtLaneZero(value);
     if (analyzer_.CanProveEqual(value, start + mapping_.lane_var)) {
@@ -283,9 +283,12 @@ public:
             !analyzer_.CanProveEqual(
                 value, start + floordiv(mapping_.lane_var, Integer(width))))
           continue;
+        // Only the slot bounds need facts from the enclosing scalar loops.
+        auto bounds = scope->Clone();
+        mapping_.BindDomain(bounds.get());
         for (size_t axis = 0; axis < access->source_indices.size(); ++axis) {
           PrimExpr index = VisitExpr(access->source_indices[axis]);
-          if (!analyzer_.CanProve(index >= 0 && index < buffer->shape[axis]))
+          if (!bounds->CanProve(index >= 0 && index < buffer->shape[axis]))
             return AccessPattern::kIndexed;
         }
         auto allocation = mapping_.allocation_owners.Get(buffer->data);
@@ -302,7 +305,7 @@ public:
                          cast(wide, owner_buffer->elem_offset) * owner_bits;
         PrimExpr end = first + batch * buffer->dtype.bits();
         PrimExpr capacity = cast(wide, flat_shape[0]) * owner_bits;
-        if (!analyzer_.CanProve(first >= 0 && end <= capacity))
+        if (!bounds->CanProve(first >= 0 && end <= capacity))
           throw PtoAnalysisError(
               "grouped read must be provably within UB allocation");
         if (auto owner = mapping_.versioned_owners.Get(buffer->data)) {
@@ -314,11 +317,11 @@ public:
           PrimExpr slot_bits = make_const(wide, owner_bits);
           for (size_t axis = 1; axis < (*owner)->shape.size(); ++axis)
             slot_bits = slot_bits * cast(wide, (*owner)->shape[axis]);
-          if (!analyzer_.CanProveEqual(floormod(slot_bits, 256), 0)) {
+          if (!bounds->CanProveEqual(floormod(slot_bits, 256), 0)) {
             PrimExpr bit_start = cast(wide, start) * buffer->dtype.bits() -
                                  cast(wide, (*owner)->elem_offset) * owner_bits;
-            if (!analyzer_.CanProve(floormod(bit_start, slot_bits) <=
-                                    slot_bits - batch * buffer->dtype.bits()))
+            if (!bounds->CanProve(floormod(bit_start, slot_bits) <=
+                                  slot_bits - batch * buffer->dtype.bits()))
               return AccessPattern::kIndexed;
           }
         }
@@ -602,7 +605,8 @@ MemoryAccess AnalyzePtoAddress(const Buffer &buffer,
                                const ffi::Array<PrimExpr> &indices,
                                bool is_write, const Var &vector_var,
                                const PtoInverseMapping &mapping,
-                               const Map<Var, PrimExpr> &bind_env) {
+                               const Map<Var, PrimExpr> &bind_env,
+                               arith::Analyzer *scope) {
   MemoryAccess result;
   result.buffer = buffer;
   result.is_write = is_write;
@@ -634,7 +638,7 @@ MemoryAccess AnalyzePtoAddress(const Buffer &buffer,
   result.original_offset = offset(resolved);
 
   LoadedValueProof proof(vector_var, mapping, bind_env);
-  result.pattern = proof.Classify(&result);
+  result.pattern = proof.Classify(&result, scope);
   if (!result.RequiresIndexedInstruction()) {
     return result;
   }

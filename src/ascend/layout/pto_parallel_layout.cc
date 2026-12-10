@@ -500,9 +500,9 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
     mapping.BindDomain(store_proof.get());
     for (const auto &access : collector.accesses) {
       try {
-        MemoryAccess analysis =
-            AnalyzeBufferAccess(access.buffer, access.indices, access.is_write,
-                                selected_var, mapping, access.bind_env);
+        MemoryAccess analysis = AnalyzeBufferAccess(
+            access.buffer, access.indices, access.is_write, selected_var,
+            mapping, access.bind_env, analyzer);
         if (access.conditional &&
             (analysis.RequiresIndexedInstruction() ||
              analysis.pattern == AccessPattern::kGroupedRead)) {

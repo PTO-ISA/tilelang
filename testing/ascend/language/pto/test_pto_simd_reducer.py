@@ -920,6 +920,32 @@ def test_initialized_ub_read_before_finalize():
     assert "pto.vmi.vload" in _lower(reducer_result_region(early=True, initialized=True)).kernel_source
 
 
+@pytest.mark.parametrize("pitch", [8, 16])
+def test_serial_finalize_slices(pitch):
+    from tilelang import tvm
+
+    @T.prim_func
+    def main(A: T.Tensor((256,), "float32"), Out: T.Tensor((16,), "float32")):
+        with T.Kernel(1):
+            src = T.alloc_shared((256,), "float32")
+            result = T.alloc_shared((16,), "float32")
+            T.copy(A, src)
+            with T.SimdVF(lanes=128):
+                for t in T.serial(2):
+                    acc = T.alloc_reducer((8,), "float32", op="sum")
+                    T.reducer_init(acc)
+                    for g, j in T.Parallel(8, 32):
+                        T.reducer_update(acc[g], src[g * 32 + j])
+                    T.finalize_reducer(acc, result[t * pitch : t * pitch + 8])
+            T.copy(result, Out)
+
+    if pitch == 8:
+        assert "pto.vmi.vcadd" in _lower(main).kernel_source
+    else:
+        with pytest.raises(tvm.error.TVMError, match="in bounds"):
+            _lower(main)
+
+
 def reducer_result_slices():
     @T.prim_func
     def main(A: T.Tensor((256,), "float32"), Out: T.Tensor((24,), "float32")):

@@ -283,31 +283,41 @@ def test_grouped_reducer(groups, lanes, op, monkeypatch):
     torch.testing.assert_close(out.cpu(), 2 * expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("flat,lanes,width", [(True, 128, 32), (False, 128, 32), (False, 64, 32), (True, 128, 16)])
-def test_grouped_coefficient_read(flat, lanes, width):
+@pytest.mark.parametrize(
+    "flat,lanes,groups,width,rows,pitch",
+    [
+        (True, 128, 16, 32, 1, 16),
+        (False, 128, 16, 32, 1, 16),
+        (False, 64, 16, 32, 1, 16),
+        (True, 128, 16, 16, 1, 16),
+        (False, 128, 224, 32, 2, 256),
+    ],
+)
+def test_grouped_coefficient_read(flat, lanes, groups, width, rows, pitch):
     from tilelang.ascend import language as T
 
-    groups = 16
-    size = groups * width
+    channels = groups * width
+    size = rows * channels
     batch = lanes // width
 
     @T.prim_func
-    def main(A: T.Tensor((size,), "float32"), C: T.Tensor((groups,), "float32"), Out: T.Tensor((size,), "float32")):
+    def main(A: T.Tensor((size,), "float32"), C: T.Tensor((rows * pitch,), "float32"), Out: T.Tensor((size,), "float32")):
         with T.Kernel(1):
             x = T.alloc_shared((size,), "float32")
-            coeff = T.alloc_shared((groups,), "float32")
+            coeff = T.alloc_shared((rows * pitch,), "float32")
             dst = T.alloc_shared((size,), "float32")
             T.copy(A, x)
             T.copy(C, coeff)
             with T.SimdVF(lanes=lanes):
-                if flat:
-                    for i in T.Parallel(size):
-                        group = i // width
-                        dst[i] = x[i] * coeff[group]
-                else:
-                    for g, j in T.Parallel(groups, width):
-                        pos = g * width + j
-                        dst[pos] = x[pos] * coeff[g]
+                for row in T.serial(T.uint16(rows)):
+                    if flat:
+                        for i in T.Parallel(channels):
+                            pos = row * channels + i
+                            dst[pos] = x[pos] * coeff[row * pitch + i // width]
+                    else:
+                        for g, j in T.Parallel(groups, width):
+                            pos = row * channels + g * width + j
+                            dst[pos] = x[pos] * coeff[row * pitch + g]
             T.copy(dst, Out)
 
     kernel = tilelang.compile(main, target="pto")
@@ -316,10 +326,11 @@ def test_grouped_coefficient_read(flat, lanes, width):
     assert any("pto.vmi.vbrc(" in line and f"group={batch}" in line for line in source.splitlines())
     assert "pto.vmi.vgather" not in source
     x = torch.arange(size, dtype=torch.float32) - 2
-    coeff = torch.arange(groups, dtype=torch.float32) - 7
+    coeff = torch.arange(rows * pitch, dtype=torch.float32) - 7
     out = torch.empty_like(x).npu()
     kernel(x.npu(), coeff.npu(), out)
-    torch.testing.assert_close(out.cpu(), x * coeff.repeat_interleave(width), rtol=0, atol=0)
+    active = coeff.view(rows, pitch)[:, :groups].reshape(-1)
+    torch.testing.assert_close(out.cpu(), x * active.repeat_interleave(width), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("flat,per_token_seed", [(False, False), (True, False), (False, True)], ids=["2d", "1d", "2d-token-seed"])

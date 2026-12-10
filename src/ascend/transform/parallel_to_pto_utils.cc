@@ -113,6 +113,19 @@ void CheckPtoReducerResult(const BufferRegion &result,
   }
 }
 
+void CheckPtoFinalizeDestination(const PtoFinalizeReducerOp &op,
+                                 const PtoReducerStates &states,
+                                 const ParallelStorageQuery &storage,
+                                 const Map<Var, int> &versions,
+                                 arith::Analyzer *analyzer) {
+  const Buffer &dst = op->result->buffer;
+  if (dst.scope() == "local")
+    return;
+  auto plan = PlanPtoReducerLayout(op->contribution_layout, states.lanes);
+  CheckPtoReducerResult(op->result, op->accumulator->buffer, plan,
+                        storage.Allocation(dst->data), versions, analyzer);
+}
+
 int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
                            const PtoReducerStates &states) {
   auto acc = op->accumulator->buffer;
@@ -265,14 +278,6 @@ PtoReducerStates CollectReducerStates(const SBlock &vf,
           states.storage_values[op->result->buffer->data] =
               ValueInfo::Vmi(lanes);
           check_owned(op->result->buffer);
-        } else {
-          const Buffer &dst = op->result->buffer;
-          const Buffer &allocation = storage.Allocation(dst->data);
-          arith::Analyzer analyzer;
-          auto plan =
-              PlanPtoReducerLayout(op->contribution_layout, states.lanes);
-          CheckPtoReducerResult(op->result, op->accumulator->buffer, plan,
-                                allocation, versions, &analyzer);
         }
         check_owned(op->accumulator->buffer);
         if (op->seed.defined())
@@ -1760,9 +1765,10 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
                                  const Array<PrimExpr> &indices, bool is_write,
                                  const Var &loop_var,
                                  const PtoInverseMapping &mapping,
-                                 const Map<Var, PrimExpr> &bind_env) {
+                                 const Map<Var, PrimExpr> &bind_env,
+                                 arith::Analyzer *scope) {
   return AnalyzePtoAddress(buffer, indices, is_write, loop_var, mapping,
-                           bind_env);
+                           bind_env, scope);
 }
 
 void CheckPtoFp4Access(const MemoryAccess &access, const Var &loop_var,
@@ -3201,9 +3207,9 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       }
     }
     try {
-      auto access =
-          AnalyzeBufferAccess(load->buffer, load->indices, /*is_write=*/false,
-                              ctx->loop_var, ctx->mapping, ctx->bind_env);
+      auto access = AnalyzeBufferAccess(
+          load->buffer, load->indices, /*is_write=*/false, ctx->loop_var,
+          ctx->mapping, ctx->bind_env, ctx->analyzer);
       if (access.pattern == AccessPattern::kLaneUniform) {
         return LaneUse::kUniform;
       }
