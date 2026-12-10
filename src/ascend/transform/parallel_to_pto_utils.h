@@ -488,6 +488,7 @@ const char *VectorUnaryVmiOpName(const std::string &tirx_op_name);
  * elements; vadd/vsub additionally allow i8; vdiv admits f16/f32 only.
  * Unsupported combinations are rejected instead of synthesizing
  * widening chains. */
+bool IsPtoExactDiv(const tirx::Call &call);
 const char *GetPtoUnaryOp(const tirx::Call &call);
 bool IsSupportedVectorUnaryOp(const std::string &tirx_op, DataType dtype);
 bool IsSupportedVectorBinaryOp(const std::string &vmi_op, DataType dtype);

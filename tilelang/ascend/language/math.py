@@ -8,7 +8,15 @@ from tilelang.language.kernel import KernelLaunchFrame
 from .frame import inside_simdvf
 from .kernel import _get_current_simtvf
 
-__all__ = ["rsqrt"]
+__all__ = ["div_exact", "rsqrt"]
+
+
+def div_exact(x, y) -> tirx.PrimExpr:
+    """FP32 division with 0 ULP error and flush-to-zero in PTO SimdVF Parallel."""
+    x, y = tirx.convert(x), tirx.convert(y)
+    if x.dtype != "float32" or y.dtype != "float32":
+        raise TypeError("div_exact requires two float32 operands")
+    return tirx.call_intrin("float32", tirx.op.Op.get("tl.ascend_div_exact"), x, y)
 
 
 def rsqrt(x, *, dtype=None) -> tirx.PrimExpr:

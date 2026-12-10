@@ -431,6 +431,7 @@ private:
       Call call = GetRef<Call>(op);
       if (pto_analysis::GetPtoBitOp(call) != pto_analysis::PtoBitOp::kNone ||
           pto_analysis::GetPtoMaskLogicOp(call) ||
+          pto_analysis::IsPtoExactDiv(call) ||
           pto_analysis::GetPtoUnaryOp(call)) {
         StmtExprVisitor::VisitExpr_(op);
       }
@@ -1249,6 +1250,14 @@ private:
               reject_fp4_operands("bitwise operations", {arg.dtype()});
               check(arg);
             }
+            return;
+          }
+          if (pto_analysis::IsPtoExactDiv(value_call)) {
+            pto_analysis::CheckPtoValueCall(value_call);
+            check(call->args[0]);
+            check(call->args[1]);
+            CheckBinaryOpType("vdiv", call->dtype, call->args[0],
+                              call->args[1]);
             return;
           }
           if (pto_analysis::GetPtoUnaryOp(value_call)) {

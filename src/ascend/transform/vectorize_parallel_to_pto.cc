@@ -1633,10 +1633,9 @@ private:
     if (const auto *bind = body.as<BindNode>()) {
       Array<Stmt> pre;
       bool saved_promotion = promote_uniform_float_;
-      promote_uniform_float_ =
-          bind->value.as<BufferLoadNode>() &&
-          (bind->value.dtype() == DataType::Float(32)) &&
-          !address_vars_.count(bind->var);
+      promote_uniform_float_ = bind->value.as<BufferLoadNode>() &&
+                               (bind->value.dtype() == DataType::Float(32)) &&
+                               !address_vars_.count(bind->var);
       PrimExpr value =
           address_vars_.count(bind->var) &&
                   pto_analysis::IsPtoIndexDType(bind->value.dtype()) &&
@@ -1997,6 +1996,20 @@ private:
               return Call(expr.dtype(), call->op, {x, y});
             },
             mask_op, pre);
+      }
+      if (pto_analysis::IsPtoExactDiv(value_call)) {
+        bool saved = promote_uniform_float_;
+        promote_uniform_float_ = true;
+        PrimExpr a = ConvertExpr(call->args[0], pre);
+        PrimExpr b = ConvertExpr(call->args[1], pre);
+        promote_uniform_float_ = saved;
+        a = ToVmiWidth(a, lanes_, pre);
+        b = ToVmiWidth(b, lanes_, pre);
+        return EmitBind(
+            "vdiv",
+            Call(a.dtype(), VmiOp("vdiv"), {a, b, ActiveMask()},
+                 {{"precision", StringImm("precision_0ulp_ftz_true")}}),
+            pre);
       }
       const char *unary = pto_analysis::GetPtoUnaryOp(value_call);
       ICHECK(unary) << "[VectorizeParallelToPTO] call without a VMI mapping: "

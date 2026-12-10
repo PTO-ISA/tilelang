@@ -39,3 +39,25 @@ def test_uniform_float_data_run():
         kernel(a, stats.npu(), out)
         expected = a.cpu() * 3 if threshold == 5 else torch.zeros(128)
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_ascend
+def test_fp32_div_exact():
+    import torch
+
+    @T.prim_func
+    def main(a: T.Tensor((128,), "float32"), out: T.Tensor((128,), "float32")):
+        with T.Kernel(1):
+            x = T.alloc_shared((128,), "float32")
+            T.copy(a, x)
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(128):
+                    x[i] = T.div_exact(x[i], T.float32(3.0))
+            T.copy(x, out)
+
+    kernel = tilelang.compile(main, target="pto")
+    assert 'precision="precision_0ulp_ftz_true"' in kernel.get_kernel_source()
+    a = torch.arange(128, dtype=torch.float32)
+    out = torch.empty_like(a).npu()
+    kernel(a.npu(), out)
+    torch.testing.assert_close(out.cpu(), a / 3, rtol=0, atol=0)
