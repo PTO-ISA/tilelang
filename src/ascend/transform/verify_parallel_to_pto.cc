@@ -1716,9 +1716,9 @@ private:
            (access.is_write && !point_store &&
             !access.buffer->dtype.is_float4_e2m1fn() &&
             access.pattern == pto::AccessPattern::kContinuous &&
-            pto::PtoContinuousStoreAlignmentError(access, loop_var, mapping,
-                                                  bind_env, active_allocations_,
-                                                  buffer_versions_, analyzer_));
+            pto::PtoContinuousStoreAlignmentError(
+                access, loop_var, mapping, bind_env, active_allocations_,
+                buffer_versions_, analyzer_, /*check_slot_span=*/false));
   }
 
   void ApplyBufferVersionAttr(const AttrStmt &attr) {

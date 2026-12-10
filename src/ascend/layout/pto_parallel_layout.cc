@@ -329,7 +329,8 @@ bool ShouldVectorizeInnerAxis(const For &root, const Var &iv, const Var &jv,
                    IsOrdinaryUbScope(access.buffer.scope())) {
           if (const char *reason = PtoContinuousStoreAlignmentError(
                   analysis, selected_var, mapping, access.bind_env,
-                  active_allocations, buffer_versions, analyzer)) {
+                  active_allocations, buffer_versions, analyzer,
+                  /*check_slot_span=*/true)) {
             throw PtoAnalysisError(reason);
           }
         }

@@ -1722,7 +1722,7 @@ private:
           (point_store || store->buffer->dtype.is_float4_e2m1fn() ||
            !pto::PtoContinuousStoreAlignmentError(
                access, loop_var_, unit_mapping_, bind_env_, active_allocations_,
-               buffer_versions_, analyzer_));
+               buffer_versions_, analyzer_, /*check_slot_span=*/false));
       if (continuous || (access.pattern == pto::AccessPattern::kLaneUniform &&
                          unit_mapping_.logical_extent == 1 &&
                          is_zero(access.original_offset))) {
@@ -1815,6 +1815,8 @@ private:
       Map<Var, PrimExpr> saved_env = bind_env_;
       Map<Var, Var> saved_map = value_map_;
       available_floor_groups_.clear();
+      pto_analysis::ScopedPtoLoopBounds loop_bounds(analyzer_,
+                                                    GetRef<For>(loop));
       ConvertBody(loop->body, &inner);
       available_floor_groups_.clear();
       bind_env_ = std::move(saved_env);

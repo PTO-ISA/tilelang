@@ -358,24 +358,40 @@ def test_candidate_keeps_continuous_tail_within_version_slot(auto_schedule):
 
 
 @pytest.mark.pto
-def test_flat_store_cannot_span_two_padded_version_slots():
+@pytest.mark.parametrize(
+    ("flat_view", "start", "width", "error"),
+    [
+        (False, 112, 2, None),
+        (False, 128, 2, "crosses a 32-byte-aligned version slot: offset=128, extent=2"),
+        (True, 128, 2, "crosses a 32-byte-aligned version slot: offset=128, extent=2"),
+        (False, 127, 3, "unaligned continuous store crosses a padded version slot"),
+    ],
+    ids=["in-slot-tail", "crossing", "flat-crossing", "misaligned-crossing"],
+)
+def test_store_span_in_padded_version_slot(flat_view, start, width, error):
     @T.prim_func
-    def crossing_store(A: T.Tensor((128,), "float16"), C: T.Tensor((2, 129), "float16")):
+    def kernel(A: T.Tensor((128,), "float16"), C: T.Tensor((2, 144), "float16")):
         with T.Kernel(1):
             x = T.alloc_shared((128,), "float16")
             y = T.alloc_shared((2, 129), "float16")
             T.annotate_manual_multi_buffer(y)
             flat = tvm.tirx.decl_buffer((258,), "float16", data=y.data, scope="shared.dyn")
             T.copy(A, x)
-            T.copy(C, y)
+            T.copy(C[0, :129], y[0, :])
             with T.SimdVF(lanes=128):
-                for j in T.Parallel(2):
-                    flat[128 + j] = x[j]
-            T.copy(y, C)
+                for j in T.Parallel(width):
+                    if flat_view:
+                        flat[start + j] = x[j]
+                    else:
+                        y[0, start + j] = x[j]
+            T.copy(y[0, :], C[0, :129])
 
-    # Elements 128 and 129 straddle the logical slot boundary and the padding.
-    with pytest.raises(tvm.error.TVMError, match="padded versioned storage requires a leading version axis"):
-        lower_case("crossing_store", crossing_store)
+    if error:
+        with pytest.raises(tvm.error.TVMError, match=error):
+            lower_case("crossing_version_store", kernel)
+    else:
+        _, captured = lower_case("in_slot_store", kernel)
+        assert len(calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vstore")) == 1
 
 
 @T.prim_func

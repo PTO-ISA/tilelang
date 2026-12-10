@@ -11,7 +11,7 @@ from tilelang.contrib.pto_toolchain import compile_ptodsl_to_pto, parse_pto_kern
 from tilelang.engine.lower import lower
 
 
-def _dynamic_store_kernel(assume_multiple, extra_offset):
+def _dynamic_store_kernel(assume_multiple, extra_offset, bind_condition=False):
     @T.prim_func
     def kernel(
         source: T.Tensor((256,), T.float32),
@@ -25,7 +25,11 @@ def _dynamic_store_kernel(assume_multiple, extra_offset):
             T.copy(output, output_ub)
             if k >= 0 and k <= 120:
                 if assume_multiple is not None:
-                    T.assume(k % assume_multiple == 0)
+                    if bind_condition:
+                        aligned = k % assume_multiple == 0
+                        T.assume(aligned)
+                    else:
+                        T.assume(k % assume_multiple == 0)
                 with T.SimdVF(lanes=128):
                     for j in T.Parallel(8):
                         output_ub[k + extra_offset + j] = source_ub[j]
@@ -36,19 +40,28 @@ def _dynamic_store_kernel(assume_multiple, extra_offset):
 
 @pytest.mark.pto
 @pytest.mark.parametrize(
-    ("assume_multiple", "extra_offset", "expected_op"),
+    ("assume_multiple", "extra_offset", "bind_condition", "expected_op"),
     [
-        (None, 0, "vscatter"),
-        (4, 0, "vscatter"),
-        (8, 0, "vstore"),
-        (8, 1, "vscatter"),
+        (None, 0, False, "vscatter"),
+        (4, 0, False, "vscatter"),
+        (8, 0, False, "vstore"),
+        (8, 0, True, "vstore"),
+        (8, 1, False, "vscatter"),
+        (8, 1, True, "vscatter"),
     ],
-    ids=["no-assumption", "insufficient-assumption", "aligned-assumption", "misaligned-extra-offset"],
+    ids=[
+        "no-assumption",
+        "insufficient-assumption",
+        "aligned-assumption",
+        "bound-aligned",
+        "misaligned-extra-offset",
+        "bound-extra-offset",
+    ],
 )
-def test_dynamic_parallel_store_alignment_compiles(assume_multiple, extra_offset, expected_op, monkeypatch):
+def test_dynamic_parallel_store_alignment_compiles(assume_multiple, extra_offset, bind_condition, expected_op, monkeypatch):
     monkeypatch.setenv("TILELANG_DISABLE_CACHE", "1")
     compiled = tilelang.compile(
-        _dynamic_store_kernel(assume_multiple, extra_offset),
+        _dynamic_store_kernel(assume_multiple, extra_offset, bind_condition),
         target="pto",
         execution_backend="pto",
     )
@@ -139,3 +152,25 @@ def test_scalar_branch_selects_store_only_at_aligned_address(extra_offset, guard
     assert writes == [f"pto.vmi.{guarded_op}"]
     later = [line.split()[0] for line in lines[end + 1 :] if line.lstrip().startswith(("pto.vmi.vstore ", "pto.vmi.vscatter "))]
     assert later == ["pto.vmi.vscatter"]
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("dtype", ["uint8", "float16"])
+def test_scatter_uses_inner_serial_loop_bounds(dtype):
+    @T.prim_func
+    def kernel(A: T.Tensor((512,), dtype), C: T.Tensor((512,), dtype)):
+        with T.Kernel(1):
+            x = T.alloc_shared((512,), dtype)
+            y = T.alloc_shared((512,), dtype)
+            T.copy(A, x)
+            T.copy(C, y)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    for t in T.serial(3):
+                        y[130 * t + i] = x[i]
+            T.copy(y, C)
+
+    target = normalize_pto_target("pto")
+    with target:
+        source = lower(kernel, target=target).kernel_source
+    assert "pto.vmi.vscatter(" in source

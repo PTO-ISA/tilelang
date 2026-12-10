@@ -1671,7 +1671,8 @@ const char *PtoContinuousStoreAlignmentError(
     const MemoryAccess &access, const Var &loop_var,
     const PtoInverseMapping &mapping, const Map<Var, PrimExpr> &bind_env,
     const std::vector<Buffer> &allocations,
-    const Map<Var, int> &buffer_versions, arith::Analyzer *analyzer) {
+    const Map<Var, int> &buffer_versions, arith::Analyzer *analyzer,
+    bool check_slot_span) {
   const DataType dtype = access.buffer->dtype;
   const int bits = dtype.bits();
   if (dtype.is_bool() || !IsSupportedStorageElementDType(dtype)) {
@@ -1715,11 +1716,18 @@ const char *PtoContinuousStoreAlignmentError(
         // Vectorize describes only active lanes in a tail descriptor.
         PrimExpr span_bits =
             mapping.ActiveLanes(cast(wide, mapping.chunk_var)) * bits;
-        if (!analyzer->CanProve(within_slot <= slot_bits - span_bits)) {
-          return "continuous store descriptor does not "
-                 "provably fit within one padded version slot";
-        }
         bit_offset = origin + within_slot;
+        if (check_slot_span) {
+          if (!analyzer->CanProve(within_slot <= slot_bits - span_bits))
+            return "continuous store descriptor does not "
+                   "provably fit within one padded version slot";
+        } else if (!analyzer->CanProveEqual(
+                       floormod(bit_offset, kAlignmentBits), 0) &&
+                   analyzer->CanProve(within_slot > slot_bits - span_bits)) {
+          // Scatter would discard the descriptor that diagnoses this crossing.
+          throw PtoAnalysisError(
+              "unaligned continuous store crosses a padded version slot");
+        }
       }
       break;
     }

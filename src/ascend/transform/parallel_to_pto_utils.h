@@ -225,13 +225,15 @@ void CheckPtoIndexedDType(DataType dtype);
 
 /*! Prove that every continuous UB store starts at a 32-byte boundary.
  *
- * Return nullptr on success or the layout diagnostic on failure.
+ * Layout candidates must fit one version slot. Instruction selection checks
+ * the start alignment and leaves crossing descriptors to version layout.
  */
 const char *PtoContinuousStoreAlignmentError(
     const MemoryAccess &access, const Var &loop_var,
     const PtoInverseMapping &mapping, const Map<Var, PrimExpr> &bind_env,
     const std::vector<Buffer> &allocations,
-    const Map<Var, int> &buffer_versions, arith::Analyzer *analyzer);
+    const Map<Var, int> &buffer_versions, arith::Analyzer *analyzer,
+    bool check_slot_span);
 
 /*! The existing allocation described by an indexed access. Resolving an owner
  * does not allocate, copy or initialize storage. */
