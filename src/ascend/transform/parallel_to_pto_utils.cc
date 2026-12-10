@@ -3014,6 +3014,10 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       }
       return use;
     }
+    if (IsPtoExactDiv(ref) && ref->args.size() == 2) {
+      return AnalyzeLaneUseImpl(Div(ref->args[0], ref->args[1]), ctx, reason,
+                                metadata_mode);
+    }
     if (GetPtoUnaryOp(ref)) {
       return AnalyzeLaneUseImpl(call->args[0], ctx, reason, metadata_mode);
     }
@@ -3228,7 +3232,19 @@ const char *GetPtoUnaryOp(const Call &call) {
   return op ? VectorUnaryVmiOpName(op->name) : nullptr;
 }
 
+bool IsPtoExactDiv(const Call &call) {
+  return call->op.same_as(Op::Get("tl.ascend_div_exact"));
+}
+
 bool CheckPtoValueCall(const Call &call) {
+  if (IsPtoExactDiv(call)) {
+    if (call->args.size() != 2 || call->dtype != DataType::Float(32) ||
+        call->args[0].dtype() != call->dtype ||
+        call->args[1].dtype() != call->dtype)
+      throw PtoAnalysisError(
+          "div_exact requires two float32 operands and a float32 result");
+    return true;
+  }
   PtoBitOp bit_op = GetPtoBitOp(call);
   if (bit_op != PtoBitOp::kNone) {
     CheckPtoBitOp(call, bit_op);
