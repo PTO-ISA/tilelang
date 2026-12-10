@@ -1046,6 +1046,12 @@ def _assert_multi_output_stages(stages, groups, combine, batch, slots):
         assert seeded.args[2].same_as(publish.args[3])
         mask = binds[publish.args[3]]
         assert int(mask.annotations["size"]) == 128
+        extent = publish.args[1].args[1]
+        assert analyzer.can_prove_equal(mask.args[0], extent)
+        (slot,) = tir.analysis.undefined_vars(extent)
+        for i in range(slots):
+            actual = tir.stmt_functor.substitute(extent, {slot: tir.IntImm(slot.dtype, i)})
+            assert int(analyzer.simplify(actual)) == min(batch, groups - i * batch)
 
 
 def mixed_reducer_producers():

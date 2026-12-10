@@ -579,12 +579,13 @@ private:
     }
     PrimExpr start =
         analyzer_->Simplify(op->result_layout->Forward({q, Integer(0)})[0]);
+    PrimExpr valid = Integer(batch);
     PrimExpr output_mask;
     if (op->plan_steps.empty()) {
+      valid = min(valid, op->result->region.back()->extent - start);
       output_mask = EmitBind("output_mask",
                              Call(DataType::Bool(batch), VmiOp("create_mask"),
-                                  {op->result->region.back()->extent - start},
-                                  {{"size", Integer(batch)}}),
+                                  {valid}, {{"size", Integer(batch)}}),
                              &out);
     }
     if (op->seed.defined()) {
@@ -609,7 +610,7 @@ private:
       indices.push_back(axis->min);
     indices.Set(indices.size() - 1, indices.back() + start);
     PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
-                        {BufferLoad(dst, indices), Integer(batch), Integer(2)});
+                        {BufferLoad(dst, indices), valid, Integer(2)});
     Array<PrimExpr> args{result, ptr, Integer(0)};
     Map<String, ObjectRef> store_attrs;
     if (batch > 1 && !op->plan_steps.empty()) {
