@@ -198,7 +198,9 @@ def test_conditional_versioned_store_uses_inner_serial_loop_bounds(stride):
     target = normalize_pto_target("pto")
     with target:
         if stride == 17:
-            with pytest.raises(tvm.error.TVMError, match="continuous access requires scatter.*conditional gather/scatter is not yet supported"):
+            with pytest.raises(
+                tvm.error.TVMError, match="continuous access requires scatter.*conditional gather/scatter is not yet supported"
+            ):
                 lower(kernel, target=target)
             return
         source = lower(kernel, target=target).kernel_source
