@@ -354,6 +354,32 @@ def test_candidate_uses_inner_axis_for_manual_slot_stores(auto_schedule):
 
 
 @T.prim_func
+def inner_serial_b16_gather(A: T.Tensor((1024,), "float16"), C: T.Tensor((16,), "float32"), Out: T.Tensor((512,), "float32")):
+    with T.Kernel(1):
+        x = T.alloc_shared((1024,), "float16")
+        coeff = T.alloc_shared((16,), "float32")
+        y = T.alloc_shared((512,), "float32")
+        T.copy(A, x)
+        T.copy(C, coeff)
+        with T.SimdVF(lanes=128):
+            for g, j in T.Parallel(8, 32):
+                for row in T.serial(2):
+                    i = 32 * g + j
+                    y[256 * row + i] = T.Cast("float32", x[512 * row + 2 * i]) * coeff[8 * row + g]
+        T.copy(y, Out)
+
+
+@pytest.mark.pto
+def test_candidate_uses_inner_serial_bounds_for_b16_gather():
+    artifact, captured = lower_case("inner_serial_b16_gather", inner_serial_b16_gather)
+    (gather,) = calls(captured["VectorizeParallelToPTO_after"], "tl.vmi.vgather")
+    assert str(gather.args[2].dtype) == "uint16x128"
+    lines = artifact.kernel_source.splitlines()
+    assert any("pto.vmi.vload(" in line and "size=4," in line and "group=4" in line for line in lines)
+    assert any("pto.vmi.vbrc(" in line and "size=128)" in line and "group=4" in line for line in lines)
+
+
+@T.prim_func
 def no_b16_candidate(A: T.Tensor((256,), "float16"), I: T.Tensor((128, 128), "int32"), C: T.Tensor((128, 128), "float16")):
     with T.Kernel(1):
         x = T.alloc_shared((256,), "float16")
