@@ -49,6 +49,10 @@ using ffi::Optional;
 
 namespace pto {
 
+// Whether one fused chunk can publish all FP32 group results with a slot store.
+bool CanGroupPtoReducer(DataType dtype, int64_t lanes, int64_t width,
+                        int64_t outputs);
+
 /*! Scope the analyzer to a For body, including symbolic min and extent. */
 class ScopedPtoLoopBounds {
 public:
@@ -89,6 +93,9 @@ enum class AccessPattern {
   kContinuous,
   /*! Address independent of lane at the current program point. */
   kLaneUniform,
+  /*! Load consecutive coefficient slots and broadcast each to a group of lanes.
+   */
+  kGroupedRead,
   /*! Per-lane element offsets lowered by gather/scatter. */
   kIndexed,
 };
@@ -112,6 +119,7 @@ struct MemoryAccess {
   /*! indices with lane bound to 0: the start element of this vector access.
    */
   Array<PrimExpr> start_indices;
+  int grouped_slots = 0;
   AccessPattern pattern = AccessPattern::kUnknown;
 
   bool RequiresIndexedInstruction() const {
@@ -134,6 +142,10 @@ struct PtoInverseMapping {
   // VMI-backed locals and their region-level Bind aliases have register
   // semantics even when the source type is a one-element integer.
   std::set<const VarNode *> vmi_registers;
+
+  Map<Var, Buffer> allocation_owners;
+  // Leading version slots may gain alignment padding after vectorization.
+  Map<Var, Buffer> versioned_owners;
 
   /*! Lane variable of the enclosing SIMD_VF (analysis placeholder). */
   Var lane_var;
@@ -163,6 +175,13 @@ struct PtoInverseMapping {
   // ------------------------------------------------------------------
   /*! True when the unit is a 2D nest. */
   bool is_2d = false;
+  bool fused = false;
+  /*! Source loop coordinates expressed over the local chunk, lane and kept
+   * axis. Kept axes remain ordinary serial variables. */
+  Map<Var, PrimExpr> coordinates;
+
+  PrimExpr MapCoordinates(const PrimExpr &expr) const;
+  void BindDomain(arith::Analyzer *analyzer) const;
   /*! Original loop vars of the nest (i = outer, j = inner). */
   Var outer_var;
   Var inner_var;
@@ -177,7 +196,7 @@ struct PtoInverseMapping {
 
   /*! The original loop variable kept as a serial loop in a 2D unit. */
   Optional<Var> SerialVar() const {
-    if (!is_2d) {
+    if (!is_2d || fused) {
       return {};
     }
     return select_inner ? outer_var : inner_var;
@@ -185,7 +204,7 @@ struct PtoInverseMapping {
 
   /*! Extent of the kept serial loop, or zero for a 1D unit. */
   int64_t SerialExtent() const {
-    return is_2d ? (select_inner ? outer_extent : inner_extent) : 0;
+    return SerialVar() ? (select_inner ? outer_extent : inner_extent) : 0;
   }
 };
 
@@ -196,7 +215,7 @@ struct PtoInverseMapping {
 PtoInverseMapping InvertPtoLaneLayout(const For &loop);
 
 /*! Validate a packed FP4 contiguous access (even start/strides/allocation). */
-void CheckPtoFp4Access(const MemoryAccess &access, const Var &loop_var,
+void CheckPtoFp4Access(const MemoryAccess &access,
                        const PtoInverseMapping &mapping,
                        const std::vector<Buffer> &active_allocations,
                        arith::Analyzer *analyzer,
@@ -219,7 +238,8 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
                                  const Array<PrimExpr> &indices, bool is_write,
                                  const Var &loop_var,
                                  const PtoInverseMapping &mapping,
-                                 const Map<Var, PrimExpr> &bind_env = {});
+                                 const Map<Var, PrimExpr> &bind_env,
+                                 arith::Analyzer *scope);
 
 void CheckPtoIndexedDType(DataType dtype);
 
@@ -229,9 +249,8 @@ void CheckPtoIndexedDType(DataType dtype);
  * the start alignment and leaves crossing descriptors to version layout.
  */
 const char *PtoContinuousStoreAlignmentError(
-    const MemoryAccess &access, const Var &loop_var,
-    const PtoInverseMapping &mapping, const Map<Var, PrimExpr> &bind_env,
-    const std::vector<Buffer> &allocations,
+    const MemoryAccess &access, const PtoInverseMapping &mapping,
+    const Map<Var, PrimExpr> &bind_env, const std::vector<Buffer> &allocations,
     const Map<Var, int> &buffer_versions, arith::Analyzer *analyzer,
     bool check_slot_span);
 
@@ -340,6 +359,7 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(
  * two dtypes listed in IsSupportedFloat8 take part in the FP8 conversion
  * matrix. */
 bool IsSupportedElementDType(DataType dtype);
+bool IsSupportedBroadcastDType(DataType dtype);
 void CheckBroadcastDType(DataType dtype, const std::string &context);
 
 /*! Element dtypes that can be loaded/stored as contiguous vectors in UB,
@@ -401,7 +421,9 @@ using ValueInfoMap =
 
 void SetPtoIndexStorage(PtoInverseMapping *mapping,
                         const Array<Buffer> &private_allocations,
-                        const ValueInfoMap &storage_values);
+                        const ValueInfoMap &storage_values,
+                        const std::vector<Buffer> &allocations,
+                        const Map<Var, int> &buffer_versions);
 
 /*! Classify a value emitted by Parallel conversion. Bound variables carry
  * their producer's representation, including one-lane register results. */
@@ -414,6 +436,8 @@ enum class WidthAdaptation { kKeep, kBroadcastScalar, kBroadcastOneLane };
 struct ReducerLayoutValues {
   ValueInfoMap results;
   ValueInfoMap aliases;
+  Map<Var, Call> finalizes;
+  Map<Var, PrimExpr> seeds;
 };
 
 /*! Adapt only scalar or one-lane values to a consumer's logical width.
@@ -421,21 +445,41 @@ struct ReducerLayoutValues {
 WidthAdaptation PlanWidthAdaptation(const ValueInfo &value, int64_t lanes);
 
 struct PtoReducerStates {
+  Map<Var, int> buffer_versions;
   int64_t lanes{0};
   Map<Var, Buffer> accumulators;
+  Map<Var, Integer> outputs_per_slot;
+  Map<Var, PartialFragment> contribution_layouts;
+  Map<Var, Layout> result_layouts;
   Array<PtoFinalizeReducerOp> finalizes;
   ValueInfoMap storage_values;
 };
+int64_t LocalFillWidth(const Call &call, const ParallelStorageQuery &storage,
+                       const PtoReducerStates &states, const ValueInfo &source,
+                       arith::Analyzer *analyzer);
 PtoReducerStates CollectReducerStates(const SBlock &vf,
-                                      const ParallelStorageQuery &storage);
+                                      const ParallelStorageQuery &storage,
+                                      const Map<Var, int> &versions);
+PartialFragment ProjectPtoReducer(const Buffer &buffer,
+                                  const PtoInverseMapping &mapping);
+void CheckPtoReducerResult(const BufferRegion &result,
+                           const Buffer &accumulator,
+                           const PtoReducerLayoutPlan &plan,
+                           const Buffer &owner, const Map<Var, int> &versions,
+                           arith::Analyzer *analyzer);
+void CheckPtoFinalizeDestination(const PtoFinalizeReducerOp &op,
+                                 const PtoReducerStates &states,
+                                 const ParallelStorageQuery &storage,
+                                 const Map<Var, int> &versions,
+                                 arith::Analyzer *analyzer);
+
 int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
                            const PtoReducerStates &states);
-Optional<Buffer> AnalyzeReducerAccess(const PtoReducerStates &states,
-                                      const Buffer &buffer,
-                                      const Array<PrimExpr> &indices,
-                                      const ParallelStorageQuery &storage,
-                                      arith::Analyzer *analyzer,
-                                      const Map<Var, PrimExpr> &bind_env = {});
+Optional<PrimExpr> AnalyzeReducerAccess(
+    const PtoReducerStates &states, const Buffer &buffer,
+    const Array<PrimExpr> &indices, const ParallelStorageQuery &storage,
+    const PtoInverseMapping &mapping, arith::Analyzer *analyzer,
+    const Map<Var, PrimExpr> &bind_env = {});
 
 /*! Value category of one value-Cast position.  The kind is supplied by the
  * caller (Verify from AnalyzeLaneUse, Vectorize from the converted input

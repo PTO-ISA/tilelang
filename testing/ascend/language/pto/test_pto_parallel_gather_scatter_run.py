@@ -83,6 +83,7 @@ def _run(name, func, args, expected, device, *, auto_schedule=True, compare_bits
             f"actual={actual.flatten().tolist()[:16]}\nexpected={expected.flatten().tolist()[:16]}"
         )
         _record(name, {"pass": True, "auto_schedule": auto_schedule, "device": str(device)})
+        return captured
     except Exception as error:
         gs.dump_evidence(name, captured, source)
         _record(name, {"pass": False, "auto_schedule": auto_schedule, "error": str(error)})

@@ -23,6 +23,7 @@
  * annotation independently of any neighboring Parallel unit.
  */
 
+#include <tvm/arith/int_set.h>
 #include <tvm/tirx/analysis.h>
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/stmt_functor.h>
@@ -34,9 +35,11 @@
 #include <set>
 #include <sstream>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "../../transform/common/attr.h"
+#include "../op/builtin.h"
 #include "buffer_version.h"
 #include "parallel_to_pto_utils.h"
 
@@ -187,6 +190,9 @@ private:
         Call call = GetRef<Call>(call_node);
         if (pto_analysis::IsPtoDirectReduce(call) ||
             pto_analysis::IsPtoFill(call)) {
+          if (pto_analysis::IsPtoFill(call))
+            CheckScope(NormalizeToBufferRegion(call->args[0])->buffer,
+                       /*is_write=*/true);
           // Only this root call is a supported statement. Its arguments and
           // annotations must still reject any nested direct tile operations.
           StmtExprVisitor::VisitExpr_(call_node);
@@ -567,9 +573,13 @@ private:
       }
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
-            buffer, indices, is_write, loop_var_, mapping_, bind_env_);
-        if (parent_->NeedsIndexedAccess(access, loop_var_, mapping_,
-                                        bind_env_)) {
+            buffer, indices, is_write, loop_var_, mapping_, bind_env_,
+            parent_->analyzer_);
+        if (access.pattern == pto_analysis::AccessPattern::kGroupedRead) {
+          FailAccess(buffer, indices, is_write,
+                     "grouped read inside conditional");
+        }
+        if (parent_->NeedsIndexedAccess(access, mapping_, bind_env_)) {
           FailAccess(buffer, indices, is_write,
                      pto_analysis::AccessPatternToString(access.pattern) +
                          " access requires " +
@@ -712,7 +722,8 @@ private:
               // The lane variable disappears with the conversion, and a var
               // bound inside the unit is re-bound by Vectorize; either way a
               // copied bound would dangle.
-              if (v == loop_var_.get() || bind_env_.count(GetRef<Var>(v))) {
+              if (mapping_.coordinates.count(GetRef<Var>(v)) ||
+                  bind_env_.count(GetRef<Var>(v))) {
                 uses_local_var = true;
               }
             }
@@ -998,7 +1009,7 @@ private:
           // metadata remap, so a direct metadata reference stays legal.
           return;
         }
-        if (v == parent_->loop_var_.get()) {
+        if (parent_->mapping_.coordinates.count(GetRef<Var>(v))) {
           if (metadata_) {
             parent_->parent_->Fail(
                 "expression",
@@ -1488,8 +1499,8 @@ private:
                                            "` requires contiguous addresses");
       }
       pto_analysis::CheckPtoFp4Access(
-          access, loop_var_, mapping_, parent_->active_allocations_,
-          parent_->analyzer_, parent_->buffer_versions_);
+          access, mapping_, parent_->active_allocations_, parent_->analyzer_,
+          parent_->buffer_versions_);
     }
 
     void VerifyAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
@@ -1507,7 +1518,8 @@ private:
         CheckDefinedVars(predicate.value());
       }
       if (pto::AnalyzeReducerAccess(parent_->reducers_, buffer, indices,
-                                    parent_->storage_, &analyzer_, bind_env_)
+                                    parent_->storage_, mapping_, &analyzer_,
+                                    bind_env_)
               .defined())
         return;
       if (parent_->reducers_.storage_values.count(buffer->data)) {
@@ -1533,7 +1545,8 @@ private:
       try {
         const bool packed = buffer->dtype == DataType::Float4E2M1FN();
         auto access = pto_analysis::AnalyzeBufferAccess(
-            buffer, indices, is_write, loop_var_, mapping_, bind_env_);
+            buffer, indices, is_write, loop_var_, mapping_, bind_env_,
+            parent_->analyzer_);
         if (packed) {
           VerifyFp4Access(access, predicate);
         }
@@ -1546,7 +1559,7 @@ private:
               << (is_write ? "stores" : "loads");
           parent_->Fail("dtype", oss.str());
         }
-        if (parent_->NeedsIndexedAccess(access, loop_var_, mapping_, bind_env_,
+        if (parent_->NeedsIndexedAccess(access, mapping_, bind_env_,
                                         point_store)) {
           if (access.pattern == pto_analysis::AccessPattern::kContinuous) {
             // Flattening for the scatter fallback would hide an invalid
@@ -1710,7 +1723,7 @@ private:
     StmtExprVisitor::VisitStmt_(op);
   }
 
-  bool NeedsIndexedAccess(const pto::MemoryAccess &access, const Var &loop_var,
+  bool NeedsIndexedAccess(const pto::MemoryAccess &access,
                           const pto::PtoInverseMapping &mapping,
                           const Map<Var, PrimExpr> &bind_env,
                           bool point_store = false) {
@@ -1719,7 +1732,7 @@ private:
             !access.buffer->dtype.is_float4_e2m1fn() &&
             access.pattern == pto::AccessPattern::kContinuous &&
             pto::PtoContinuousStoreAlignmentError(
-                access, loop_var, mapping, bind_env, active_allocations_,
+                access, mapping, bind_env, active_allocations_,
                 buffer_versions_, analyzer_, /*check_slot_span=*/false));
   }
 
@@ -1853,7 +1866,8 @@ private:
 
     auto saved_reducers = reducers_;
     auto saved_values = region_values_;
-    reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), storage_);
+    reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), storage_,
+                                          buffer_versions_);
     region_values_.clear();
     // Region-level checks across the whole converting region.
     RegionVisitor region_visitor(this, saved);
@@ -1988,7 +2002,8 @@ private:
       }
     }();
     pto::SetPtoIndexStorage(&mapping, storage_.PrivateAllocations(unit),
-                            reducers_.storage_values);
+                            reducers_.storage_values, active_allocations_,
+                            buffer_versions_);
     for (const auto &[var, info] : region_values_)
       if (info.IsVmi())
         mapping.vmi_registers.insert(var.get());
@@ -2531,12 +2546,30 @@ private:
           }
         } else if (pto_analysis::IsPtoFill(call)) {
           try {
-            pto_analysis::CheckPtoFill(call, analyzer_, buffer_versions_);
+            auto region = NormalizeToBufferRegion(call->args[0]);
+            const Buffer &dst = region->buffer;
+            if (dst.scope() == "local") {
+              PrimExpr input = call->args[1];
+              while (const auto *conversion = input.as<CastNode>())
+                input = conversion->value;
+              auto info = CheckRegionInput(input);
+              if (info.IsVmi() && !input.same_as(call->args[1]))
+                Fail("fill", "casting a one-lane VMI value in a local Fill is "
+                             "unsupported");
+              pto::LocalFillWidth(call, storage_, reducers_, info, analyzer_);
+              if (info.IsVmi())
+                reducers_.storage_values[dst->data] = info;
+            } else {
+              pto_analysis::CheckPtoFill(call, analyzer_, buffer_versions_);
+            }
           } catch (const pto_analysis::PtoAnalysisError &error) {
             Fail("fill/clear", error.what());
           }
-        } else if (!reducers_.accumulators.empty() &&
-                   !call->op.same_as(PtoFinalizeReducerOp::Get())) {
+        } else if (call->op.same_as(PtoFinalizeReducerOp::Get())) {
+          auto op = Downcast<PtoFinalizeReducerOp>(ParseOperator(call));
+          pto::CheckPtoFinalizeDestination(op, reducers_, storage_,
+                                           buffer_versions_, analyzer_);
+        } else if (!reducers_.accumulators.empty()) {
           CheckRegionInput(eval->value);
         }
       }

@@ -87,7 +87,7 @@ also applies outside Parallel. SIMT backing storage and VMI vector arrays use
 their existing codegen paths.
 
 Each VMI data slot starts with a typed SSA value from `pto.vmi.vreg(lanes,
-dtype)` (PTOAS !424). Each element of a data array gets its own value. Its
+dtype)`. Each element of a data array gets its own value. Its
 lanes initially have unspecified contents. A conditional assignment can carry
 these lanes through a vector select. Every lane observed by the program must
 have been assigned before it is read. For example, two one-sided assignments
@@ -120,8 +120,8 @@ PTO SIMD reducers support FP16 and FP32 for sum, max and min, and int32
 and uint32 for max and min. Integer comparisons follow the accumulator
 signedness and preserve the selected value in the result slot.
 
-In a PTO SIMD VF, each active logical iteration contributes once to the single
-output `acc[0]`, including when the contribution comes from a lane-private
+For a single-output PTO SIMD reducer, each active logical iteration contributes
+once to `acc[0]`, including when the contribution comes from a lane-private
 local. Each lane holds a partial initialized to the reduction identity. A tail
 update preserves inactive partials. Finalization combines the full VF width
 (VL 64, 128 or 256), applies any captured seed once and writes an independent
@@ -136,6 +136,39 @@ FP16. A store to a single UB element preserves the result dtype.
 A region-level `if` or `while` requires a scalar predicate. Its body can write
 the result to UB. To compare the one-lane VMI result directly, place the
 comparison inside a subsequent Parallel.
+
+In `T.SimdVF`, finalize a multi-output reducer into a one-dimensional UB
+region with the same element count and dtype as the reducer. A contiguous
+slice such as `dst_ub[8:16]` can hold eight results. Output-axis vector
+stores require a 32-byte-aligned start and mask the last partial batch.
+A slice start can depend on an enclosing serial loop if its bounds and
+alignment can be proven for every iteration. The destination follows the
+usual UB initialization rules. Previously initialized elements can be read
+before finalize overwrites the slice.
+
+Grouped FP32 reduction supports 2, 4 or 8 complete groups per vector.
+After `T.finalize_reducer(acc, dst_ub)`, a subsequent `T.Parallel` can
+read `dst_ub[g]` using its own layout. A single-output reducer can also
+publish to a local buffer.
+
+A Parallel that reads `coeff[base + lane // S]` from UB can load `B`
+consecutive coefficients and broadcast each to `S = L / B` adjacent lanes,
+where `L` is the logical vector width. For example, at 256 lanes,
+`uint16` coefficients indexed by `row * pitch + chunk * 8 + lane // 32`
+use an eight-element load and an eight-group broadcast. The row and chunk
+may come from enclosing serial loops.
+
+| UB coefficient type | B at L=64 | B at L=128 | B at L=256 |
+| --- | --- | --- | --- |
+| int8, uint8 | 2 | 2, 4 | 2, 4, 8 |
+| FP16, BF16, int16, uint16 | 2, 4 | 2, 4, 8 | 2, 4, 8, 16 |
+| FP32, int32, uint32 | 2, 4, 8 | 2, 4, 8, 16 | 2, 4, 8, 16, 32 |
+
+Each broadcast group covers at least 32 bytes of the output vector. The
+unmasked coefficient load requires a full chunk, consecutive slots within
+the UB view and allocation, and no intervening version padding. Incomplete
+chunks and irregular indices follow the usual indexed-access rules. Native
+FP8 E4M3FN and E5M2 coefficients are rejected by the indexed payload check.
 
 ## Validation
 
@@ -159,6 +192,13 @@ errors for both allocation forms.
 
 Related regression suites cover Parallel structure/verification, pipeline
 routing, early unrolling, explicit VMI value provenance and the cast matrix.
-Record the TileLang commit, loaded Python/native paths, PTOAS revision and
-artifact hashes with the results; use separate build and cache directories
-when testing a different TileLang checkout.
+
+## Serial indices in VMI register arrays
+
+A statically bounded serial loop can select a slot in a marked VMI register
+array. TileLang emits one PTODSL buffer of logical vector registers, with
+the declared slot count, dtype and lane width. Init, update and finalize
+loops use the same array. Each read captures the value at that statement.
+
+Device execution requires PTOAS to promote indexed accesses in the vector
+scope to register values.

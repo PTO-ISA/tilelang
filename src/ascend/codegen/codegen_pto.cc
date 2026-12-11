@@ -2147,6 +2147,7 @@ void CodeGenTileLangPTO::ResetFunctionState_() {
   simd_pair_vars_.clear();
   value_defs_.clear();
   vmi_allocations_.clear();
+  static_loop_vars_.clear();
   gemm_emit_contexts_.clear();
   gemm_emit_context_by_call_.clear();
   gemm_zero_addr_emitted_ = false;
@@ -2601,8 +2602,7 @@ std::string CodeGenTileLangPTO::GetPointerExpr(const VarNode *buffer_var,
       vmi_allocation->second.kind == tl::attr::kVmiAllocKindDataArray) {
     LOG(FATAL) << "PTO VMI register array `" << buffer_var->name_hint
                << "` cannot be used as a memory address; VMI register arrays "
-                  "only support BufferLoad/BufferStore at constant register "
-                  "indices";
+                  "only support BufferLoad/BufferStore with a scalar index";
   }
   ICHECK(vmi_allocation == vmi_allocations_.end())
       << "PTO VMI data slot `" << buffer_var->name_hint
@@ -2705,6 +2705,11 @@ CodeGenTileLangPTO::GetMutableVectorRef(const PrimExpr &address,
       << " expects address_of/tvm_access_ptr as its destination, got "
       << address;
 
+  auto alloc = vmi_allocations_.find(GetRef<Var>(buffer_var));
+  ICHECK(alloc == vmi_allocations_.end() ||
+         alloc->second.kind != tl::attr::kVmiAllocKindDataArray)
+      << "PTO " << op_name
+      << " cannot use a VMI register array as a SIMD destination";
   auto scope_it = alloc_storage_scope_.find(buffer_var);
   std::string scope;
   if (scope_it != alloc_storage_scope_.end()) {
@@ -2934,12 +2939,17 @@ void CodeGenTileLangPTO::EmitBufferAllocation(const Buffer &buffer) {
         persistent_buffer_vars_.count(buffer->data.get()) != 0;
     DataType elem =
         buffer->dtype.is_vector() ? buffer->dtype.element_of() : buffer->dtype;
+    const bool register_array = IsVmiLocalRegisterBuffer(buffer.get());
+    int register_lanes = buffer->dtype.lanes();
+    if (register_array && elem.is_float4_e2m1fn()) {
+      // Each PTO f4e2m1x2 lane holds two logical TileLang elements.
+      ICHECK_EQ(register_lanes % 2, 0)
+          << "PTO VMI register arrays require an even FP4 lane count";
+      register_lanes /= 2;
+    }
     if (inside_simtvf_body_) {
-      ICHECK(FindVmiAllocArray_(buffer.get(),
-                                "PTO VMI register array allocation") == nullptr)
-          << "PTO VMI register array `" << buffer->name
-          << "` cannot use SIMT local backing; VMI register arrays are emitted "
-             "as independent Python register names";
+      ICHECK(!register_array) << "PTO VMI register array `" << buffer->name
+                              << "` cannot use SIMT local backing";
       ICHECK(IsSupportedSIMTLocalStorageType(buffer->dtype))
           << "PTO SIMT local allocation supports float16, bfloat16, "
              "float32, int8, uint8, int32, uint32, and "
@@ -2949,6 +2959,24 @@ void CodeGenTileLangPTO::EmitBufferAllocation(const Buffer &buffer) {
       stream << vid << " = pto.alloc_buffer(("
              << opt_size.value() * buffer->dtype.lanes() << ",), "
              << SIMTLocalStorageTypeName(elem) << ")\n";
+    } else if (register_array &&
+               vmi_allocations_.at(buffer->data).needs_indexed_array) {
+      stream << vid << " = pto.alloc_buffer((" << opt_size.value()
+             << ",), pto.vmi.vreg_type(" << register_lanes << ", "
+             << DataTypeName(elem) << "))\n";
+      // A masked first assignment reads the old inactive lanes. A standalone
+      // VMI register provides a typed, unspecified value for those lanes.
+      std::string slot = name_supply_->FreshName("_tl_vreg_init_slot");
+      PrintIndent();
+      // Each allocated slot needs exactly one initial value, regardless of
+      // the automatic unroll budget for the user's slot-selection loops.
+      stream << "for " << slot << " in pto.range(" << opt_size.value()
+             << ", unroll=\"full\"):\n";
+      int init_scope = BeginScope();
+      PrintIndent();
+      stream << vid << "[" << slot << "] = pto.vmi.vreg(" << register_lanes
+             << ", " << DataTypeName(elem) << ")\n";
+      EndScope(init_scope);
     } else if (persistent) {
       ICHECK(IsFloat32(buffer->dtype))
           << "PTO persistent local allocation currently supports float32 "
@@ -2957,14 +2985,11 @@ void CodeGenTileLangPTO::EmitBufferAllocation(const Buffer &buffer) {
       stream << vid << " = pto.alloc_buffer((" << opt_size.value() << ",), "
              << ScalarType(elem) << ")\n";
     } else if (buffer->dtype.is_vector()) {
-      // Keep vector-register slots as independent Python names.  PTOAS's AST
-      // liveness analysis tracks Name stores as scf.for iter_args, but cannot
-      // treat list subscript assignments as loop-carried SSA values.
+      // PTODSL carries named constant slots as scf.for iter_args.
       const std::string initial =
-          IsVmiLocalRegisterBuffer(buffer.get())
-              ? "pto.vmi.vreg(" + std::to_string(buffer->dtype.lanes()) + ", " +
-                    DataTypeName(elem) + ")"
-              : "None";
+          register_array ? "pto.vmi.vreg(" + std::to_string(register_lanes) +
+                               ", " + DataTypeName(elem) + ")"
+                         : "None";
       for (int64_t i = 0; i < opt_size.value(); ++i) {
         stream << vid << "_tl_slot_" << i << " = " << initial << "\n";
         if (i + 1 < opt_size.value()) {
@@ -3696,20 +3721,93 @@ bool CodeGenTileLangPTO::IsVmiLocalRegisterBuffer(
   return FindVmiAllocArray_(buffer, "PTO VMI register array access") != nullptr;
 }
 
-void CodeGenTileLangPTO::CheckVmiLocalRegisterIndex(
-    const BufferNode *buffer, const PrimExpr &index) const {
-  bool is_constant = true;
-  tirx::PostOrderVisit(index, [&](const ObjectRef &node) {
-    if (node.as<VarNode>()) {
-      is_constant = false;
+namespace {
+
+// Slot indices must fold when PTOAS unrolls the loops that select them.
+class VmiArrayIndexChecker final : public tirx::ExprVisitor {
+public:
+  VmiArrayIndexChecker(
+      const std::unordered_set<const VarNode *> &loops,
+      const std::unordered_map<const VarNode *, PrimExpr> &defs)
+      : loops_(loops), defs_(defs) {}
+
+  bool Check(const PrimExpr &index) {
+    VisitExpr(index);
+    return foldable_;
+  }
+
+private:
+  void VisitExpr_(const VarNode *var) final {
+    if (!foldable_ || loops_.count(var) || let_vars_.count(var)) {
+      return;
     }
-  });
-  ICHECK(is_constant)
-      << "PTO VMI local register buffer `" << buffer->name
-      << "` requires a compile-time constant index. Register arrays cannot "
-         "be accessed inside T.unroll(..., explicit=False) or other runtime "
-         "loops; use T.unroll(..., explicit=True), got "
+    auto def = defs_.find(var);
+    if (def == defs_.end()) {
+      foldable_ = false;
+    } else if (visited_defs_.insert(var).second) {
+      VisitExpr(def->second);
+    }
+  }
+
+  void VisitExpr_(const LetNode *op) final {
+    VisitExpr(op->value);
+    bool inserted = let_vars_.insert(op->var.get()).second;
+    VisitExpr(op->body);
+    if (inserted) {
+      let_vars_.erase(op->var.get());
+    }
+  }
+
+  void VisitExpr_(const BufferLoadNode *) final { foldable_ = false; }
+
+  void VisitExpr_(const CallNode *op) final {
+    auto is_integer = [](DataType dtype) {
+      return dtype.is_scalar() && (dtype.is_int() || dtype.is_uint());
+    };
+    const bool integer_bitcast =
+        op->op.same_as(builtin::reinterpret()) && op->args.size() == 1 &&
+        is_integer(op->dtype) && is_integer(op->args[0].dtype()) &&
+        op->dtype.bits() == op->args[0].dtype().bits();
+    if (integer_bitcast || op->op.same_as(builtin::if_then_else()) ||
+        op->op.same_as(builtin::bitwise_and()) ||
+        op->op.same_as(builtin::bitwise_or()) ||
+        op->op.same_as(builtin::bitwise_xor()) ||
+        op->op.same_as(builtin::bitwise_not()) ||
+        op->op.same_as(builtin::shift_left()) ||
+        op->op.same_as(builtin::shift_right())) {
+      ExprVisitor::VisitExpr_(op);
+    } else {
+      foldable_ = false;
+    }
+  }
+
+  const std::unordered_set<const VarNode *> &loops_;
+  const std::unordered_map<const VarNode *, PrimExpr> &defs_;
+  std::unordered_set<const VarNode *> visited_defs_;
+  std::unordered_set<const VarNode *> let_vars_;
+  bool foldable_{true};
+};
+
+} // namespace
+
+std::string CodeGenTileLangPTO::GetVmiArrayRef(const BufferNode *buffer,
+                                               const PrimExpr &index) {
+  DataType dtype = index.dtype();
+  ICHECK(dtype.is_scalar() && (dtype.is_int() || dtype.is_uint()) &&
+         !dtype.is_bool())
+      << "PTO VMI register array requires a scalar integer index, got "
+      << dtype;
+  CheckPtoScalarOperand_(index, "PTO VMI register array index");
+  if (!vmi_allocations_.at(buffer->data).needs_indexed_array) {
+    return GetVectorLocalRef(buffer->data.get(), index,
+                             "PTO VMI register array");
+  }
+  ICHECK(VmiArrayIndexChecker(static_loop_vars_, value_defs_).Check(index))
+      << "PTO VMI register array index must fold to a constant after "
+         "unrolling statically bounded loops: "
       << index;
+  return GetVarID(buffer->data.get()) + "[" +
+         RemoveOutermostParentheses(PrintExpr_(index)) + "]";
 }
 
 void CodeGenTileLangPTO::RegisterVmiAllocation_(const Buffer &buffer,
@@ -3745,6 +3843,26 @@ void CodeGenTileLangPTO::CollectVmiAllocations_(const Stmt &body) {
       RegisterVmiAllocation_(buffer, kind, "PTO codegen");
     }
   }
+  if (vmi_allocations_.empty()) {
+    return;
+  }
+  // Select one representation for every view of the same allocation.
+  auto record_index = [&](const Buffer &buffer,
+                          const Array<PrimExpr> &indices) {
+    auto it = vmi_allocations_.find(buffer->data);
+    if (it != vmi_allocations_.end() &&
+        it->second.kind == tl::attr::kVmiAllocKindDataArray &&
+        indices.size() == 1 && !indices[0].as<IntImmNode>()) {
+      it->second.needs_indexed_array = true;
+    }
+  };
+  tirx::PostOrderVisit(body, [&](const ObjectRef &node) {
+    if (const auto *load = node.as<BufferLoadNode>()) {
+      record_index(load->buffer, load->indices);
+    } else if (const auto *store = node.as<BufferStoreNode>()) {
+      record_index(store->buffer, store->indices);
+    }
+  });
 }
 
 const CodeGenTileLangPTO::PtoVmiAllocInfo *
@@ -5561,6 +5679,25 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallNode *op,
   std::sort(kwargs.begin(), kwargs.end(), [](const auto &lhs, const auto &rhs) {
     return lhs.first < rhs.first;
   });
+
+  // PTODSL's public vload omits compact 16- and 32-lane result types.
+  // Use the dialect builder only for the contiguous group-slot load.
+  const int lanes = op->dtype.lanes();
+  if (op_name == "tl.vmi.vload" && (lanes == 16 || lanes == 32) &&
+      tl::pto::IsSupportedBroadcastDType(op->dtype.element_of())) {
+    auto has_int = [&](const char *key, int expected) {
+      auto attr = op->annotations.Get(key);
+      const auto *imm = attr ? attr.value().as<IntImmNode>() : nullptr;
+      return imm && imm->value == expected;
+    };
+    if (kwargs.size() == 3 && has_int("size", lanes) &&
+        has_int("group", lanes) && has_int("stride", 1)) {
+      ICHECK_EQ(op->args.size(), 2U);
+      os << "tl.vmi_load_group_slots(" << PrintExpr_(op->args[0]) << ", "
+         << PrintExpr_(op->args[1]) << ", slots=" << lanes << ")";
+      return;
+    }
+  }
 
   if (op_name == "tl.vmi.vcvt" && IsVmiVcvtToFp4(kwargs)) {
     ICHECK_EQ(op->args.size(), 1U)
@@ -8220,6 +8357,8 @@ void CodeGenTileLangPTO::VisitStmt_(const ForNode *op) {
           buffer != nullptr &&
           persistent_buffer_vars_.count(buffer->data.get()) != 0;
       if (buffer == nullptr || !index.defined() ||
+          (vmi_allocations_.count(buffer->data) &&
+           vmi_allocations_.at(buffer->data).needs_indexed_array) ||
           (buffer->dtype.lanes() != 1 && !persistent_fragment) ||
           (inside_simtvf_body_ && !persistent_fragment) ||
           (op->kind == tirx::ForKind::kUnrolled && !explicit_unroll_requested &&
@@ -8281,9 +8420,27 @@ void CodeGenTileLangPTO::VisitStmt_(const ForNode *op) {
       }
     }
   }
+  // Only these induction variables can become constant register slots.
+  const auto folds = [&](const PrimExpr &expr) {
+    return VmiArrayIndexChecker(static_loop_vars_, value_defs_).Check(expr);
+  };
+  bool slot_loop = folds(start) && folds(extent) && folds(step);
+  if (slot_loop) {
+    tirx::PostOrderVisit(op->body, [&](const ObjectRef &node) {
+      if (const auto *call = node.as<CallNode>())
+        if (call->op.same_as(tl::loop_break()) ||
+            call->op.same_as(builtin::break_loop()) ||
+            call->op.same_as(builtin::continue_loop()))
+          slot_loop = false;
+    });
+  }
+  if (slot_loop)
+    static_loop_vars_.insert(op->loop_var.get());
   ++native_loop_depth_;
   PrintStmt_(op->body);
   --native_loop_depth_;
+  if (slot_loop)
+    static_loop_vars_.erase(op->loop_var.get());
   if (stream.tellp() == for_body_start) {
     PrintIndent();
     stream << "pass\n";
@@ -8629,12 +8786,7 @@ void CodeGenTileLangPTO::VisitExpr_(const BufferLoadNode *op,
         << "PTO VMI local register buffers must be flattened before codegen";
     ICHECK(!op->predicate.defined())
         << "PTO VMI local register buffers do not support predicated loads";
-    CheckVmiLocalRegisterIndex(op->buffer.get(), op->indices[0]);
-    // Reuse the tree's vector-local accessor so register arrays follow the
-    // slot-name model (Name stores stay loop-carriable for PTODSL's AST
-    // liveness analysis, matching scalarized local.fragment buffers).
-    os << GetVectorLocalRef(op->buffer->data.get(), op->indices[0],
-                            "PTO VMI local register buffer load");
+    os << GetVmiArrayRef(op->buffer.get(), op->indices[0]);
     return;
   }
 
@@ -8873,7 +9025,6 @@ void CodeGenTileLangPTO::VisitStmt_(const BufferStoreNode *op) {
         << "PTO VMI local register buffers must be flattened before codegen";
     ICHECK(!op->predicate.defined())
         << "PTO VMI local register buffers do not support predicated stores";
-    CheckVmiLocalRegisterIndex(op->buffer.get(), op->indices[0]);
     // A marked array reads back as VMI data, so each store must keep that
     // storage contract instead of silently upgrading an ordinary vector.
     PtoValueKind kind = ClassifyPtoValue_(op->value);
@@ -8886,10 +9037,8 @@ void CodeGenTileLangPTO::VisitStmt_(const BufferStoreNode *op) {
            "allocation: array "
         << op->buffer->dtype << " vs value " << op->value.dtype();
     PrintIndent();
-    stream << GetVectorLocalRef(op->buffer->data.get(), op->indices[0],
-                                "PTO VMI local register buffer store")
-           << " = " << RemoveOutermostParentheses(PrintExpr_(op->value))
-           << "\n";
+    stream << GetVmiArrayRef(op->buffer.get(), op->indices[0]) << " = "
+           << RemoveOutermostParentheses(PrintExpr_(op->value)) << "\n";
     return;
   }
 
