@@ -29,8 +29,7 @@ Covered here:
 * scoped Analyzer facts: loop ranges and non-zero loop mins;
 * the final-pipeline integration: the pass sees the final merged UB arena,
   descriptor and version-slot addresses; compact ``(3,131)`` FP16/FP32 and
-  flat stores select an alternate axis; one-dimensional column-offset stores
-  fail before codegen; padded, row-0-only, tail and dynamic-offset controls
+  flat and one-dimensional column-offset stores use scatter; padded, row-0-only, tail and dynamic-offset controls
   pass; the point-writeback reductions, the
   buffer-version layout and a non-32B-aligned FP16/FP32 load with a
   physically padded source feeding an aligned store compile and run on the
@@ -628,7 +627,8 @@ def _column_offset_kernel(n=256, dtype="float32", lanes=256):
             with T.SimdVF(lanes=lanes):
                 for j in T.Parallel(n):
                     c[j + 1] = a[j] + T.cast(3, dtype)
-            T.copy(c[1 : n + 1], C[1 : n + 1])
+            # Keep the DMA source aligned while testing a misaligned vector write.
+            T.copy(c, C)
 
     return main
 
@@ -800,9 +800,10 @@ class TestFinalPipeline:
         torch.testing.assert_close(output.cpu(), values + 3, rtol=0, atol=0)
 
     @pytest.mark.pto
-    def test_nonzero_column_offset_fails(self):
-        text = _lower_expect_error(_column_offset_kernel())
-        assert "destination is misaligned" in text
+    def test_nonzero_column_offset_uses_scatter(self):
+        source = tilelang.compile(_column_offset_kernel(), target="pto", out_idx=-1).get_kernel_source()
+        assert "vmi.vscatter(" in source
+        assert "vmi.vstore(" not in source
 
     @pytest.mark.parametrize(
         ("name", "kernel"),
