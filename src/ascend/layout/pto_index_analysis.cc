@@ -601,6 +601,18 @@ Array<PrimExpr> PtoAddressMetadata(const Buffer &buffer,
   return metadata;
 }
 
+void CheckPtoIndexedDType(DataType dtype) {
+  const bool byte_integer =
+      dtype.bits() == 8 && (dtype.is_int() || dtype.is_uint());
+  if (dtype.lanes() != 1 ||
+      (!byte_integer && dtype.bits() != 16 && dtype.bits() != 32) ||
+      !(dtype.is_int() || dtype.is_uint() || dtype.is_float() ||
+        dtype.is_bfloat16())) {
+    throw PtoAnalysisError(
+        "indexed gather/scatter requires an int8/uint8, B16 or B32 payload");
+  }
+}
+
 MemoryAccess AnalyzePtoAddress(const Buffer &buffer,
                                const ffi::Array<PrimExpr> &indices,
                                bool is_write, const Var &vector_var,
@@ -642,16 +654,7 @@ MemoryAccess AnalyzePtoAddress(const Buffer &buffer,
   if (!result.RequiresIndexedInstruction()) {
     return result;
   }
-  const DataType dtype = buffer->dtype;
-  const bool byte_integer =
-      dtype.bits() == 8 && (dtype.is_int() || dtype.is_uint());
-  if (dtype.lanes() != 1 ||
-      (!byte_integer && dtype.bits() != 16 && dtype.bits() != 32) ||
-      !(dtype.is_int() || dtype.is_uint() || dtype.is_float() ||
-        dtype.is_bfloat16())) {
-    throw PtoAnalysisError(
-        "indexed gather/scatter requires an int8/uint8, B16 or B32 payload");
-  }
+  CheckPtoIndexedDType(buffer->dtype);
   return result;
 }
 

@@ -12,7 +12,7 @@ from test_pto_parallel_candidate_legality import (
     b16_view_gather,
     bound_view_origin_axis,
     byte_mul_axis,
-    cross_version_slot_store_axis,
+    tail_version_slot_store_axis,
     fp8_cast_axis,
     manual_version_store_axis,
     misaligned_continuous_store_axis,
@@ -132,13 +132,13 @@ def test_manual_version_store_axis_numerics(stride, npu):
 
 
 @pytest.mark.pto
-def test_continuous_store_across_version_slot_uses_scatter_numerics(npu):
+def test_continuous_tail_within_version_slot_numerics(npu):
     source = torch.arange(128, dtype=torch.float16)
     output = torch.full((2, 144), -211, dtype=torch.float16)
     expected = output.clone()
     expected[1, 96:98] = source[:2]
     expected[1, 112:114] = source[:2]
-    _run("cross_version_slot_store_axis", cross_version_slot_store_axis, [source, output], expected, npu)
+    _run("tail_version_slot_store_axis", tail_version_slot_store_axis, [source, output], expected, npu)
 
 
 @pytest.mark.pto

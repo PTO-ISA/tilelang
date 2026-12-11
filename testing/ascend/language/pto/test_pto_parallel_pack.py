@@ -607,8 +607,8 @@ def fp4_column_cast_kernel(column=0):
 
 
 @pytest.mark.pto
-def test_fp4_cast_rejects_misaligned_singleton_column():
-    with pytest.raises(tvm.error.TVMError, match="destination is misaligned"):
+def test_fp4_cast_rejects_out_of_bounds_singleton_column():
+    with pytest.raises(tvm.error.TVMError, match="provably out-of-bounds index"):
         lower_case("fp4_invalid_column", fp4_column_cast_kernel(1))
 
 

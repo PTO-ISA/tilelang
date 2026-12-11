@@ -457,6 +457,8 @@ private:
     }
 
     void VisitStmt_(const AttrStmtNode *op) final {
+      WithGroup<arith::ConstraintContext> assumptions;
+      pto::EnterPtoAssumption(&assumptions, parent_->analyzer_, op);
       Map<Var, PrimExpr> saved_env = bind_env_;
       if (auto node = op->node.try_cast<PrimExpr>()) {
         VisitExpr(node.value());
@@ -476,6 +478,8 @@ private:
       }
       Map<Var, PrimExpr> saved_env = bind_env_;
       serial_defs_.insert(op->loop_var);
+      pto_analysis::ScopedPtoLoopBounds loop_bounds(parent_->analyzer_,
+                                                    GetRef<For>(op));
       VisitStmt(op->body);
       serial_defs_.erase(op->loop_var);
       bind_env_ = std::move(saved_env);
@@ -575,7 +579,7 @@ private:
           FailAccess(buffer, indices, is_write,
                      "grouped read inside conditional");
         }
-        if (access.RequiresIndexedInstruction()) {
+        if (parent_->NeedsIndexedAccess(access, mapping_, bind_env_)) {
           FailAccess(buffer, indices, is_write,
                      pto_analysis::AccessPatternToString(access.pattern) +
                          " access requires " +
@@ -658,6 +662,8 @@ private:
       // defined inside it must not leak to later siblings, while outer
       // binds stay visible inside.
       Map<Var, PrimExpr> saved_env = bind_env_;
+      WithGroup<arith::ConstraintContext> assumptions;
+      pto::EnterPtoAssumption(&assumptions, parent_->analyzer_, op);
       Map<Var, Integer> saved_classified = classified_;
       auto saved_values = value_infos_;
       StmtExprVisitor::VisitStmt_(op);
@@ -904,7 +910,9 @@ private:
       // address continuity proof can cancel a common ghost offset and
       // must not double as a definition check.
       CheckDefinedVars(op->indices);
-      VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate);
+      VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate,
+                   mapping_.logical_extent == 1 &&
+                       rhs_use.kind == pto::ValueKind::kOneLaneVmi);
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitExpr_(const BufferLoadNode *op) final {
@@ -1496,7 +1504,8 @@ private:
     }
 
     void VerifyAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
-                      bool is_write, const Optional<PrimExpr> &predicate) {
+                      bool is_write, const Optional<PrimExpr> &predicate,
+                      bool point_store = false) {
       if (parent_->remapped_ub_buffers_.count(buffer)) {
         parent_->Fail("layout", "Parallel access to `" +
                                     std::string(buffer->name) +
@@ -1550,7 +1559,22 @@ private:
               << (is_write ? "stores" : "loads");
           parent_->Fail("dtype", oss.str());
         }
-        if (access.RequiresIndexedInstruction()) {
+        if (parent_->NeedsIndexedAccess(access, mapping_, bind_env_,
+                                        point_store)) {
+          if (access.pattern == pto_analysis::AccessPattern::kContinuous) {
+            // Flattening for the scatter fallback would hide an invalid
+            // coordinate, e.g. column 1 of a (128, 1) destination.
+            for (size_t axis = 0; axis < access.source_indices.size(); ++axis) {
+              const PrimExpr &index = access.source_indices[axis];
+              if (analyzer_.CanProve(index < 0) ||
+                  analyzer_.CanProve(index >= buffer->shape[axis])) {
+                std::ostringstream msg;
+                msg << "scatter destination has a provably out-of-bounds index"
+                    << " on axis " << axis;
+                parent_->Fail("memory access", msg.str());
+              }
+            }
+          }
           Buffer allocation = pto_analysis::FindAllocationOwner(
               parent_->active_allocations_, buffer, "VerifyParallelToPTO");
           pto_analysis::IndexedMemoryOwner owner =
@@ -1668,6 +1692,8 @@ private:
   }
 
   void VisitStmt_(const AttrStmtNode *op) final {
+    WithGroup<arith::ConstraintContext> assumptions;
+    pto::EnterPtoAssumption(&assumptions, analyzer_, op);
     if (op->attr_key == tl::attr::kBufferVersion) {
       BufferVersionMap saved = buffer_versions_;
       ApplyBufferVersionAttr(GetRef<AttrStmt>(op));
@@ -1695,6 +1721,19 @@ private:
       }
     }
     StmtExprVisitor::VisitStmt_(op);
+  }
+
+  bool NeedsIndexedAccess(const pto::MemoryAccess &access,
+                          const pto::PtoInverseMapping &mapping,
+                          const Map<Var, PrimExpr> &bind_env,
+                          bool point_store = false) {
+    return access.RequiresIndexedInstruction() ||
+           (access.is_write && !point_store &&
+            !access.buffer->dtype.is_float4_e2m1fn() &&
+            access.pattern == pto::AccessPattern::kContinuous &&
+            pto::PtoContinuousStoreAlignmentError(
+                access, mapping, bind_env, active_allocations_,
+                buffer_versions_, analyzer_, /*check_slot_span=*/false));
   }
 
   void ApplyBufferVersionAttr(const AttrStmt &attr) {
@@ -1738,16 +1777,25 @@ private:
   void VisitStmt_(const IfThenElseNode *op) final {
     // Branch bodies are independent scopes.
     StmtExprVisitor::VisitExpr(op->condition);
+    Map<Var, PrimExpr> saved_binds = outer_binds_;
     {
+      WithGroup<arith::ConstraintContext> branch_condition;
+      pto::EnterPtoBranchCondition(&branch_condition, analyzer_, op->condition,
+                                   /*then_branch=*/true, outer_binds_);
       std::set<const VarNode *> saved = defs_;
       VisitStmt(op->then_case);
       defs_ = std::move(saved);
     }
+    outer_binds_ = saved_binds;
     if (op->else_case.defined()) {
+      WithGroup<arith::ConstraintContext> branch_condition;
+      pto::EnterPtoBranchCondition(&branch_condition, analyzer_, op->condition,
+                                   /*then_branch=*/false, outer_binds_);
       std::set<const VarNode *> saved = defs_;
       VisitStmt(op->else_case.value());
       defs_ = std::move(saved);
     }
+    outer_binds_ = std::move(saved_binds);
   }
 
   void VisitStmt_(const WhileNode *op) final {
@@ -2355,6 +2403,8 @@ private:
         std::set<const VarNode *> saved = defs_;
         auto saved_values = region_values_;
         BufferVersionMap saved_versions = buffer_versions_;
+        WithGroup<arith::ConstraintContext> assumptions;
+        pto::EnterPtoAssumption(&assumptions, analyzer_, attr);
         if (attr->attr_key == tl::attr::kBufferVersion) {
           ApplyBufferVersionAttr(GetRef<AttrStmt>(attr));
         }

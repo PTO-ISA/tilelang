@@ -341,13 +341,37 @@ private:
   // AllocBuffer is a flat definition visible to later siblings. Every other
   // statement restores the owner environment on leaving its lexical scope.
   Stmt VisitStmt(const Stmt &stmt) final {
-    if (stmt.as<AllocBufferNode>()) {
+    if (stmt.as<AllocBufferNode>() || stmt.as<BindNode>()) {
       return StmtExprMutator::VisitStmt(stmt);
     }
+    auto saved_binds = branch_binds_;
     const size_t allocation_mark = active_allocations_.size();
     Stmt result = StmtExprMutator::VisitStmt(stmt);
     active_allocations_.resize(allocation_mark);
+    branch_binds_ = std::move(saved_binds);
     return result;
+  }
+
+  Stmt VisitStmt_(const BindNode *op) final {
+    if (op->value.dtype().is_scalar() && !op->value.dtype().is_handle() &&
+        pto::IsSafelyReevaluableValue(op->value)) {
+      branch_binds_.Set(op->var, op->value);
+    }
+    return StmtExprMutator::VisitStmt_(op);
+  }
+
+  Stmt VisitStmt_(const IfThenElseNode *op) final {
+    auto visit_branch = [&](const Stmt &body, bool then_branch) {
+      WithGroup<arith::ConstraintContext> facts;
+      pto::EnterPtoBranchCondition(&facts, analyzer_, op->condition,
+                                   then_branch, branch_binds_);
+      return VisitStmt(body);
+    };
+    Stmt yes = visit_branch(op->then_case, true);
+    Optional<Stmt> no;
+    if (op->else_case.defined())
+      no = visit_branch(op->else_case.value(), false);
+    return IfThenElse(VisitExpr(op->condition), yes, no, op->span);
   }
 
   Stmt VisitStmt_(const SBlockNode *op) final {
@@ -843,6 +867,8 @@ private:
   }
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
+    WithGroup<arith::ConstraintContext> assumptions;
+    pto::EnterPtoAssumption(&assumptions, analyzer_, op);
     if (op->attr_key == tl::attr::kBufferVersion) {
       BufferVersionMap saved = buffer_versions_;
       for (const auto &[storage, count] : op->node.cast<BufferVersionMap>()) {
@@ -1094,6 +1120,8 @@ private:
       auto saved_bind = bind_env_;
       auto saved_values = value_map_;
       auto saved_infos = value_infos_;
+      WithGroup<arith::ConstraintContext> assumptions;
+      pto::EnterPtoAssumption(&assumptions, analyzer_, attr);
       auto saved_versions = buffer_versions_;
       if (attr->attr_key == tl::attr::kBufferVersion)
         for (const auto &[data, count] : attr->node.cast<BufferVersionMap>())
@@ -1780,17 +1808,19 @@ private:
           store->buffer, store->indices, /*is_write=*/true, loop_var_,
           unit_mapping_, bind_env_, analyzer_);
       PrimExpr call;
-      if (access.pattern == pto_analysis::AccessPattern::kContinuous ||
-          (access.pattern == pto_analysis::AccessPattern::kLaneUniform &&
-           unit_mapping_.logical_extent == 1 &&
-           is_zero(access.original_offset))) {
+      const bool point_store = unit_mapping_.logical_extent == 1 &&
+                               Info(value).kind == pto::ValueKind::kOneLaneVmi;
+      const bool continuous =
+          access.pattern == pto::AccessPattern::kContinuous &&
+          (point_store || store->buffer->dtype.is_float4_e2m1fn() ||
+           !pto::PtoContinuousStoreAlignmentError(
+               access, unit_mapping_, bind_env_, active_allocations_,
+               buffer_versions_, analyzer_, /*check_slot_span=*/false));
+      if (continuous || (access.pattern == pto::AccessPattern::kLaneUniform &&
+                         unit_mapping_.logical_extent == 1 &&
+                         is_zero(access.original_offset))) {
         Array<PrimExpr> starts = access.start_indices.Map(
             [&](const PrimExpr &index) { return BindChunkToQ(index); });
-        // A single iteration can store an existing one-lane VMI value
-        // directly, just like a region-level reducer result writeback.
-        const bool point_store =
-            unit_mapping_.logical_extent == 1 &&
-            Info(value).kind == pto::ValueKind::kOneLaneVmi;
         const int64_t extent = point_store ? 1 : lanes_;
         PrimExpr ptr =
             Call(DataType::Handle(), tl::access_ptr(),
@@ -1832,6 +1862,8 @@ private:
       Map<Var, PrimExpr> saved_env = bind_env_;
       Map<Var, Var> saved_map = value_map_;
       available_floor_groups_.clear();
+      WithGroup<arith::ConstraintContext> assumptions;
+      pto::EnterPtoAssumption(&assumptions, analyzer_, attr);
       ConvertBody(attr->body, &stmts);
       available_floor_groups_.clear();
       bind_env_ = std::move(saved_env);
@@ -2605,6 +2637,7 @@ private:
   pto::ParallelStorageQuery storage_;
   For current_unit_;
   std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual> promoted_;
+  Map<Var, PrimExpr> branch_binds_;
   arith::Analyzer root_analyzer_;
   arith::Analyzer *analyzer_ = &root_analyzer_;
 

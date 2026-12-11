@@ -66,6 +66,17 @@ private:
   With<arith::ConstraintContext> constraints_;
 };
 
+// Apply a lexical assumption only if its value cannot change on a later read.
+void EnterPtoAssumption(WithGroup<arith::ConstraintContext> *scope,
+                        arith::Analyzer *analyzer, const AttrStmtNode *attr);
+
+// Add a safe scalar IfThenElse condition as a fact only in its dominated
+// branch. The else branch receives the negated condition.
+void EnterPtoBranchCondition(WithGroup<arith::ConstraintContext> *scope,
+                             arith::Analyzer *analyzer,
+                             const PrimExpr &condition, bool then_branch,
+                             const Map<Var, PrimExpr> &bind_env = {});
+
 /*! Explicit legacy SIMD instructions already operate on vector blocks.
  * Their containing Parallel nest retains its pre-VMI treatment. */
 bool UsesExplicitSIMD(const Stmt &stmt);
@@ -228,6 +239,19 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
                                  const PtoInverseMapping &mapping,
                                  const Map<Var, PrimExpr> &bind_env,
                                  arith::Analyzer *scope);
+
+void CheckPtoIndexedDType(DataType dtype);
+
+/*! Prove that every continuous UB store starts at a 32-byte boundary.
+ *
+ * Layout candidates must fit one version slot. Instruction selection checks
+ * the start alignment and leaves crossing descriptors to version layout.
+ */
+const char *PtoContinuousStoreAlignmentError(
+    const MemoryAccess &access, const PtoInverseMapping &mapping,
+    const Map<Var, PrimExpr> &bind_env, const std::vector<Buffer> &allocations,
+    const Map<Var, int> &buffer_versions, arith::Analyzer *analyzer,
+    bool check_slot_span);
 
 /*! The existing allocation described by an indexed access. Resolving an owner
  * does not allocate, copy or initialize storage. */
