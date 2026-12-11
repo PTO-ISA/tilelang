@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 import tilelang
+from tilelang import tvm
 from tilelang.ascend import language as T
 from tilelang.ascend.target import normalize_pto_target
 from tilelang.contrib.pto_toolchain import compile_ptodsl_to_pto, parse_pto_kernel_names
@@ -174,3 +175,33 @@ def test_scatter_uses_inner_serial_loop_bounds(dtype):
     with target:
         source = lower(kernel, target=target).kernel_source
     assert "pto.vmi.vscatter(" in source
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("stride", [16, 17])
+def test_conditional_versioned_store_uses_inner_serial_loop_bounds(stride):
+    @T.prim_func
+    def kernel(A: T.Tensor((128,), "float16"), C: T.Tensor((2, 257), "float16")):
+        with T.Kernel(1):
+            x = T.alloc_shared((128,), "float16")
+            y = T.alloc_shared((2, 257), "float16")
+            T.annotate_manual_multi_buffer(y)
+            T.copy(A, x)
+            T.copy(C[0, :], y[0, :])
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    for t in T.serial(3):
+                        if i < 16:
+                            y[0, stride * t + i] = x[i]
+            T.copy(y[0, :], C[0, :])
+
+    target = normalize_pto_target("pto")
+    with target:
+        if stride == 17:
+            with pytest.raises(tvm.error.TVMError, match="continuous access requires scatter.*conditional gather/scatter is not yet supported"):
+                lower(kernel, target=target)
+            return
+        source = lower(kernel, target=target).kernel_source
+    assert "pto.vmi.vsel(" in source
+    assert "pto.vmi.vstore(" in source
+    assert "pto.vmi.vscatter(" not in source

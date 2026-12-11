@@ -472,6 +472,8 @@ private:
       }
       Map<Var, PrimExpr> saved_env = bind_env_;
       serial_defs_.insert(op->loop_var);
+      pto_analysis::ScopedPtoLoopBounds loop_bounds(parent_->analyzer_,
+                                                    GetRef<For>(op));
       VisitStmt(op->body);
       serial_defs_.erase(op->loop_var);
       bind_env_ = std::move(saved_env);
