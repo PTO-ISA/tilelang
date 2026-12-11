@@ -144,6 +144,8 @@ private:
         name = "vmul";
       } else if (node.as<DivNode>()) {
         name = "vdiv";
+      } else if (node.as<ModNode>()) {
+        name = "vtruncmod";
       } else if (node.as<FloorDivNode>()) {
         name = "vfloordiv";
       } else if (node.as<FloorModNode>()) {
