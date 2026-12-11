@@ -1876,6 +1876,8 @@ private:
       Map<Var, PrimExpr> saved_env = bind_env_;
       Map<Var, Var> saved_map = value_map_;
       available_floor_groups_.clear();
+      pto_analysis::ScopedPtoLoopBounds loop_bounds(analyzer_,
+                                                    GetRef<For>(loop));
       ConvertBody(loop->body, &inner);
       available_floor_groups_.clear();
       bind_env_ = std::move(saved_env);

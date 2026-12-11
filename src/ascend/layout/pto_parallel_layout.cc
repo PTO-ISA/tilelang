@@ -13,6 +13,7 @@
 #include <tvm/tirx/stmt_functor.h>
 
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -57,8 +58,9 @@ public:
 // domain includes the padded tail lanes.
 class PtoAccessCollector : public tirx::StmtExprVisitor {
 public:
-  PtoAccessCollector(const pto::ParallelStorageQuery &storage, const For &root)
-      : storage_(storage), root_(root) {}
+  PtoAccessCollector(const pto::ParallelStorageQuery &storage, const For &root,
+                     arith::Analyzer *analyzer)
+      : scope_(analyzer->Clone()), storage_(storage), root_(root) {}
   bool IsMemory(const Buffer &b, const Array<PrimExpr> &indices) {
     if (b.scope() == "local.reducer")
       return false;
@@ -79,6 +81,7 @@ public:
     /*! The definition environment at this access's program point
      * (binds in scope, mirrors the consumers' lexical rules). */
     Map<Var, PrimExpr> bind_env;
+    std::shared_ptr<arith::Analyzer> scope;
   };
   struct ValueOperation {
     PrimExpr expr;
@@ -96,14 +99,26 @@ public:
   Array<PrimExpr> serial_bounds;
 
   void VisitStmt_(const ForNode *op) final {
-    if (op->kind == ForKind::kSerial) {
-      serial_bounds.push_back(op->min);
-      serial_bounds.push_back(op->extent);
-      if (op->step)
-        serial_bounds.push_back(op->step.value());
-    }
     auto saved = bind_env_;
-    StmtExprVisitor::VisitStmt_(op);
+    if (op->kind == ForKind::kSerial) {
+      auto visit_bound = [&](const PrimExpr &bound) {
+        serial_bounds.push_back(bound);
+        VisitExpr(bound);
+      };
+      visit_bound(op->min);
+      visit_bound(op->extent);
+      if (op->step)
+        visit_bound(op->step.value());
+      // All candidates revisit these accesses after collection. Keep one
+      // bounds snapshot per loop body, shared by its accesses.
+      auto outer = scope_;
+      scope_ = outer->Clone();
+      scope_->Bind(op->loop_var, Range::FromMinExtent(op->min, op->extent));
+      VisitStmt(op->body);
+      scope_ = std::move(outer);
+    } else {
+      StmtExprVisitor::VisitStmt_(op);
+    }
     bind_env_ = std::move(saved);
   }
 
@@ -131,7 +146,8 @@ public:
   void VisitStmt_(const BufferStoreNode *op) final {
     if (IsMemory(op->buffer, op->indices)) {
       accesses.push_back({op->buffer, op->indices, /*is_write=*/true,
-                          conditional_ || op->predicate.defined(), bind_env_});
+                          conditional_ || op->predicate.defined(), bind_env_,
+                          scope_});
       VisitAddressMetadata(op->buffer, op->indices);
     }
     CollectValueOperations_(op->value);
@@ -140,7 +156,8 @@ public:
   void VisitExpr_(const BufferLoadNode *op) final {
     if (IsMemory(op->buffer, op->indices)) {
       accesses.push_back({op->buffer, op->indices, /*is_write=*/false,
-                          conditional_ || op->predicate.defined(), bind_env_});
+                          conditional_ || op->predicate.defined(), bind_env_,
+                          scope_});
       VisitAddressMetadata(op->buffer, op->indices);
     }
     tirx::StmtExprVisitor::VisitExpr_(op);
@@ -223,6 +240,7 @@ private:
   }
 
   bool conditional_ = false;
+  std::shared_ptr<arith::Analyzer> scope_;
   Map<Var, PrimExpr> bind_env_;
   const pto::ParallelStorageQuery &storage_;
   For root_;
@@ -371,7 +389,7 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
                                 arith::Analyzer *analyzer,
                                 const pto::ParallelStorageQuery &storage,
                                 const ReducerLayoutValues &values) {
-  PtoAccessCollector collector(storage, root);
+  PtoAccessCollector collector(storage, root, analyzer);
   collector(root->body);
 
   Array<Var> external_vars;
@@ -502,7 +520,7 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
       try {
         MemoryAccess analysis = AnalyzeBufferAccess(
             access.buffer, access.indices, access.is_write, selected_var,
-            mapping, access.bind_env, analyzer);
+            mapping, access.bind_env, access.scope.get());
         if (access.buffer->dtype.is_float4_e2m1fn() &&
             analysis.pattern == AccessPattern::kContinuous) {
           CheckPtoFp4Access(analysis, mapping, active_allocations, analyzer,

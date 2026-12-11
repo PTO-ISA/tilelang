@@ -284,16 +284,17 @@ def test_grouped_reducer(groups, lanes, op, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "flat,lanes,groups,width,rows,pitch",
+    "layout,lanes,groups,width,rows,pitch",
     [
-        (True, 128, 16, 32, 1, 16),
-        (False, 128, 16, 32, 1, 16),
-        (False, 64, 16, 32, 1, 16),
-        (True, 128, 16, 16, 1, 16),
-        (False, 128, 224, 32, 2, 256),
+        ("flat", 128, 16, 32, 1, 16),
+        ("2d", 128, 16, 32, 1, 16),
+        ("2d", 64, 16, 32, 1, 16),
+        ("flat", 128, 16, 16, 1, 16),
+        ("2d", 128, 224, 32, 2, 256),
+        ("2d_inner_serial", 128, 8, 32, 2, 8),
     ],
 )
-def test_grouped_coefficient_read(flat, lanes, groups, width, rows, pitch):
+def test_grouped_coefficient_read(layout, lanes, groups, width, rows, pitch):
     from tilelang.ascend import language as T
 
     channels = groups * width
@@ -309,15 +310,21 @@ def test_grouped_coefficient_read(flat, lanes, groups, width, rows, pitch):
             T.copy(A, x)
             T.copy(C, coeff)
             with T.SimdVF(lanes=lanes):
-                for row in T.serial(T.uint16(rows)):
-                    if flat:
-                        for i in T.Parallel(channels):
-                            pos = row * channels + i
-                            dst[pos] = x[pos] * coeff[row * pitch + i // width]
-                    else:
-                        for g, j in T.Parallel(groups, width):
+                if layout == "2d_inner_serial":
+                    for g, j in T.Parallel(groups, width):
+                        for row in T.serial(rows):
                             pos = row * channels + g * width + j
                             dst[pos] = x[pos] * coeff[row * pitch + g]
+                else:
+                    for row in T.serial(T.uint16(rows)):
+                        if layout == "flat":
+                            for i in T.Parallel(channels):
+                                pos = row * channels + i
+                                dst[pos] = x[pos] * coeff[row * pitch + i // width]
+                        else:
+                            for g, j in T.Parallel(groups, width):
+                                pos = row * channels + g * width + j
+                                dst[pos] = x[pos] * coeff[row * pitch + g]
             T.copy(dst, Out)
 
     kernel = tilelang.compile(main, target="pto")
