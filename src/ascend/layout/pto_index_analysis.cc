@@ -273,14 +273,15 @@ public:
       return AccessPattern::kLaneUniform;
     const Buffer &buffer = access->buffer;
     if (!access->is_write && mapping_.tail_lanes == 0 &&
-        buffer->dtype == DataType::Float(32) &&
-        IsOrdinaryUbScope(buffer.scope())) {
+        IsOrdinaryUbScope(buffer.scope()) &&
+        IsSupportedBroadcastDType(buffer->dtype)) {
       // Slot loads are unmasked. Prove that every participating logical index
       // is in the view and that the physical offset covers consecutive slots.
-      for (int batch : {2, 4, 8}) {
+      // Each broadcast coefficient fills at least one 32-byte block.
+      const int64_t max_slots = mapping_.lanes * buffer->dtype.bits() / 256;
+      for (int batch = 2; batch <= max_slots; batch *= 2) {
         const int64_t width = mapping_.lanes / batch;
-        if (width <= 1 || mapping_.lanes % batch != 0 ||
-            !analyzer_.CanProveEqual(
+        if (!analyzer_.CanProveEqual(
                 value, start + floordiv(mapping_.lane_var, Integer(width))))
           continue;
         // Only the slot bounds need facts from the enclosing scalar loops.

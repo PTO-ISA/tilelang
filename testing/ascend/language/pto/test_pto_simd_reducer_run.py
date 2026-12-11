@@ -6,6 +6,7 @@ import tilelang
 from testing.ascend.language.pto.test_pto_simd_reducer import (
     _assert_multi_output_stages,
     _watch_stages,
+    grouped_coefficient_kernel,
     integer_reducer_kernel,
     reducer_2d_consumer,
     reducer_after_serial,
@@ -283,6 +284,15 @@ def test_grouped_reducer(groups, lanes, op, monkeypatch):
     torch.testing.assert_close(out.cpu(), 2 * expected, rtol=0, atol=0)
 
 
+def _assert_grouped_coefficient_read(source, lanes, batch):
+    if batch in (16, 32):
+        assert any("tl.vmi_load_group_slots(" in line and f"slots={batch})" in line for line in source.splitlines())
+    else:
+        assert any("pto.vmi.vload(" in line and f"group={batch}, size={batch}, stride=1" in line for line in source.splitlines())
+    assert any("pto.vmi.vbrc(" in line and f"group={batch}, size={lanes})" in line for line in source.splitlines())
+    assert "pto.vmi.vgather(" not in source
+
+
 @pytest.mark.parametrize(
     "layout,lanes,groups,width,rows,pitch",
     [
@@ -328,16 +338,39 @@ def test_grouped_coefficient_read(layout, lanes, groups, width, rows, pitch):
             T.copy(dst, Out)
 
     kernel = tilelang.compile(main, target="pto")
-    source = kernel.get_kernel_source()
-    assert any("pto.vmi.vload(" in line and f"group={batch}" in line and "stride=1" in line for line in source.splitlines())
-    assert any("pto.vmi.vbrc(" in line and f"group={batch}" in line for line in source.splitlines())
-    assert "pto.vmi.vgather" not in source
+    _assert_grouped_coefficient_read(kernel.get_kernel_source(), lanes, batch)
     x = torch.arange(size, dtype=torch.float32) - 2
     coeff = torch.arange(rows * pitch, dtype=torch.float32) - 7
     out = torch.empty_like(x).npu()
     kernel(x.npu(), coeff.npu(), out)
     active = coeff.view(rows, pitch)[:, :groups].reshape(-1)
     torch.testing.assert_close(out.cpu(), x * active.repeat_interleave(width), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "dtype,lanes,batch,out_dtype",
+    [
+        ("int8", 64, 2, "int8"),
+        ("uint8", 256, 8, "uint8"),
+        ("float16", 128, 8, "float16"),
+        ("bfloat16", 256, 16, "bfloat16"),
+        ("int16", 64, 4, "int16"),
+        ("uint16", 256, 8, "uint8"),
+        ("float32", 128, 16, "float32"),
+        ("int32", 256, 32, "int32"),
+        ("uint32", 256, 32, "uint32"),
+    ],
+)
+def test_typed_grouped_coefficient_read(dtype, lanes, batch, out_dtype):
+    kernel = tilelang.compile(grouped_coefficient_kernel(dtype, lanes, batch, out_dtype), target="pto")
+    _assert_grouped_coefficient_read(kernel.get_kernel_source(), lanes, batch)
+
+    values = torch.arange(4 * batch).reshape(2, 2 * batch)
+    values = (values + 128 if dtype.startswith("uint") else values - 33).to(getattr(torch, dtype))
+    expected = values.to(getattr(torch, out_dtype)).repeat_interleave(lanes // batch, dim=1)
+    out = torch.empty_like(expected).npu()
+    kernel(values.npu(), out)
+    assert torch.equal(out.cpu(), expected)
 
 
 @pytest.mark.parametrize("flat,per_token_seed", [(False, False), (True, False), (False, True)], ids=["2d", "1d", "2d-token-seed"])

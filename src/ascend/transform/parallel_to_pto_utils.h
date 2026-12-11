@@ -93,7 +93,8 @@ enum class AccessPattern {
   kContinuous,
   /*! Address independent of lane at the current program point. */
   kLaneUniform,
-  /*! Load consecutive FP32 slots and broadcast each to a group of lanes. */
+  /*! Load consecutive coefficient slots and broadcast each to a group of lanes.
+   */
   kGroupedRead,
   /*! Per-lane element offsets lowered by gather/scatter. */
   kIndexed,
@@ -358,6 +359,7 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(
  * two dtypes listed in IsSupportedFloat8 take part in the FP8 conversion
  * matrix. */
 bool IsSupportedElementDType(DataType dtype);
+bool IsSupportedBroadcastDType(DataType dtype);
 void CheckBroadcastDType(DataType dtype, const std::string &context);
 
 /*! Element dtypes that can be loaded/stored as contiguous vectors in UB,

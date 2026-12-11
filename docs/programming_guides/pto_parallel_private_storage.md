@@ -146,13 +146,29 @@ alignment can be proven for every iteration. The destination follows the
 usual UB initialization rules. Previously initialized elements can be read
 before finalize overwrites the slice.
 
-Grouped FP32 reduction and broadcast support 2, 4 or 8 complete groups
-per vector. For a coefficient table with padded rows, an enclosing serial
-loop can select the row while the inner Parallel reads and broadcasts the
-contiguous group coefficients. After
-`T.finalize_reducer(acc, dst_ub)`, a subsequent `T.Parallel` can load
-`dst_ub[g]` using its own layout. A single-output reducer can also publish
-to a local buffer.
+Grouped FP32 reduction supports 2, 4 or 8 complete groups per vector.
+After `T.finalize_reducer(acc, dst_ub)`, a subsequent `T.Parallel` can
+read `dst_ub[g]` using its own layout. A single-output reducer can also
+publish to a local buffer.
+
+A Parallel that reads `coeff[base + lane // S]` from UB can load `B`
+consecutive coefficients and broadcast each to `S = L / B` adjacent lanes,
+where `L` is the logical vector width. For example, at 256 lanes,
+`uint16` coefficients indexed by `row * pitch + chunk * 8 + lane // 32`
+use an eight-element load and an eight-group broadcast. The row and chunk
+may come from enclosing serial loops.
+
+| UB coefficient type | B at L=64 | B at L=128 | B at L=256 |
+| --- | --- | --- | --- |
+| int8, uint8 | 2 | 2, 4 | 2, 4, 8 |
+| FP16, BF16, int16, uint16 | 2, 4 | 2, 4, 8 | 2, 4, 8, 16 |
+| FP32, int32, uint32 | 2, 4, 8 | 2, 4, 8, 16 | 2, 4, 8, 16, 32 |
+
+Each broadcast group covers at least 32 bytes of the output vector. The
+unmasked coefficient load requires a full chunk, consecutive slots within
+the UB view and allocation, and no intervening version padding. Incomplete
+chunks and irregular indices follow the usual indexed-access rules. Native
+FP8 E4M3FN and E5M2 coefficients are rejected by the indexed payload check.
 
 ## Validation
 

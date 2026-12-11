@@ -3,6 +3,17 @@ from __future__ import annotations
 from ptodsl import pto
 
 
+def vmi_load_group_slots(source, offset, *, slots):
+    """Build a contiguous VMI coefficient load with a compact 16- or 32-slot result."""
+    from ptodsl._surface_values import _coerce_index_value, unwrap_surface_value, wrap_surface_value
+    from ptoas.mlir.dialects import pto as mlir_pto
+
+    ptr = unwrap_surface_value(source)
+    result_type = mlir_pto.VMIVRegType.get(slots, mlir_pto.PtrType(ptr.type).element_type)
+    value = mlir_pto.vmi_vload(result_type, ptr, _coerce_index_value(offset), stride=_coerce_index_value(1), group=slots)
+    return wrap_surface_value(value)
+
+
 def vmi_integer_floor(lhs, rhs, mask, *, lanes, bits, signed, remainder):
     """Emit exact integer floor division or modulo on logical VMI registers."""
     quotient, rest = _vmi_integer_floor(

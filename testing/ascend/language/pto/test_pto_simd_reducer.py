@@ -782,6 +782,44 @@ def row_reducer(groups, width, lanes=128, op="sum", seed=7):
     return main
 
 
+def grouped_coefficient_kernel(dtype, lanes, batch, out_dtype=None, tail=0):
+    out_dtype = out_dtype or dtype
+    width = lanes // batch
+
+    @T.prim_func
+    def main(C: T.Tensor((2, 2 * batch), dtype), Out: T.Tensor((2, 2 * lanes), out_dtype)):
+        with T.Kernel(1):
+            coeff = T.alloc_shared((2, 2 * batch), dtype)
+            dst = T.alloc_shared((2, 2 * lanes), out_dtype)
+            T.copy(C, coeff)
+            if tail:
+                T.copy(Out, dst)
+            with T.SimdVF(lanes=lanes):
+                for row in T.serial(2):
+                    for chunk in T.serial(2):
+                        for lane in T.Parallel(lanes - tail):
+                            dst[row, chunk * lanes + lane] = T.Cast(out_dtype, coeff[row, chunk * batch + lane // width])
+            T.copy(dst, Out)
+
+    return main
+
+
+@pytest.mark.parametrize(
+    "dtype,lanes,batch,tail",
+    [("uint8", 256, 16, 0), ("float16", 128, 16, 0), ("int32", 64, 16, 0), ("uint16", 256, 8, 1)],
+)
+def test_grouped_coefficient_falls_back(dtype, lanes, batch, tail):
+    source = _lower(grouped_coefficient_kernel(dtype, lanes, batch, tail=tail)).kernel_source
+    assert "pto.vmi.vgather(" in source
+    assert not any("pto.vmi.vbrc(" in line and "group=" in line for line in source.splitlines())
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+def test_grouped_fp8_coefficient_requires_indexed_payload(dtype):
+    with pytest.raises(Exception, match="indexed gather/scatter requires"):
+        _lower(grouped_coefficient_kernel(dtype, 256, 8))
+
+
 def test_grouped_reducer_falls_back_for_unsupported_batch():
     # Sixteen outputs fit one full chunk, but no 16-slot store is available.
     source = _lower(row_reducer(16, 8, op="max")).kernel_source

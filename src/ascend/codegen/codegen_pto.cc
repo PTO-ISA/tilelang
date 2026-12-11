@@ -5680,6 +5680,25 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallNode *op,
     return lhs.first < rhs.first;
   });
 
+  // PTODSL's public vload omits compact 16- and 32-lane result types.
+  // Use the dialect builder only for the contiguous group-slot load.
+  const int lanes = op->dtype.lanes();
+  if (op_name == "tl.vmi.vload" && (lanes == 16 || lanes == 32) &&
+      tl::pto::IsSupportedBroadcastDType(op->dtype.element_of())) {
+    auto has_int = [&](const char *key, int expected) {
+      auto attr = op->annotations.Get(key);
+      const auto *imm = attr ? attr.value().as<IntImmNode>() : nullptr;
+      return imm && imm->value == expected;
+    };
+    if (kwargs.size() == 3 && has_int("size", lanes) &&
+        has_int("group", lanes) && has_int("stride", 1)) {
+      ICHECK_EQ(op->args.size(), 2U);
+      os << "tl.vmi_load_group_slots(" << PrintExpr_(op->args[0]) << ", "
+         << PrintExpr_(op->args[1]) << ", slots=" << lanes << ")";
+      return;
+    }
+  }
+
   if (op_name == "tl.vmi.vcvt" && IsVmiVcvtToFp4(kwargs)) {
     ICHECK_EQ(op->args.size(), 1U)
         << "Packed FP4 vcvt expects exactly one BF16 source vector";

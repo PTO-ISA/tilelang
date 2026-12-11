@@ -2619,14 +2619,16 @@ PtoIndexedAccessPlan PlanPtoIndexedAccess(const MemoryAccess &access,
   throw PtoAnalysisError(std::get<std::string>(result));
 }
 
+bool IsSupportedBroadcastDType(DataType dtype) {
+  return dtype.lanes() == 1 &&
+         (((dtype.is_int() || dtype.is_uint()) &&
+           (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32)) ||
+          dtype == DataType::Float(16) || dtype == DataType::Float(32) ||
+          dtype == DataType::BFloat(16));
+}
+
 void CheckBroadcastDType(DataType dtype, const std::string &context) {
-  bool supported =
-      dtype.lanes() == 1 &&
-      (((dtype.is_int() || dtype.is_uint()) &&
-        (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32)) ||
-       dtype == DataType::Float(16) || dtype == DataType::Float(32) ||
-       dtype == DataType::BFloat(16));
-  ICHECK(supported)
+  ICHECK(IsSupportedBroadcastDType(dtype))
       << "PTO Parallel unsupported scalar-to-vector broadcast dtype " << dtype
       << " for " << context;
 }
