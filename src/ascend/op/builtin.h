@@ -28,6 +28,9 @@ static constexpr const char *kEnableAutoSchedule = "tl.enable_auto_schedule";
  */
 TVM_DLL const Op &conflict_hint();
 
+/*! Scalar division with explicit ulp and ftz annotations in PTO Parallel. */
+TVM_DLL const Op &ascend_fdiv();
+
 /*!
  * \brief Ascend pipeline barrier intrinsic.
  *
