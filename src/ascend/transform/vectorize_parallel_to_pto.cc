@@ -145,21 +145,37 @@ private:
     // are rejected there, and opaque calls are already excluded
     // from addresses.
     static const std::set<std::string> kDiscardable = {
-        "tl.vmi.vload",     "tl.vmi.vgather",
-        "tl.vmi.vbrc",      "tl.vmi.vci",
-        "tl.vmi.vadd",      "tl.vmi.vsub",
-        "tl.vmi.vmul",      "tl.vmi.vdiv",
-        "tl.vmi.vfloordiv", "tl.vmi.vfloormod",
-        "tl.vmi.vabs",      "tl.vmi.vexp",
-        "tl.vmi.vln",       "tl.vmi.vsqrt",
-        "tl.vmi.vcvt",      "tl.vmi.vinterpret_cast",
-        "tl.vmi.vcmp",      "tl.vmi.vcmps",
-        "tl.vmi.vsel",      "tl.vmi.vand",
-        "tl.vmi.vor",       "tl.vmi.vnot",
-        "tl.vmi.vshl",      "tl.vmi.vshr",
-        "tl.vmi.vshls",     "tl.vmi.vshrs",
-        "tl.vmi.vxor",      "tl.access_ptr",
-        "tl.vmi.vmins",     "tl.vmi.vmaxs",
+        "tl.vmi.vload",
+        "tl.vmi.vgather",
+        "tl.vmi.vbrc",
+        "tl.vmi.vci",
+        "tl.vmi.vadd",
+        "tl.vmi.vsub",
+        "tl.vmi.vmul",
+        "tl.vmi.vdiv",
+        "tl.vmi.vfloordiv",
+        "tl.vmi.vfloormod",
+        "tl.vmi.vtruncmod",
+        "tl.vmi.vabs",
+        "tl.vmi.vexp",
+        "tl.vmi.vln",
+        "tl.vmi.vsqrt",
+        "tl.vmi.vcvt",
+        "tl.vmi.vinterpret_cast",
+        "tl.vmi.vcmp",
+        "tl.vmi.vcmps",
+        "tl.vmi.vsel",
+        "tl.vmi.vand",
+        "tl.vmi.vor",
+        "tl.vmi.vnot",
+        "tl.vmi.vshl",
+        "tl.vmi.vshr",
+        "tl.vmi.vshls",
+        "tl.vmi.vshrs",
+        "tl.vmi.vxor",
+        "tl.access_ptr",
+        "tl.vmi.vmins",
+        "tl.vmi.vmaxs",
     };
     bool discardable = true;
     PostOrderVisit(rhs, [&](const ObjectRef &n) {
@@ -1954,10 +1970,9 @@ private:
     if ((expr.as<ModNode>() || expr.as<MinNode>() || expr.as<MaxNode>() ||
          expr.as<SelectNode>()) &&
         pto_analysis::IsPtoIndexDType(expr.dtype())) {
-      // Index coordinates (gather/scatter) only. A value Select/Min/Max from
-      // control-flow legalization is lane-varying or carries non-index
-      // (float/bool) loads, so it must fall through to the value lowering
-      // below instead of the scalar coordinate path.
+      // A gather/scatter coordinate may simplify to a lane-uniform address.
+      // Compute values with non-index loads or VMI operands fall through to
+      // their ordinary lowering below.
       bool coordinate_uniform = false;
       try {
         coordinate_uniform = IsLaneUniformAddressExpr(expr);
@@ -1971,7 +1986,9 @@ private:
             expr, loop_var_.get(), unit_mapping_.index_expr);
         return ConvertScalarExpr(BindChunkToQ(coordinate));
       }
-      // Lane-varying int value choices fall through to the vsel lowering.
+    }
+    if (const auto *mod = expr.as<ModNode>()) {
+      return ConvertBinary(mod->a, mod->b, "vtruncmod", pre);
     }
     if (const auto *call = expr.as<CallNode>()) {
       Call value_call = GetRef<Call>(call);
@@ -2424,8 +2441,12 @@ private:
       if (vmi_name == "vmul") {
         return a * b;
       }
-      if (vmi_name == "vdiv")
+      if (vmi_name == "vdiv") {
         return div(a, b);
+      }
+      if (vmi_name == "vtruncmod") {
+        return truncmod(a, b);
+      }
       ICHECK(false) << "[VectorizeParallelToPTO] internal error: unknown "
                        "binary op "
                     << vmi_name;

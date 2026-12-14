@@ -588,10 +588,8 @@ LaneUse AnalyzeLaneUse(const PrimExpr &expr, LaneUseContext *ctx,
                        std::string *reason);
 
 /*! Metadata-mode lane classification: same Var/Bind/BufferLoad
- * rules as AnalyzeLaneUse, but the *node table* is the metadata table —
- * scalar Mod and StringImm constants propagate their operands' lane use
- * instead of being rejected by the value whitelist. Unknown nodes still
- * produce kUnknown. */
+ * rules as AnalyzeLaneUse, with additional support for StringImm constants
+ * and scalar integer bitwise-not. Unknown nodes still produce kUnknown. */
 LaneUse AnalyzeLaneUseMeta(const PrimExpr &expr, LaneUseContext *ctx,
                            std::string *reason);
 
