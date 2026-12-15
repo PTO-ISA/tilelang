@@ -18,6 +18,9 @@ def fdiv(x, y, *, ulp: int = 0, ftz: bool = True) -> tirx.PrimExpr:
     The result has the input dtype. For float32, select 0 or 1 ULP and
     whether to flush subnormal inputs and results to zero. Float16 requires
     ``ulp=1, ftz=True``. Both options must be compile-time constants.
+    These select PTO vdiv modes. With FTZ enabled, a tiny dividend can
+    cause the 0 ULP correction to flush intermediate residuals to zero,
+    so even a normal quotient can differ from the correctly rounded value.
     Ordinary ``x / y`` keeps the backend's default precision.
     """
     if isinstance(ulp, tirx.IntImm) and ulp.dtype != "bool":
@@ -38,12 +41,14 @@ def fdiv(x, y, *, ulp: int = 0, ftz: bool = True) -> tirx.PrimExpr:
         raise ValueError("T.fdiv on float16 requires ulp=1, ftz=True")
     if not inside_simdvf() or not _ffi_api.InSimdVFParallel():
         raise RuntimeError("T.fdiv requires T.Parallel inside T.SimdVF on the PTO backend")
+    # Simplify compares call arguments but ignores annotations.
     return tirx.call_intrin(
         x.dtype,
         tirx.op.Op.get("tl.ascend_fdiv"),
         x,
         y,
-        annotations={"ulp": tirx.const(ulp, "int32"), "ftz": tirx.const(ftz, "bool")},
+        tirx.const(ulp, "int32"),
+        tirx.const(ftz, "bool"),
     )
 
 

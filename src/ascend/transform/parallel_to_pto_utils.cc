@@ -3340,18 +3340,18 @@ const char *GetPtoUnaryOp(const Call &call) {
 }
 
 StringImm GetPtoFDivPrecision(const Call &call) {
-  if (call->args.size() != 2 ||
-      (call->dtype != DataType::Float(32) &&
+  if (call->args.size() != 4) {
+    throw PtoAnalysisError("T.fdiv expects four arguments (x, y, ulp, ftz)");
+  }
+  if ((call->dtype != DataType::Float(32) &&
        call->dtype != DataType::Float(16)) ||
       call->args[0].dtype() != call->dtype ||
       call->args[1].dtype() != call->dtype) {
     throw PtoAnalysisError(
         "T.fdiv requires matching float16 or float32 operands and result");
   }
-  auto ulp =
-      call->annotations.Get("ulp").value_or(ObjectRef()).as<IntImmNode>();
-  auto ftz =
-      call->annotations.Get("ftz").value_or(ObjectRef()).as<IntImmNode>();
+  const auto *ulp = call->args[2].as<IntImmNode>();
+  const auto *ftz = call->args[3].as<IntImmNode>();
   if (!ulp || ulp->dtype != DataType::Int(32) ||
       (ulp->value != 0 && ulp->value != 1) || !ftz || !ftz->dtype.is_bool()) {
     throw PtoAnalysisError(

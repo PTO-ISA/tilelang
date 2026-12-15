@@ -8,6 +8,7 @@ import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
 from tilelang import tvm
+from tilelang.ascend.language import vmi as V
 from tilelang.ascend.target import normalize_pto_target
 from tilelang.engine.lower import lower
 
@@ -57,6 +58,63 @@ def _uniform(dtype, ulp):
             T.copy(z, out)
 
     return main
+
+
+def _combine(op, ulp=0, ftz=False):
+    @T.prim_func
+    def main(a: T.Tensor((64,), "float32"), b: T.Tensor((64,), "float32"), out: T.Tensor((64,), "float32")):
+        with T.Kernel(1):
+            x = T.alloc_shared((64,), "float32")
+            y = T.alloc_shared((64,), "float32")
+            z = T.alloc_shared((64,), "float32")
+            T.copy(a, x)
+            T.copy(b, y)
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(64):
+                    u = T.bind(x[i])
+                    v = T.bind(y[i])
+                    if op == "select":
+                        z[i] = T.Select(u > 0, T.fdiv(u, v), T.fdiv(u, v, ulp=ulp, ftz=ftz))
+                    elif op == "bound":
+                        q = T.bind(T.fdiv(u, v))
+                        r = T.bind(T.fdiv(u, v, ulp=ulp, ftz=ftz))
+                        z[i] = T.Select(u > 0, q, r)
+                    else:
+                        z[i] = T.fdiv(u, v) - T.fdiv(u, v, ulp=ulp, ftz=ftz)
+            T.copy(z, out)
+
+    return main
+
+
+@T.prim_func
+def _exact_vmi(a: T.Tensor((64,), "float32"), b: T.Tensor((64,), "float32"), out: T.Tensor((64,), "float32")):
+    with T.Kernel(1):
+        x = T.alloc_shared((64,), "float32")
+        y = T.alloc_shared((64,), "float32")
+        z = T.alloc_shared((64,), "float32")
+        T.copy(a, x)
+        T.copy(b, y)
+        with T.SimdVF(lanes=64):
+            mask = V.create_mask(64, size=64)
+            q = V.vdiv(V.vload(x[0], size=64), V.vload(y[0], size=64), mask, precision="exact")
+            V.vstore(q, z[0])
+        T.copy(z, out)
+
+
+@pytest.mark.parametrize("op", ["select", "sub"])
+@pytest.mark.parametrize("ulp,ftz", [(0, False), (1, True)])
+def test_simplify_preserves_distinct_fdiv_modes(op, ulp, ftz):
+    source = _source(_combine(op, ulp, ftz))
+    divisions = re.findall(r'(\w+) = pto\.vmi\.vdiv\([^)]*precision="(\w+)"\)', source)
+    (q, first), (r, second) = divisions
+    assert first == "precision_0ulp_ftz_true"
+    assert second == f"precision_{ulp}ulp_ftz_{str(ftz).lower()}"
+    if op == "select":
+        consumer = rf"pto\.vmi\.vsel\(\w+, {q}, {r}\)"
+    else:
+        consumer = rf"pto\.vmi\.vsub\({q}, {r}, \w+\)"
+    result = re.search(rf"(\w+) = {consumer}", source).group(1)
+    assert f"pto.vmi.vstore({result}," in source
 
 
 def test_fdiv_precision_and_tail_mask():
@@ -121,16 +179,17 @@ def test_fdiv_requires_parallel():
 
 
 @pytest.mark.parametrize(
-    "dtype,annotations,diagnostic",
+    "dtype,options,diagnostic",
     [
-        ("float32", {}, "compile-time ulp"),
-        ("float32", {"ulp": T.int32(0), "ftz": T.int32(1)}, "compile-time ulp"),
-        ("float16", {"ulp": T.int32(1), "ftz": T.bool(True)}, "matching float16 or float32"),
+        ("float32", (), "four arguments"),
+        ("float32", (T.int32(0), T.int32(1)), "compile-time ulp"),
+        ("float32", (T.int32(2), T.bool(True)), "compile-time ulp"),
+        ("float16", (T.int32(1), T.bool(True)), "matching float16 or float32"),
     ],
 )
-def test_fdiv_verifier_rejects_malformed_tir(dtype, annotations, diagnostic):
+def test_fdiv_verifier_rejects_malformed_tir(dtype, options, diagnostic):
     def unchecked(x):
-        return tvm.tirx.call_intrin(dtype, tvm.ir.Op.get("tl.ascend_fdiv"), x, x, annotations=annotations)
+        return tvm.tirx.call_intrin(dtype, tvm.ir.Op.get("tl.ascend_fdiv"), x, x, *options)
 
     @T.prim_func
     def main(a: T.Tensor((64,), "float32"), out: T.Tensor((64,), dtype)):
@@ -145,6 +204,37 @@ def test_fdiv_verifier_rejects_malformed_tir(dtype, annotations, diagnostic):
 
     with pytest.raises(tvm.error.InternalError, match=rf"VerifyParallelToPTO.*T.fdiv.*{diagnostic}"):
         _source(main)
+
+
+@tilelang.testing.requires_ascend
+def test_fdiv_inline_and_bound_select():
+    import torch
+
+    tiny = torch.finfo(torch.float32).tiny
+    x = torch.tensor([-tiny, tiny], dtype=torch.float32).repeat(32).npu()
+    y = torch.full((64,), tiny / 2, dtype=torch.float32).npu()
+    expected = torch.tensor([-2.0, float("inf")], dtype=torch.float32).repeat(32)
+    for op in ("select", "bound"):
+        kernel = tilelang.compile(_combine(op), target="pto")
+        out = torch.empty_like(x)
+        kernel(x, y, out)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_ascend
+def test_fdiv_tiny_dividend_matches_vmi():
+    import torch
+
+    # FTZ can flush correction residuals even when the quotient is normal.
+    # Compare with the same VMI algorithm instead of assuming exact rounding.
+    x = torch.full((128,), torch.finfo(torch.float32).tiny, dtype=torch.float32).npu()
+    y = x.clone()
+    out = torch.zeros((5, 128), dtype=torch.float32).npu()
+    reference = torch.empty_like(x[:64])
+    tilelang.compile(_divisions(), target="pto")(x, y, out)
+    tilelang.compile(_exact_vmi, target="pto")(x[:64], y[:64], reference)
+    assert torch.equal(out[1, :64].cpu().view(torch.int32), reference.cpu().view(torch.int32))
+    assert (out[2, :64].cpu() == 1.0).all()
 
 
 @tilelang.testing.requires_ascend
