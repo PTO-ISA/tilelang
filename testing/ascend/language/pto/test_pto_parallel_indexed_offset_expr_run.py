@@ -28,12 +28,14 @@ def test_nd_to_nz_numerics(access, npu):
 
 @pytest.mark.pto
 @pytest.mark.parametrize(
-    "dtype,divisor,lanes,extent",
-    [(dtype, None, 64, 128) for dtype in ("int8", "int16", "int32", "uint8", "uint16", "uint32")]
-    + [(dtype, None, 256, 512) for dtype in ("uint8", "uint16", "uint32")]
-    + [("int8", None, 256, 480), ("int32", 16, 64, 128), ("int32", 3, 64, 128)],
+    "dtype,divisor,lanes,extent,trunc",
+    [(dtype, None, 64, 128, False) for dtype in ("int8", "int16", "int32", "uint8", "uint16", "uint32")]
+    + [(dtype, None, 256, 512, False) for dtype in ("uint8", "uint16", "uint32")]
+    + [("int8", None, 256, 480, False), ("int32", 16, 64, 128, False), ("int32", 3, 64, 128, False)]
+    + [(dtype, None, 64, 128, True) for dtype in ("int16", "int32", "uint16", "uint32")]
+    + [("int8", None, 256, 480, True), ("uint8", None, 256, 480, True), ("int32", 16, 64, 128, True)],
 )
-def test_floor_divmod_numerics(dtype, divisor, lanes, extent, npu):
+def test_integer_divmod_numerics(dtype, divisor, lanes, extent, trunc, npu):
     torch_dtype = getattr(torch, dtype)
     limits = torch.iinfo(torch_dtype)
     if limits.min < 0:
@@ -49,12 +51,20 @@ def test_floor_divmod_numerics(dtype, divisor, lanes, extent, npu):
     source, rhs = torch.tensor(pairs, dtype=torch.int64).repeat((extent + len(pairs) - 1) // len(pairs), 1)[:extent].T
     if divisor is not None:
         rhs = torch.full_like(rhs, divisor)
-    expected = torch.stack((torch.div(source, rhs, rounding_mode="floor"), torch.remainder(source, rhs))).to(torch_dtype)
+    rounding = "trunc" if trunc else "floor"
+    remainder = torch.fmod(source, rhs) if trunc else torch.remainder(source, rhs)
+    if trunc and limits.bits == 8:
+        # Byte truncmod is supported independently of byte truncdiv.
+        operand_mode = "remainder_only"
+        expected = remainder.unsqueeze(0).to(torch_dtype)
+    else:
+        operand_mode = "repeated"
+        expected = torch.stack((torch.div(source, rhs, rounding_mode=rounding), remainder)).to(torch_dtype)
     output = torch.empty_like(expected)
     args = [source.to(torch_dtype).contiguous(), rhs.to(torch_dtype).contiguous(), output]
     _run(
-        f"simd_parallel_floor_divmod_{dtype}_{divisor}_{lanes}",
-        floor_divmod_kernel(dtype, divisor, lanes, extent=extent),
+        f"simd_parallel_{rounding}_divmod_{dtype}_{divisor}_{lanes}",
+        floor_divmod_kernel(dtype, divisor, lanes, operand_mode=operand_mode, extent=extent, trunc=trunc),
         args,
         expected,
         npu,

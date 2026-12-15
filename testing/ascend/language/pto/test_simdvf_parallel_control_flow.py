@@ -2235,13 +2235,7 @@ def test_region_level_store_predicate_with_undefined_variable_is_rejected():
 
 
 @pytest.mark.pto
-def test_predicate_with_an_unadmitted_node_is_rejected():
-    """A predicate is an expression position: `True | ...` must not launder it.
-
-    The oracle folds `True | (truncmod(P, 2) == 0)` to True, so a truth-check-only
-    admission would drop the whole predicate -- and with it an expression the
-    vectorizer has no lowering for.
-    """
+def test_provably_true_predicate_with_uniform_truncmod_is_accepted():
     func = _k_plain_two_stores()
     param = func.params[0]
     func = _append_region_level_access(
@@ -2252,9 +2246,7 @@ def test_predicate_with_an_unadmitted_node_is_rejected():
             tvm.tirx.EQ(tvm.tirx.truncmod(param, 2), tvm.tirx.IntImm("int32", 0)),
         ),
     )
-    _, error = _lower_capture(func, expect_error=True)
-    assert error is not None, "an unadmitted node in a predicate must be rejected"
-    assert "`Mod`" in str(error), f"unexpected diagnostic: {error}"
+    _lower_capture(func)
 
 
 @pytest.mark.pto

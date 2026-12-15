@@ -521,6 +521,10 @@ def _binary_kernel(n, lanes, dtype, op):
                 for i in T.Parallel(n):
                     if op == "sub":
                         c_ub[i] = a_ub[i] - b_ub[i]
+                    elif op == "truncmod":
+                        c_ub[i] = T.truncmod(a_ub[i], b_ub[0])
+                    elif op == "truncdiv":
+                        c_ub[i] = T.truncdiv(a_ub[i], b_ub[i])
                     else:
                         c_ub[i] = a_ub[i] / b_ub[i]
             T.copy(c_ub, C)
@@ -535,9 +539,18 @@ def test_verify_bf16_div_rejected():
 
 
 @pytest.mark.pto
-def test_verify_uint16_div_rejected():
-    with pytest.raises(Exception, match=r"vdiv on uint16.*operation matrix"):
-        _lower(_binary_kernel(128, 128, "uint16", "div"), target="pto")
+@pytest.mark.parametrize(
+    ("dtype", "op", "vmi_op"),
+    [
+        ("int8", "truncdiv", "vdiv"),
+        ("uint8", "div", "vdiv"),
+        ("int64", "truncdiv", "vdiv"),
+        ("int64", "truncmod", "vtruncmod"),
+    ],
+)
+def test_verify_unsupported_integer_vector_divmod_rejected(dtype, op, vmi_op):
+    with pytest.raises(Exception, match=rf"{vmi_op} on {dtype}.*operation matrix"):
+        _lower(_binary_kernel(64, 64, dtype, op), target="pto")
 
 
 @pytest.mark.pto
@@ -626,3 +639,49 @@ def test_fused_pure_bind_preserves_uniform_saved_load():
     mod, _ = _lower_capture(main, expect_error=True)
     layout = Fragment([8, 32], forward_fn=lambda g, j: ((g * 32 + j) % 128, (g * 32 + j) // 128))
     _run_verify_directly(_rewrite_pto_layout_attr(mod, lambda _: layout))
+
+
+def _parameter_shape_kernel(n, shape):
+    @T.prim_func
+    def kernel(x_handle: T.handle, out: T.Tensor[(1, 64), T.float32]):
+        x = T.match_buffer(x_handle, shape, T.float32)
+        with T.Kernel(1):
+            src = T.alloc_shared((2, 64), T.float32)
+            dst = T.alloc_shared((1, 64), T.float32)
+            T.copy(x[0, 0], src)
+            with T.SimdVF(lanes=64):
+                for j in T.Parallel(64):
+                    dst[0, j] = src[n % 2, j]
+            T.copy(dst, out)
+
+    return kernel
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("axis", [0, 1])
+def test_parallel_ub_index_uses_parameter_shape(axis):
+    n = T.dynamic("n")
+    shape = (n, 64) if axis == 0 else (2, n)
+    mod, _ = _lower_capture(_parameter_shape_kernel(n, shape))
+    # A different Var with the same name has no binding in the signature.
+    gv = mod.get_global_vars()[0]
+    func = mod[gv]
+    dim = next(buf.shape[axis] for buf in func.buffer_map.values() if buf.name == "x")
+    body = tvm.tirx.stmt_functor.substitute(func.body, {dim: tvm.tirx.Var("n", dim.dtype)})
+    unbound = tvm.IRModule({gv: func.with_body(body)})
+    with pytest.raises(tvm.error.InternalError, match="variable `n` is used but never defined"):
+        _run_verify_directly(unbound)
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("scale", [1, 2])
+def test_parallel_ub_index_uses_compound_parameter_shape(scale):
+    n = T.dynamic("n")
+    _lower(_parameter_shape_kernel(n, (scale * (n + 1), 64)), target="pto")
+
+
+@pytest.mark.pto
+def test_compound_parameter_shape_requires_unique_binding():
+    n, m = T.dynamic("n"), T.dynamic("m")
+    with pytest.raises(tvm.error.InternalError, match="unable to solve variables"):
+        _lower(_parameter_shape_kernel(n, (n + m, 64)), target="pto")
