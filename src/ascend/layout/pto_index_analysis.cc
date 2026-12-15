@@ -277,11 +277,12 @@ public:
         IsSupportedBroadcastDType(buffer->dtype)) {
       // Slot loads are unmasked. Prove that every participating logical index
       // is in the view and that the physical offset covers consecutive slots.
-      // Each broadcast coefficient fills at least one 32-byte block.
-      const int64_t max_slots = mapping_.lanes * buffer->dtype.bits() / 256;
-      for (int batch = 2; batch <= max_slots; batch *= 2) {
+      // The compact vload result must be a legal VMI vector. Each slot
+      // broadcasts to at least one 32-byte block of the output.
+      for (int batch : {2, 4, 8}) {
         const int64_t width = mapping_.lanes / batch;
-        if (!analyzer_.CanProveEqual(
+        if (width * buffer->dtype.bits() < 256 ||
+            !analyzer_.CanProveEqual(
                 value, start + floordiv(mapping_.lane_var, Integer(width))))
           continue;
         // Only the slot bounds need facts from the enclosing scalar loops.

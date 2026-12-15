@@ -285,10 +285,7 @@ def test_grouped_reducer(groups, lanes, op, monkeypatch):
 
 
 def _assert_grouped_coefficient_read(source, lanes, batch):
-    if batch in (16, 32):
-        assert any("tl.vmi_load_group_slots(" in line and f"slots={batch})" in line for line in source.splitlines())
-    else:
-        assert any("pto.vmi.vload(" in line and f"group={batch}, size={batch}, stride=1" in line for line in source.splitlines())
+    assert any("pto.vmi.vload(" in line and f"group={batch}, size={batch}, stride=1" in line for line in source.splitlines())
     assert any("pto.vmi.vbrc(" in line and f"group={batch}, size={lanes})" in line for line in source.splitlines())
     assert "pto.vmi.vgather(" not in source
 
@@ -353,17 +350,24 @@ def test_grouped_coefficient_read(layout, lanes, groups, width, rows, pitch):
         ("int8", 64, 2, "int8"),
         ("uint8", 256, 8, "uint8"),
         ("float16", 128, 8, "float16"),
+        ("bfloat16", 256, 8, "bfloat16"),
         ("bfloat16", 256, 16, "bfloat16"),
         ("int16", 64, 4, "int16"),
         ("uint16", 256, 8, "uint8"),
         ("float32", 128, 16, "float32"),
+        ("int32", 256, 8, "int32"),
         ("int32", 256, 32, "int32"),
         ("uint32", 256, 32, "uint32"),
     ],
 )
 def test_typed_grouped_coefficient_read(dtype, lanes, batch, out_dtype):
     kernel = tilelang.compile(grouped_coefficient_kernel(dtype, lanes, batch, out_dtype), target="pto")
-    _assert_grouped_coefficient_read(kernel.get_kernel_source(), lanes, batch)
+    source = kernel.get_kernel_source()
+    if batch in (16, 32):
+        assert "pto.vmi.vgather(" in source
+        assert not any("pto.vmi.vbrc(" in line and "group=" in line for line in source.splitlines())
+    else:
+        _assert_grouped_coefficient_read(source, lanes, batch)
 
     values = torch.arange(4 * batch).reshape(2, 2 * batch)
     values = (values + 128 if dtype.startswith("uint") else values - 33).to(getattr(torch, dtype))

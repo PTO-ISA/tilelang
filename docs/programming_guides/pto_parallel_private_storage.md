@@ -161,13 +161,16 @@ may come from enclosing serial loops.
 | UB coefficient type | B at L=64 | B at L=128 | B at L=256 |
 | --- | --- | --- | --- |
 | int8, uint8 | 2 | 2, 4 | 2, 4, 8 |
-| FP16, BF16, int16, uint16 | 2, 4 | 2, 4, 8 | 2, 4, 8, 16 |
-| FP32, int32, uint32 | 2, 4, 8 | 2, 4, 8, 16 | 2, 4, 8, 16, 32 |
+| FP16, BF16, int16, uint16 | 2, 4 | 2, 4, 8 | 2, 4, 8 |
+| FP32, int32, uint32 | 2, 4, 8 | 2, 4, 8 | 2, 4, 8 |
 
-Each broadcast group covers at least 32 bytes of the output vector. The
-unmasked coefficient load requires a full chunk, consecutive slots within
-the UB view and allocation, and no intervening version padding. Incomplete
-chunks and irregular indices follow the usual indexed-access rules. Native
+The compact load produces a VMI vector of 2, 4 or 8 slots. Each coefficient
+must cover at least 32 bytes of the broadcast result. The unmasked load
+requires a full chunk, consecutive slots within the UB view and allocation,
+and no intervening version padding. Reads of 16 or 32 coefficients per
+vector, incomplete chunks and irregular indices follow the usual indexed
+access rules. For example, a 256-lane read of `coeff[lane // 16]` uses
+`vgather` with the original per-lane offsets when they are legal. Native
 FP8 E4M3FN and E5M2 coefficients are rejected by the indexed payload check.
 
 ## Validation

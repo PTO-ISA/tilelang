@@ -806,7 +806,13 @@ def grouped_coefficient_kernel(dtype, lanes, batch, out_dtype=None, tail=0):
 
 @pytest.mark.parametrize(
     "dtype,lanes,batch,tail",
-    [("uint8", 256, 16, 0), ("float16", 128, 16, 0), ("int32", 64, 16, 0), ("uint16", 256, 8, 1)],
+    [
+        ("uint8", 128, 8, 0),
+        ("float16", 64, 8, 0),
+        ("bfloat16", 256, 16, 0),
+        ("int32", 256, 32, 0),
+        ("uint16", 256, 8, 1),
+    ],
 )
 def test_grouped_coefficient_falls_back(dtype, lanes, batch, tail):
     source = _lower(grouped_coefficient_kernel(dtype, lanes, batch, tail=tail)).kernel_source
