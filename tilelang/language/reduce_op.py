@@ -448,7 +448,10 @@ def finalize_reducer(
     v2 form (``dst`` given): complete the cross-participant communication the
     chosen physical plan requires, combine the optional ``T.reducer_init``
     starting value exactly once per logical output, and write the logical
-    result into the independent destination fragment ``dst``. After this
+    result into the independent destination ``dst``. CUDA and Ascend SIMT use
+    a destination fragment. PTO SIMD supports a local single-output result or
+    a contiguous one-dimensional UB region. Multi-output PTO SIMD results
+    require UB storage with the reducer's dtype and output count. After this
     call the reducer handle is dead; read results from ``dst``.
 
     Legacy v1 form (``dst`` omitted): in-place finalize of a legacy

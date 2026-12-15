@@ -1055,30 +1055,55 @@ def test_marked_register_array_cannot_be_used_as_an_address():
 
 
 @pytest.mark.pto
-def test_marked_register_array_requires_constant_indices():
+def test_marked_register_array_rejects_one_lane_vmi_index():
     regs = _marked_array_buffer()
-    index = tirx.Var("i", "int32")
-    store_body = tirx.SeqStmt(
-        [
-            _marked_array_allocation(regs),
-            tirx.BufferStore(regs, _vmi_producer("int32x64"), [index]),
-        ]
-    )
-    _expect_error(
-        "PTO VMI local register buffer `regs` requires a compile-time constant index",
-        lambda: _raw_source(store_body),
-    )
+    index = _vmi_producer("int32")
+    body = tirx.SeqStmt([_marked_array_allocation(regs), tirx.BufferStore(regs, _vmi_producer("int32x64"), [index])])
+    _expect_error("PTO VMI register array index expects a scalar; got VMI data", lambda: _raw_source(body))
 
-    load_body = tirx.SeqStmt(
-        [
-            _marked_array_allocation(regs),
-            tirx.Evaluate(_vbrc(tirx.BufferLoad(regs, [index]), group=64)),
-        ]
-    )
-    _expect_error(
-        "PTO VMI local register buffer `regs` requires a compile-time constant index",
-        lambda: _raw_source(load_body),
-    )
+
+@pytest.mark.pto
+@pytest.mark.parametrize("use_bind", [False, True])
+def test_marked_register_array_rejects_runtime_parameter_index(use_bind):
+    regs = _marked_array_buffer()
+    param = tirx.Var("slot_id", "int32")
+    index = tirx.Var("slot_alias", "int32") if use_bind else param
+    body = [_marked_array_allocation(regs)]
+    if use_bind:
+        body.append(tirx.Bind(index, param))
+    body.append(tirx.BufferStore(regs, _vmi_producer("int32x64"), [index]))
+    _expect_error("register array index must fold to a constant", lambda: _raw_source(tirx.SeqStmt(body), [param]))
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("control", [T.loop_break, tirx.break_loop, tirx.continue_loop])
+def test_marked_register_array_rejects_index_from_loop_with_runtime_control(control):
+    regs = _marked_array_buffer()
+    q = tirx.Var("q", "int32")
+    stop = tirx.Var("stop", "int32")
+    store = tirx.BufferStore(regs, _vmi_producer("int32x64"), [q])
+    exit_loop = tirx.IfThenElse(q == stop, tirx.Evaluate(control()), None)
+    loop = tirx.For(q, 0, 2, tirx.ForKind.SERIAL, tirx.SeqStmt([store, exit_loop]))
+    body = tirx.SeqStmt([_marked_array_allocation(regs), loop])
+    _expect_error("register array index must fold to a constant", lambda: _raw_source(body, [stop]))
+
+
+@pytest.mark.pto
+def test_marked_register_array_accepts_shared_indices_and_let():
+    regs = _marked_array_buffer()
+    q = tirx.Var("q", "int32")
+    j = tirx.Var("j", "int32")
+    stmts = []
+    prev, curr = q, 1 - q
+    for n in range(36):
+        nxt = tirx.Var(f"index_{n}", "int32")
+        stmts.append(tirx.Bind(nxt, tirx.bitwise_xor(curr, prev)))
+        prev, curr = curr, nxt
+    index = tirx.Let(j, curr, tirx.bitwise_xor(j, 1))
+    stmts.append(tirx.BufferStore(regs, _vmi_producer("int32x64"), [index]))
+    loop = tirx.For(q, 0, 2, tirx.ForKind.SERIAL, tirx.SeqStmt(stmts))
+    source = _raw_source(tirx.SeqStmt([_marked_array_allocation(regs), loop]))
+    assert "regs[(lambda j:" in source and "^ 1" in source
 
 
 @pytest.mark.pto

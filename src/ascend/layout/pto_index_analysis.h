@@ -60,16 +60,17 @@ bool IsOrdinaryUbScope(const std::string &scope);
  * used to compute an address may also be a 64-bit integer. */
 bool IsPtoIndexDType(DataType dtype);
 
+struct PtoInverseMapping;
+
 /*! Pure scalar address arithmetic independent of the parallel unit's values.
  * Preserve these coordinates as scalar expressions, including
  * compiler-generated buffer-version coordinates, instead of converting them to
  * vector values. */
 bool IsPtoScalarCoordinate(const PrimExpr &expr, const Var &vector_var,
                            const ffi::Map<Var, PrimExpr> &bind_env,
-                           const Var &lane_var = Var());
+                           const PtoInverseMapping &mapping);
 
 struct MemoryAccess;
-struct PtoInverseMapping;
 
 /*! Prove an integer coordinate is uniform within the canonical lane/chunk
  * domain. Loaded Bind definitions retain the same SSA symbols as address
@@ -101,7 +102,8 @@ MemoryAccess AnalyzePtoAddress(const tirx::Buffer &buffer,
                                const ffi::Array<PrimExpr> &indices,
                                bool is_write, const Var &vector_var,
                                const PtoInverseMapping &mapping,
-                               const Map<Var, PrimExpr> &bind_env);
+                               const Map<Var, PrimExpr> &bind_env,
+                               arith::Analyzer *scope);
 
 /*! Compute the padded fragment-input extent P = ceil(E / lanes) * lanes with
  * the shared overflow guard. The final execution space is int32-bounded

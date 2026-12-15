@@ -73,6 +73,28 @@ def fp4_unsupported_kernel(kind):
 
 
 @pytest.mark.pto
+def test_fp4_fused_chunk_starts():
+    @T.prim_func
+    def main(A: T.Tensor((384,), FP4), C: T.Tensor((384,), FP4)):
+        with T.Kernel(1):
+            x = T.alloc_shared((384,), FP4)
+            y = T.alloc_shared((384,), FP4)
+            T.copy(A, x)
+            with T.SimdVF(lanes=128):
+                for g, j in T.Parallel(128, 3):
+                    y[3 * g + j] = x[3 * g + j]
+            T.copy(y, C)
+
+    _, captured = lower_case("fp4_fused_chunk_starts", main)
+    vectorized = captured["VectorizeParallelToPTO_after"]
+    for op, pointer in (("vload", 0), ("vstore", 1)):
+        (call,) = calls(vectorized, f"tl.vmi.{op}")
+        index = call.args[pointer].args[0].indices[0]
+        (chunk,) = tvm.tirx.analysis.undefined_vars(index)
+        assert tvm.arith.Analyzer().can_prove_equal(index, chunk * 128)
+
+
+@pytest.mark.pto
 @pytest.mark.parametrize("dst_dtype", [FP4, "bfloat16"])
 def test_fp4_parallel_resolves_bind_load_alias(dst_dtype):
     @T.prim_func

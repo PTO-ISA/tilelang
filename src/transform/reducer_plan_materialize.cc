@@ -69,6 +69,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../ascend/op/pto_finalize_reducer.h"
 #include "../config.h"
 #include "../layout/layout.h"
 #include "../layout/utils.h"
@@ -712,12 +713,15 @@ public:
         ICHECK(layout.has_value()) << "PTO reducer missing PartialFragment";
         auto partial = layout.value().as<PartialFragment>();
         ICHECK(partial.has_value()) << "PTO reducer requires PartialFragment";
-        ICHECK(epoch.buffer->shape.size() == 1 &&
-               is_one(epoch.buffer->shape[0]))
-            << "PTO reducer requires shape (1,)";
+        ICHECK_EQ(epoch.buffer->shape.size(), 1);
+        const bool single = is_one(epoch.buffer->shape[0]);
         const auto &indices = epoch.updates.front().indices;
-        ICHECK(indices.size() == 1 && is_zero(indices[0]))
-            << "PTO reducer requires a single update at index zero";
+        ICHECK(indices.size() == 1 && (!single || is_zero(indices[0])))
+            << "PTO scalar reducer requires a single update at index zero";
+        if (!single)
+          ICHECK(epoch.dst.defined() && (epoch.dst.scope() == "shared" ||
+                                         epoch.dst.scope() == "shared.dyn"))
+              << "PTO multi-output reducer requires a UB destination";
         ICHECK(epoch.op == ReducerV2OpType::kSum ||
                epoch.op == ReducerV2OpType::kMax ||
                epoch.op == ReducerV2OpType::kMin)
@@ -726,19 +730,25 @@ public:
             << "Unsupported PTO reducer accumulator dtype "
             << epoch.buffer->dtype;
         auto steps = partial.value()->CombineSteps();
-        ICHECK(steps.size() == 1 && steps[0].first == epoch.thread_extent &&
-               steps[0].second == 1)
-            << "PTO reducer requires one full-VL reduction plan";
+        // The PTO verifier checks the collective supported by the selected
+        // multi-output layout. Pass its combine steps through to finalize.
+        if (single) {
+          ICHECK(steps.size() == 1 && steps[0].first == epoch.thread_extent &&
+                 steps[0].second == 1)
+              << "PTO scalar reducer requires one full-VL reduction plan";
+        }
         PtoReducerPlan plan;
         plan.old_buffer = epoch.buffer;
         plan.accumulator = decl_buffer(epoch.buffer->shape, epoch.buffer->dtype,
                                        epoch.buffer->name + "_acc", "local");
         if (epoch.seed.defined())
-          plan.seed_buffer =
-              decl_buffer(epoch.buffer->shape, epoch.buffer->dtype,
-                          epoch.buffer->name + "_seed", "local");
+          plan.seed_buffer = decl_buffer({Integer(1)}, epoch.buffer->dtype,
+                                         epoch.buffer->name + "_seed", "local");
         plan.op = epoch.op;
         plan.steps = steps;
+        plan.contribution_layout = partial.value();
+        plan.result_layout =
+            PlanPtoReducerLayout(partial.value(), epoch.thread_extent).results;
         rewriter.pto_plans_.emplace(var, std::move(plan));
         continue;
       }
@@ -890,6 +900,8 @@ private:
     Buffer seed_buffer;
     ReducerV2OpType op;
     std::vector<std::pair<int, int>> steps;
+    PartialFragment contribution_layout;
+    Layout result_layout;
   };
 
   struct Plan {
@@ -1041,9 +1053,14 @@ private:
         if (plan.seed_buffer.defined())
           stmts.push_back(BufferStore(plan.seed_buffer,
                                       VisitExpr(call->args[1]), {Integer(0)}));
-        stmts.push_back(BufferStore(
-            plan.accumulator,
-            ReducerV2Identity(plan.op, plan.accumulator->dtype), {Integer(0)}));
+        PrimExpr identity = ReducerV2Identity(plan.op, plan.accumulator->dtype);
+        if (is_one(plan.accumulator->shape[0]))
+          stmts.push_back(
+              BufferStore(plan.accumulator, identity, {Integer(0)}));
+        else
+          stmts.push_back(
+              Evaluate(Call(DataType::Handle(), Fill::Get(),
+                            {MakeFullRegion(plan.accumulator, 2), identity})));
         return SeqStmt::Flatten(stmts);
       }
       return MaterializeInit(call);
@@ -1077,7 +1094,9 @@ private:
         }
         return Evaluate(Call(DataType::Handle(),
                              Op::Get("tl.tileop.pto_finalize_reducer"), args,
-                             {{"plan_steps", steps}}));
+                             {{"plan_steps", steps},
+                              {"contribution_layout", plan.contribution_layout},
+                              {"result_layout", plan.result_layout}}));
       }
       return MaterializeFinalize(call);
     }

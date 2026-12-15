@@ -510,3 +510,48 @@ def test_vmi_register_array_multidim_update_device(npu):
         return [values], _uint32_values(expected)
 
     _run_trials(kernel, make_case, npu, trials=4)
+
+
+@pytest.mark.pto
+def test_vmi_register_array_cross_loop_snapshots(npu):
+    @T.prim_func
+    def main(A: T.Tensor((256,), "int32"), Y: T.Tensor((512,), "int32")):
+        with T.Kernel(1):
+            work = T.alloc_shared((256,), "int32")
+            out = T.alloc_shared((512,), "int32")
+            T.copy(A, work)
+            for token in T.serial(2):
+                with T.SimdVF():
+                    # Only the two active slots are used. Allocation initialization
+                    # must also work above the assembler's automatic unroll limit.
+                    regs = T.vmi.alloc_local((65,), T.vmi.vreg(64, "int32"))
+                    mask = T.vmi.create_mask(64, size=64)
+                    first_half = T.vmi.create_mask(32, size=64)
+                    for q in T.serial(2):
+                        x = T.vmi.vload(work[token * 128 + q * 64], size=64)
+                        regs[q] = T.vmi.vsel(first_half, x, regs[q])
+                        regs[q] = T.vmi.vsel(first_half, regs[q], T.vmi.vadds(x, 5, mask))
+                    for q in T.serial(2):
+                        old = regs[q]
+                        regs[q] = T.vmi.vadds(old, 7, mask)
+                        T.vmi.vstore(old, out[token * 256 + q * 64], mask)
+                    for step in T.serial(3):
+                        for q in T.serial(2):
+                            regs[q] = T.vmi.vadds(regs[q], step + q + 1, mask)
+                    for q in T.serial(2):
+                        T.vmi.vstore(regs[q], out[token * 256 + 128 + q * 64], mask)
+            T.copy(out, Y)
+
+    kernel, source = _compile(main)
+    assert source.count("pto.alloc_buffer((65,), pto.vmi.vreg_type(64, pto.si32))") == 1
+    assert source.count("in range(0, 2, 1)") == 5
+    assert "in range(0, 3, 1)" in source
+    values = torch.arange(256, dtype=torch.int32) - 71
+    got = kernel(values.to(npu)).cpu()
+    snapshots = values.reshape(2, 2, 64).clone()
+    snapshots[:, :, 32:] += 5
+    expected = snapshots + 7
+    for step in range(3):
+        for q in range(2):
+            expected[:, q] += step + q + 1
+    assert torch.equal(got, torch.cat((snapshots.reshape(2, 128), expected.reshape(2, 128)), dim=1).flatten())

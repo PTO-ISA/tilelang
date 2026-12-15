@@ -239,8 +239,7 @@ private:
   void CheckPtoVmiBridgeOperand_(const CallNode *op, const char *op_name,
                                  const PtoValueInfo &source_info) const;
   bool IsVmiLocalRegisterBuffer(const BufferNode *buffer) const;
-  void CheckVmiLocalRegisterIndex(const BufferNode *buffer,
-                                  const PrimExpr &index) const;
+  std::string GetVmiArrayRef(const BufferNode *buffer, const PrimExpr &index);
   // Explicit VMI register allocations carry `tl.vmi.alloc_kind` on the actual
   // allocation.  One table holds both the mutable slot kind and the register
   // array kind; consumers query the entry that matches their category.  The
@@ -248,7 +247,9 @@ private:
   struct PtoVmiAllocInfo {
     ffi::String kind;
     DataType dtype;
+    bool needs_indexed_array{false};
   };
+  std::unordered_set<const VarNode *> static_loop_vars_;
   void CollectVmiAllocations_(const Stmt &body);
   void RegisterVmiAllocation_(const Buffer &buffer, const ffi::String &kind,
                               const char *context);

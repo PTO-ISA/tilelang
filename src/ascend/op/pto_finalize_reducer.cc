@@ -36,6 +36,10 @@ PtoFinalizeReducerOp::PtoFinalizeReducerOp(
       << "plan_steps requires width/scale pairs";
   for (const auto &step : n->plan_steps)
     ICHECK_GT(step->value, 0) << "plan_steps must be positive";
+  if (auto layout = annotations.Get("contribution_layout"))
+    n->contribution_layout = Downcast<PartialFragment>(layout.value());
+  if (auto layout = annotations.Get("result_layout"))
+    n->result_layout = Downcast<Layout>(layout.value());
   std::vector<AccessRegion> accesses{acc, dst};
   if (args.size() == 4) {
     auto seed = NormalizeToAccessRegion(args[3], kAccessRead);
