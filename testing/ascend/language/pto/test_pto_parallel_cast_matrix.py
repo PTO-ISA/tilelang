@@ -493,10 +493,8 @@ def test_2d_coordinate_classification(which, expect_vector):
 
 
 @pytest.mark.pto
-def test_lane_one_vector_context_is_not_constructible():
-    # {kVectorVmi, 1} would be a VMI value with one logical lane; the current
-    # Parallel VL contract cannot produce it (lanes are 64/128/256), and the
-    # planner rejects it explicitly.  The observable frontend boundary:
+def test_one_lane_result_does_not_change_vf_width():
+    # A point operation inside a valid VF can have logical width one.
     with pytest.raises(ValueError, match="lanes must be one of"):
         T.SimdVF(lanes=1)
 
@@ -657,10 +655,7 @@ def test_actual_t_cast_negative_to_unsigned_is_rejected_by_frontend():
 # ---------------------------------------------------------------------------
 @pytest.mark.pto
 def test_plan_value_cast_context_matrix_directly(tmp_path):
-    """The two passes can only produce scalar lanes=1 and VMI lanes=64/128/256,
-    so {kVectorVmi, 1} and {kScalar, 128} are unreachable end-to-end.  A local
-    C++ probe calls PlanValueCast directly for both and for positive
-    vector/scalar plans, without adding a product FFI."""
+    """Inspect scalar, one-lane and full-width plans without adding a product FFI."""
     binary = tmp_path / "cast_plan_probe"
     source = os.path.join(os.path.dirname(__file__), "cast_plan_context_probe.cc")
     command = [
@@ -696,7 +691,8 @@ def test_plan_value_cast_context_matrix_directly(tmp_path):
     run = subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stdout + run.stderr
     assert "FAIL" not in run.stdout, run.stdout
-    assert "kVectorVmi lanes=1 is rejected" in run.stdout
+    assert "one-lane integer widening is rejected" in run.stdout
+    assert "one-lane float conversion" in run.stdout
     assert "kScalar lanes=128 is rejected" in run.stdout
 
 

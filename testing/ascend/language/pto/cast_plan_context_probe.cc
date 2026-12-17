@@ -1,14 +1,6 @@
 /* Direct PlanValueCast context probe.
  *
- * Calls PlanValueCast directly with CastContext combinations that the
- * Verify/Vectorize passes cannot produce end-to-end, and checks both the
- * rejection reasons and the emitted vector/scalar plans.
- *
- * The two passes can only produce the context combinations that their
- * classification yields (scalar lanes=1, VMI lanes=64/128/256).  The planner
- * guards for {kVectorVmi, 1} and {kScalar, 128} are therefore unreachable
- * end-to-end; this local probe calls the planner directly so those contracts
- * are tested without adding a product FFI.
+ * Validate both supported and invalid width/type combinations directly.
  *
  * Build (from the repository root; the library lives in build/lib and the
  * TVM DSOs must be linked explicitly):
@@ -97,9 +89,19 @@ int main() {
   auto plan = PlanValueCast(widen.get(), vector_lane1, &why);
   Check(!plan.has_value() &&
             why.find("requires logical lanes 64/128/256") != std::string::npos,
-        "kVectorVmi lanes=1 is rejected as VMI, never scalar: " + why);
+        "one-lane integer widening is rejected: " + why);
 
   why.clear();
+  Var source("source", DataType::Float(32));
+  for (auto target :
+       {DataType::Float(16), DataType::BFloat(16), DataType::Int(32)}) {
+    Cast point_cast(target, source);
+    auto converted = PlanValueCast(point_cast.get(), vector_lane1, &why);
+    if (const auto *steps = AsVector(converted, "one-lane cast")) {
+      Check(steps->steps.size() == 1 && steps->steps.front().to == target,
+            "one-lane float conversion");
+    }
+  }
   CastContext scalar_lanes{CastValueKind::kScalar, 128};
   plan = PlanValueCast(widen.get(), scalar_lanes, &why);
   Check(!plan.has_value() &&

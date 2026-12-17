@@ -813,11 +813,16 @@ def test_fp8_minmax_after_explicit_f16_cast_uses_the_f16_rule(dtype, op):
         pytest.param(lambda x, a: a[0] <= T.float32(0.5), "le", id="uniform_load"),
     ],
 )
-def test_runtime_uniform_float_compare_is_rejected(condition, op):
-    _, error = _lower_capture(_k_uniform_float_compare(condition), expect_error=True)
-    message = str(error)
-    assert "[VerifyParallelToPTO]" in message and f"{op} comparison on float32" in message, message
-    assert "two lane-uniform operands with a runtime value" in message, message
+def test_runtime_uniform_float_compare_uses_branch_masks(condition, op):
+    stages, _ = _lower_capture(_k_uniform_float_compare(condition))
+    mod = stages["vectorize"]
+    (compare,) = _collect(mod, lambda n: _is_vmi_call(n, "vcmp") or _is_vmi_call(n, "vcmps"))
+    assert compare.args[-1].value == op
+    assert compare.dtype.lanes == _LANES
+    then, otherwise = _vstores(mod)
+    assert not _vstore_mask(then).same_as(_vstore_mask(otherwise))
+    for store in (then, otherwise):
+        assert _is_vmi_call(_bind_value(_vstore_mask(store), mod), "vand")
 
 
 def test_constant_uniform_float_compare_is_accepted():

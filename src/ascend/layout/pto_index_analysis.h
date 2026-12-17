@@ -45,9 +45,13 @@ PrimExpr SubstituteVar(const PrimExpr &expr, const VarNode *from, PrimExpr to);
 Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
                                        const Map<Var, PrimExpr> &bind_env);
 
+// One ordinary local scalar slot. Verify checks ownership and rejects writes
+// in the converting Parallel before it can be used as a uniform address.
+bool IsScalarSlot(const tirx::Buffer &buffer);
+
 /*! Check whether an address/index expression only uses supported
  * nodes: coordinate arithmetic over loop/bound vars, constants,
- * casts and pure intrinsics are allowed; loads inside the index
+ * casts, read-only local slots and pure intrinsics are allowed. Other loads
  * (data-dependent addresses) and opaque or side-effecting calls
  * (call_extern etc.) are rejected because collapsing them to one
  * evaluation per chunk changes the program's evaluation behavior. */

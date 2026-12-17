@@ -7,6 +7,7 @@
 #include "pto_index_analysis.h"
 
 #include <tvm/ir/op.h>
+#include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include <functional>
@@ -161,15 +162,19 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
   return result;
 }
 
+bool IsScalarSlot(const Buffer &buffer) {
+  return (buffer.scope() == "local.var" || buffer.scope() == "local") &&
+         buffer->shape.size() == 1 && is_one(buffer->shape[0]) &&
+         buffer->dtype.is_scalar();
+}
+
 bool IsSupportedAddressExpr(const PrimExpr &expr) {
   // Addresses may contain coordinate arithmetic, constants, casts
   // and pure intrinsics — anything whose per-chunk evaluation is
   // equivalent. Opaque/extern calls (call_extern is kOpaque in TVM) have
   // no lowering rule; evaluating them once per chunk instead of per
-  // logical point changes the program, so they are rejected. A load
-  // inside an index makes the address data-dependent: the alias resolver
-  // already rejects Bind-introduced loaded indices, and a direct load
-  // must follow the same rule.
+  // logical point changes the program. The only supported memory source is
+  // an invariant local slot. A Bind snapshot is never re-expanded into a load.
   class AddressCheck : public ExprVisitor {
   public:
     bool supported = true;
@@ -190,7 +195,14 @@ bool IsSupportedAddressExpr(const PrimExpr &expr) {
       }
       supported = false;
     }
-    void VisitExpr_(const BufferLoadNode *) final { supported = false; }
+    void VisitExpr_(const BufferLoadNode *load) final {
+      // Verify rejects writes to an external scalar anywhere in this unit.
+      // A single fixed local slot can therefore participate in a scalar base.
+      const auto &b = load->buffer;
+      if (!IsScalarSlot(b) || load->indices.size() != 1 ||
+          !is_zero(load->indices[0]) || load->predicate.defined())
+        supported = false;
+    }
     void VisitExprDefault_(const ffi::Object *) final { /* fine */ }
   };
   AddressCheck checker;
