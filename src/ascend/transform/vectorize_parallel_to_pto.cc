@@ -166,6 +166,7 @@ private:
         "tl.vmi.vcmp",
         "tl.vmi.vcmps",
         "tl.vmi.vsel",
+        "tl.vmi.vselr",
         "tl.vmi.vand",
         "tl.vmi.vor",
         "tl.vmi.vnot",
@@ -2275,6 +2276,19 @@ private:
     }
     if (const auto *call = expr.as<CallNode>()) {
       Call value_call = GetRef<Call>(call);
+      if (pto::IsPtoShuffle(value_call)) {
+        PrimExpr source = ConvertExpr(call->args[1], pre);
+        PrimExpr value = ToVmiWidth(source, lanes_, pre);
+        if (Info(source).kind != pto::ValueKind::kVectorVmi)
+          return value;
+        auto plan = pto::PlanPtoShuffle(value_call, unit_mapping_, bind_env_,
+                                        analyzer_);
+        if (plan.identity)
+          return value;
+        PrimExpr index = ShuffleIndex(value_call, plan, pre);
+        return EmitBind(
+            "vselr", Call(value.dtype(), VmiOp("vselr"), {value, index}), pre);
+      }
       auto bit_op = pto_analysis::GetPtoBitOp(value_call);
       if (bit_op != pto_analysis::PtoBitOp::kNone) {
         return ConvertBitOp(value_call, bit_op, pre);
@@ -2506,6 +2520,11 @@ private:
                           const char *cmp, Array<Stmt> *pre) {
     PrimExpr a = ConvertExpr(lhs, pre);
     PrimExpr b = ConvertExpr(rhs, pre);
+    return EmitCompare(a, b, cmp, pre);
+  }
+
+  PrimExpr EmitCompare(PrimExpr a, PrimExpr b, const char *cmp,
+                       Array<Stmt> *pre) {
     // Comparisons participate in the unit mask. Expand a finalized one-lane
     // data register before choosing the scalar or vector comparison form.
     if (Info(a).IsVmi() && a.dtype().lanes() == 1)
@@ -2544,6 +2563,90 @@ private:
         "vcmp",
         Call(mask_ty, VmiOp("vcmp"), {a, b, ActiveMask(), StringImm(cmp)}),
         pre);
+  }
+
+  PrimExpr ConvertShuffleControl(const PrimExpr &expr, Array<Stmt> *pre) {
+    PrimExpr value = ConvertExpr(expr, pre);
+    const DataType index_dtype = DataType::Int(32);
+    if (value.dtype().element_of() == index_dtype)
+      return value;
+    if (const auto *imm = value.as<IntImmNode>())
+      return Integer(static_cast<int32_t>(imm->value));
+
+    // Integer VMI conversion requires a full vector. This adaptation is
+    // specific to the implicit conversion of shuffle controls.
+    if (Info(value).kind == pto::ValueKind::kOneLaneVmi)
+      value = ToVmiWidth(value, lanes_, pre);
+    Cast conversion(index_dtype, expr);
+    return EmitCast(conversion.get(), value, /*point=*/false, pre);
+  }
+
+  PrimExpr ShuffleIndex(const Call &call, const pto::PtoShufflePlan &plan,
+                        Array<Stmt> *pre) {
+    // The selected mapping packs the source value and its indices in the
+    // same physical lane order, with a fresh lane range per chunk.
+    PrimExpr lanes = ConvertExpr(unit_mapping_.lane_var, pre);
+    // Source indices span the full SIMD chunk, including the inactive tail.
+    // Inactive destinations get zero from masked arithmetic or their own lane
+    // from the subgroup fallback, both valid physical indices for vselr.
+    auto binary = [&](const char *op, PrimExpr a, PrimExpr b) {
+      return EmitBinary(a, b, op, op, pre);
+    };
+    auto select = [&](PrimExpr valid, PrimExpr index) {
+      return EmitBind("shuffle_index",
+                      Call(lanes.dtype(), VmiOp("vsel"), {valid, index, lanes}),
+                      pre);
+    };
+    auto both = [&](PrimExpr a, PrimExpr b) {
+      return CombineBool(
+          a, b, [](const PrimExpr &a, const PrimExpr &b) { return a && b; },
+          "vand", pre);
+    };
+    PrimExpr offset = ConvertShuffleControl(call->args[2], pre);
+    PrimExpr index;
+    if (call->op.same_as(tl::shfl_xor_sync())) {
+      // The caller supplies a delta in [0, width).
+      index = binary("vxor", lanes, offset);
+    } else {
+      PrimExpr width = ConvertShuffleControl(call->args[3], pre);
+      PrimExpr low;
+      if (const auto *w = as_const_int(width)) {
+        low = Integer(*w - 1);
+      } else {
+        width = ToVmiWidth(width, lanes_, pre);
+        low = binary("vsub", width, Integer(1));
+      }
+      if (call->op.same_as(tl::shfl_sync())) {
+        PrimExpr base =
+            binary("vand", lanes, binary("vsub", Integer(lanes_ - 1), low));
+        if (!plan.within_width)
+          offset = binary("vand", ToVmiWidth(offset, lanes_, pre), low);
+        index = binary("vadd", base, offset);
+      } else {
+        const bool down = call->op.same_as(tl::shfl_down_sync());
+        PrimExpr local = binary("vand", lanes, low);
+        PrimExpr limit = down ? binary("vsub", width, offset) : offset;
+        PrimExpr valid = EmitCompare(local, limit, down ? "lt" : "ge", pre);
+        if (!plan.within_width) {
+          PrimExpr offset_lanes = ToVmiWidth(offset, lanes_, pre);
+          valid = both(valid, EmitCompare(offset_lanes, Integer(0), "ge", pre));
+        }
+        index = select(valid, binary(down ? "vadd" : "vsub", lanes, offset));
+      }
+    }
+
+    // The register gather requires integer indices as wide as the data.
+    // Even for VL=256 every physical index fits in an unsigned byte.
+    int bits = call->dtype.bits();
+    if (bits < 32) {
+      DataType dtype = DataType::UInt(bits);
+      index = EmitBind("shuffle_offset",
+                       Call(dtype.with_lanes(lanes_), VmiOp("vcvt"), {index},
+                            {{"to_dtype", StringImm(TvmDtypeName(dtype))},
+                             {"saturate", StringImm("NOSAT")}}),
+                       pre);
+    }
+    return index;
   }
 
   PrimExpr ConvertBitOp(const Call &call, pto_analysis::PtoBitOp op,

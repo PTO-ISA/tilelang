@@ -734,6 +734,7 @@ int64_t MemoryAccess::VectorLoadWidth(int64_t extent, int64_t lanes) const {
     return 1;
   if (pattern == AccessPattern::kContinuous ||
       (pattern == AccessPattern::kLaneUniform && extent == 1 &&
+       !(buffer->dtype.is_int() || buffer->dtype.is_uint()) &&
        is_zero(original_offset)))
     return lanes;
   return 0;
@@ -2737,6 +2738,101 @@ bool IsSupportedFloat8(DataType dtype) {
   return dtype.is_float8_e4m3fn() || dtype.is_float8_e5m2();
 }
 
+bool IsPtoShuffle(const Call &call) {
+  return call->op.same_as(tl::shfl_sync()) ||
+         call->op.same_as(tl::shfl_xor_sync()) ||
+         call->op.same_as(tl::shfl_down_sync()) ||
+         call->op.same_as(tl::shfl_up_sync());
+}
+
+bool ContainsPtoShuffle(const ObjectRef &root) {
+  bool found = false;
+  PostOrderVisit(root, [&](const ObjectRef &node) {
+    if (auto call = node.as<Call>())
+      found |= IsPtoShuffle(*call);
+  });
+  return found;
+}
+
+static void CheckPtoShuffleCall(const Call &call) {
+  const std::string name = Downcast<Op>(call->op)->name;
+  if (call->args.size() != 4 || !IsSupportedElementDType(call->dtype) ||
+      call->args[1].dtype() != call->dtype)
+    throw PtoAnalysisError(name + " requires matching scalar value and result "
+                                  "of a supported 8-, 16- or 32-bit dtype");
+  const auto *mask = call->args[0].as<IntImmNode>();
+  if (!mask || mask->dtype != DataType::UInt(32) || mask->value != 0xFFFFFFFFU)
+    throw PtoAnalysisError(name +
+                           " mask must be the uint32 constant 0xFFFFFFFF");
+  auto check_control = [&](const PrimExpr &value, const char *role) {
+    if (!IsPtoIndexDType(value.dtype()))
+      throw PtoAnalysisError(name + " " + role +
+                             " must be a scalar 8-, 16- or 32-bit integer");
+  };
+  check_control(call->args[2],
+                call->op.same_as(tl::shfl_sync()) ? "srcLane" : "delta");
+  const PrimExpr &width_arg = call->args[3];
+  if (const auto *w = as_const_int(width_arg);
+      w && (*w < 1 || *w > 32 || (*w & (*w - 1)) != 0))
+    throw PtoAnalysisError(name + " width must be one of {1, 2, 4, 8, 16, 32}");
+  check_control(width_arg, "width");
+}
+
+PtoShufflePlan PlanPtoShuffle(const Call &call,
+                              const PtoInverseMapping &mapping,
+                              const Map<Var, PrimExpr> &bind_env,
+                              arith::Analyzer *scope) {
+  CheckPtoShuffleCall(call);
+
+  // Prove index properties with the same signed int32 semantics as lowering.
+  auto index_control = [](const PrimExpr &value) -> PrimExpr {
+    if (const auto *imm = value.as<IntImmNode>())
+      return Integer(static_cast<int32_t>(imm->value));
+    return cast(DataType::Int(32), value);
+  };
+  PrimExpr offset = index_control(call->args[2]);
+  PrimExpr width = index_control(call->args[3]);
+  // Analyze mapped coordinates while lowering still uses the original SSA
+  // controls, including values captured by a Bind.
+  auto proof = scope->Clone();
+  mapping.BindDomain(proof.get());
+  auto map_control = [&](const PrimExpr &expr) {
+    try {
+      auto resolved = ResolveIndexAliases(expr, bind_env);
+      return proof->Simplify(mapping.MapCoordinates(resolved.value_or(expr)));
+    } catch (const PtoAnalysisError &) {
+      // Alias expansion can exceed the proof budget for a legal SSA value.
+      return expr;
+    }
+  };
+  PrimExpr mapped_width = map_control(width);
+  if (is_one(mapped_width))
+    return {false, true};
+
+  PrimExpr mapped_offset = map_control(offset);
+  if (call->op.same_as(tl::shfl_xor_sync()))
+    return {false, is_zero(mapped_offset)};
+
+  bool within_width =
+      proof->CanProve(mapped_offset >= 0 && mapped_offset < mapped_width);
+  bool identity = false;
+  if (call->op.same_as(tl::shfl_sync())) {
+    if (proof->CanProve(mapped_width > 0)) {
+      identity = proof->CanProveEqual(floormod(mapped_offset, mapped_width),
+                                      floormod(mapping.lane_var, mapped_width));
+    }
+  } else if (proof->CanProve(mapped_offset <= 0)) {
+    identity = true;
+  } else if (proof->CanProve(mapped_width > 0)) {
+    PrimExpr local = floormod(mapping.lane_var, mapped_width);
+    PrimExpr crosses_subgroup = call->op.same_as(tl::shfl_down_sync())
+                                    ? mapped_offset >= mapped_width - local
+                                    : mapped_offset > local;
+    identity = proof->CanProve(mapped_offset == 0 || crosses_subgroup);
+  }
+  return {within_width, identity};
+}
+
 PtoBitOp GetPtoBitOp(const Call &call) {
   if (!call->dtype.is_bool() && call->op.same_as(builtin::bitwise_and())) {
     return PtoBitOp::kAnd;
@@ -3215,6 +3311,7 @@ PtoRegionScan ScanPtoRegion(const Stmt &region) {
       --forbidden_depth_;
     }
     void VisitExpr_(const CallNode *op) final {
+      scan_->has_shuffle |= IsPtoShuffle(GetRef<Call>(op));
       bool reduce = IsPtoDirectReduce(GetRef<Call>(op));
       bool fill = IsPtoFill(GetRef<Call>(op));
       if (reduce || fill) {
@@ -3470,14 +3567,13 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
     PtoBitOp bit_op = GetPtoBitOp(ref);
     const char *mask_op = GetPtoMaskLogicOp(ref);
     const bool fdiv = call->op.same_as(tl::ascend_fdiv());
-    if (bit_op != PtoBitOp::kNone || mask_op || fdiv) {
+    const bool shuffle = IsPtoShuffle(ref);
+    if (bit_op != PtoBitOp::kNone || mask_op || fdiv || shuffle) {
       try {
-        if (fdiv) {
-          GetPtoFDivPrecision(ref);
-        } else if (mask_op) {
+        if (mask_op) {
           CheckPtoMaskCall(ref, mask_op);
         } else {
-          CheckPtoBitOp(ref, bit_op);
+          CheckPtoValueCall(ref);
         }
       } catch (const PtoAnalysisError &err) {
         if (reason) {
@@ -3485,9 +3581,9 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
         }
         return LaneUse::kUnknown;
       }
-      // Explicit precision requires a masked VMI division even for two
+      // Shuffles and explicit precision requires a masked VMI division even for two
       // uniform inputs. Its consumers must see a vector value as well.
-      LaneUse use = fdiv ? LaneUse::kVarying : LaneUse::kUniform;
+      LaneUse use = (fdiv || shuffle) ? LaneUse::kVarying : LaneUse::kUniform;
       for (const PrimExpr &arg : call->args) {
         LaneUse arg_use = AnalyzeLaneUseImpl(arg, ctx, reason, metadata_mode);
         if (arg_use == LaneUse::kUnknown) {
@@ -3775,6 +3871,10 @@ StringImm GetPtoFDivPrecision(const Call &call) {
 }
 
 bool CheckPtoValueCall(const Call &call) {
+  if (IsPtoShuffle(call)) {
+    CheckPtoShuffleCall(call);
+    return true;
+  }
   if (call->op.same_as(tl::ascend_fdiv())) {
     GetPtoFDivPrecision(call);
     return true;
