@@ -59,9 +59,14 @@ public:
 class PtoAccessCollector : public tirx::StmtExprVisitor {
 public:
   PtoAccessCollector(const pto::ParallelStorageQuery &storage, const For &root,
+                     const ValueInfoMap &region_values,
                      arith::Analyzer *analyzer)
-      : scope_(analyzer->Clone()), storage_(storage), root_(root) {}
+      : scope_(analyzer->Clone()), storage_(storage), root_(root),
+        region_values_(region_values) {}
   bool IsMemory(const Buffer &b, const Array<PrimExpr> &indices) {
+    auto value = region_values_.find(b->data);
+    uses_lane_register |= value != region_values_.end() &&
+                          value->second.logical_lanes > 1;
     if (b.scope() == "local.reducer")
       return false;
     auto kind = storage_.Classify(b, root_);
@@ -97,6 +102,8 @@ public:
   std::vector<Contribution> reducers;
   std::vector<Access> accesses;
   Array<PrimExpr> serial_bounds;
+  bool has_shuffle = false;
+  bool uses_lane_register = false;
 
   void VisitStmt_(const ForNode *op) final {
     auto saved = bind_env_;
@@ -160,6 +167,10 @@ public:
                           scope_});
       VisitAddressMetadata(op->buffer, op->indices);
     }
+    tirx::StmtExprVisitor::VisitExpr_(op);
+  }
+  void VisitExpr_(const CallNode *op) final {
+    has_shuffle |= IsPtoShuffle(GetRef<Call>(op));
     tirx::StmtExprVisitor::VisitExpr_(op);
   }
   void VisitStmt_(const BindNode *op) final {
@@ -246,6 +257,7 @@ private:
   Map<Var, PrimExpr> bind_env_;
   const pto::ParallelStorageQuery &storage_;
   For root_;
+  const ValueInfoMap &region_values_;
 };
 
 std::string CheckValueOperation(const PtoAccessCollector::ValueOperation &op,
@@ -325,8 +337,17 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
                                 arith::Analyzer *analyzer,
                                 const pto::ParallelStorageQuery &storage,
                                 const ReducerLayoutValues &values) {
-  PtoAccessCollector collector(storage, root, analyzer);
+  PtoAccessCollector collector(storage, root, values.results, analyzer);
   collector(root->body);
+
+  const auto is_single_output = [](const Buffer &buffer) {
+    return buffer->shape.size() == 1 && is_one(buffer->shape[0]);
+  };
+  const auto can_group = [&](const Buffer &buffer) {
+    return CanGroupPtoReducer(buffer->dtype, lanes, N, M);
+  };
+  // Shuffles and units sharing lane registers use the same row-major lanes.
+  const bool use_row_major = collector.has_shuffle || collector.uses_lane_register;
 
   Array<Var> external_vars;
   if (!collector.value_operations.empty()) {
@@ -356,19 +377,21 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
     const bool fused = axes == ParallelAxes::kFused;
     const bool select_inner = axes != ParallelAxes::kOuter;
     Candidate candidate;
-    if (fused &&
-        (M > std::numeric_limits<int32_t>::max() / N || M * N % lanes != 0)) {
+    if (fused && (M > std::numeric_limits<int32_t>::max() / N ||
+                  (!use_row_major && M * N % lanes != 0))) {
       candidate.rejection_reason =
           "fused layout requires complete supported chunks";
       return candidate;
     }
     if (fused) {
       for (const auto &update : collector.reducers) {
+        if (use_row_major && is_single_output(update.buffer))
+          continue;
         if (update.conditional || !update.index ||
             !analyzer->CanProveEqual(update.index.value(), iv) ||
             update.buffer->shape.size() != 1 ||
             !analyzer->CanProveEqual(update.buffer->shape[0], Integer(M)) ||
-            !CanGroupPtoReducer(update.buffer->dtype, lanes, N, M)) {
+            !can_group(update.buffer)) {
           candidate.rejection_reason =
               "unsupported grouped reducer projection or finalize";
           return candidate;
@@ -380,6 +403,14 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
     const int64_t kept_extent = fused ? 1 : (select_inner ? M : N);
     const int64_t padded =
         CheckedPaddingForInference(selected_extent, lanes).second;
+    if (fused) {
+      try {
+        CheckedPtoFusedRows(selected_extent, N, lanes);
+      } catch (const PtoAnalysisError &err) {
+        candidate.rejection_reason = err.what();
+        return candidate;
+      }
+    }
     candidate.chunk_count = padded / lanes;
     if (kept_extent > std::numeric_limits<int32_t>::max() / padded) {
       candidate.rejection_reason =
@@ -525,9 +556,24 @@ ParallelAxes ChooseParallelAxes(const For &root, const Var &iv, const Var &jv,
     return candidate;
   };
 
+  Candidate fused = analyze_candidate(ParallelAxes::kFused);
+  if (use_row_major) {
+    if (fused.rejection_reason.empty())
+      return ParallelAxes::kFused;
+    // A serial axis is equivalent when it has only one iteration or
+    // when every row starts at a SIMD chunk boundary.
+    if ((M == 1 || N % lanes == 0) &&
+        analyze_candidate(ParallelAxes::kInner).rejection_reason.empty())
+      return ParallelAxes::kInner;
+    if (N == 1 &&
+        analyze_candidate(ParallelAxes::kOuter).rejection_reason.empty())
+      return ParallelAxes::kOuter;
+    throw LoopLayoutInjectiveException(
+        "[PTO layout inference] shuffle requires a row-major fused layout: " +
+        fused.rejection_reason);
+  }
   Candidate inner = analyze_candidate(ParallelAxes::kInner);
   Candidate outer = analyze_candidate(ParallelAxes::kOuter);
-  Candidate fused = analyze_candidate(ParallelAxes::kFused);
   auto cost = [](const Candidate &candidate) {
     return std::make_tuple(candidate.chunk_count,
                            candidate.indexed_loads + candidate.indexed_stores,
@@ -641,27 +687,29 @@ Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds,
     const int64_t N = extents[1];
     const Var &i_var = loop_vars[0]->var;
     const Var &j_var = loop_vars[1]->var;
-    const ParallelAxes axes =
-        ChooseParallelAxes(root, i_var, j_var, M, N, lanes, active_allocations,
-                           buffer_versions, analyzer, storage, values);
+    const ParallelAxes axes = ChooseParallelAxes(
+        root, i_var, j_var, M, N, lanes, active_allocations, buffer_versions,
+        analyzer, storage, values);
     const bool select_inner = axes != ParallelAxes::kOuter;
-    const int64_t sel_extent = select_inner ? N : M;
-    // Shared checked padding for the selected dimension.
-    const auto [pad, P_sel] =
-        axes == ParallelAxes::kFused
-            ? std::make_pair(int64_t{0}, N)
-            : CheckedPaddingForInference(sel_extent, lanes);
+    const bool fused = axes == ParallelAxes::kFused;
+    const int padded_axis = select_inner && !fused ? 1 : 0;
+    // Pad the fused iteration space by adding whole rows to the Fragment.
+    // The original column stride and loop extents still describe addresses.
+    const int64_t padded_extent =
+        fused ? CheckedPtoFusedRows(M * N, N, lanes)
+              : CheckedPaddingForInference(extents[padded_axis], lanes).second;
     frag_vars = loop_vars;
-    if (pad != 0) {
-      frag_vars.Set(select_inner ? 1 : 0,
-                    IterVar(Range::FromMinExtent(make_zero(idx_dtype),
-                                                 IntImm(idx_dtype, P_sel)),
-                            select_inner ? j_var : i_var,
-                            IterVarType::kDataPar));
+    if (padded_extent != extents[padded_axis]) {
+      frag_vars.Set(
+          padded_axis,
+          IterVar(Range::FromMinExtent(make_zero(idx_dtype),
+                                       IntImm(idx_dtype, padded_extent)),
+                  loop_vars[padded_axis]->var, IterVarType::kDataPar));
     }
-    flattened = select_inner ? InputPlaceholder(0) * IntImm(idx_dtype, P_sel) +
+    const int64_t stride = fused ? N : padded_extent;
+    flattened = select_inner ? InputPlaceholder(0) * IntImm(idx_dtype, stride) +
                                    InputPlaceholder(1)
-                             : InputPlaceholder(1) * IntImm(idx_dtype, P_sel) +
+                             : InputPlaceholder(1) * IntImm(idx_dtype, stride) +
                                    InputPlaceholder(0);
   }
   PrimExpr lane = FloorMod(flattened, IntImm(idx_dtype, lanes));

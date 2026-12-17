@@ -34,6 +34,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -185,17 +186,36 @@ private:
   class RegionVisitor : public StmtExprVisitor {
   public:
     RegionVisitor(VerifyParallelToPTOImpl *parent,
-                  const std::set<const VarNode *> &outer_defs)
-        : parent_(parent), outer_defs_(outer_defs) {}
+                  const std::set<const VarNode *> &outer_defs,
+                  const Array<Buffer> &shuffle_allocations = {})
+        : parent_(parent), outer_defs_(outer_defs) {
+      for (const Buffer &buffer : shuffle_allocations) {
+        Var data = buffer->data;
+        if ((buffer.scope() == "local" || buffer.scope() == "local.var") &&
+            (!parent_->reducers_.storage_values.count(data) ||
+             parent_->reducers_.shuffle_locals.count(data)))
+          uninitialized_.insert(data);
+      }
+    }
 
     void VisitStmt_(const EvaluateNode *op) final {
       if (const auto *call_node = op->value.as<CallNode>()) {
         Call call = GetRef<Call>(call_node);
         if (pto_analysis::IsPtoDirectReduce(call) ||
             pto_analysis::IsPtoFill(call)) {
-          if (pto_analysis::IsPtoFill(call))
-            CheckScope(NormalizeToBufferRegion(call->args[0])->buffer,
-                       /*is_write=*/true);
+          if (pto_analysis::IsPtoFill(call)) {
+            const Buffer dst = NormalizeToBufferRegion(call->args[0])->buffer;
+            CheckScope(dst, /*is_write=*/true);
+            if (uninitialized_.count(dst->data) ||
+                parent_->reducers_.shuffle_locals.count(dst->data)) {
+              // A fill's destination descriptor contains a BufferLoad, but
+              // only the fill value observes the previous contents.
+              VisitExpr(call->args[1]);
+              uninitialized_.erase(dst->data);
+              VisitExpr(call->args[0]);
+              return;
+            }
+          }
           // Only this root call is a supported statement. Its arguments and
           // annotations must still reject any nested direct tile operations.
           StmtExprVisitor::VisitExpr_(call_node);
@@ -203,6 +223,11 @@ private:
         }
       }
       StmtExprVisitor::VisitStmt_(op);
+    }
+    void VisitStmt_(const BindNode *op) final {
+      in_value_ = true;
+      VisitExpr(op->value);
+      in_value_ = false;
     }
     void VisitStmt_(const BufferStoreNode *op) final {
       CheckScope(op->buffer, /*is_write=*/true);
@@ -213,19 +238,53 @@ private:
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
       }
-      StmtExprVisitor::VisitStmt_(op);
+      in_value_ = true;
+      VisitExpr(op->value);
+      in_value_ = false;
+      for (const PrimExpr &index : op->indices)
+        VisitExpr(index);
+      // A store only defines the destination after evaluating its RHS.
+      if (uninitialized_.count(op->buffer->data)) {
+        if (conditional_ || (op->predicate && !is_one(*op->predicate)))
+          parent_->Fail("shuffle definition",
+                        "conditional write requires a defined old value for " +
+                            std::string(op->buffer->name));
+        uninitialized_.erase(op->buffer->data);
+      }
     }
     void VisitExpr_(const BufferLoadNode *op) final {
       CheckScope(op->buffer, /*is_write=*/false);
+      if (!in_parallel_ && in_value_ &&
+          parent_->reducers_.shuffle_locals.count(op->buffer->data))
+        parent_->Fail("shuffle position",
+                      "cross-Parallel local " + std::string(op->buffer->name) +
+                          " must be read inside T.Parallel");
+      if (uninitialized_.count(op->buffer->data))
+        parent_->Fail("shuffle definition",
+                      "uninitialized local " + std::string(op->buffer->name) +
+                          " must be defined for all lanes before use");
+      bool saved = in_value_;
+      in_value_ = false;
       // Same gap for BufferLoad.predicate (expr_functor.cc:36);
       // indices stay with the base visitor.
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
       }
       StmtExprVisitor::VisitExpr_(op);
+      in_value_ = saved;
     }
     void VisitExpr_(const CallNode *op) final {
       Call call = GetRef<Call>(op);
+      if (pto::IsPtoShuffle(call)) {
+        if (!in_parallel_ || !in_value_)
+          parent_->Fail(
+              "shuffle position",
+              "shuffle requires a Bind, store or reducer contribution "
+              "inside an automatic SIMD_VF T.Parallel");
+        for (size_t i = 1; i < op->args.size(); ++i)
+          VisitExpr(op->args[i]);
+        return;
+      }
       if (pto_analysis::IsPtoDirectReduce(call) ||
           pto_analysis::IsPtoFill(call)) {
         parent_->Fail("tileop position",
@@ -306,11 +365,27 @@ private:
         oss << ")";
         parent_->Fail("region", oss.str());
       }
+      auto saved = uninitialized_;
       bool saved_parallel = in_parallel_;
       in_parallel_ |= op->kind == ForKind::kParallel &&
                       !pto_analysis::UsesExplicitSIMD(op->body);
       StmtExprVisitor::VisitStmt_(op);
       in_parallel_ = saved_parallel;
+      if (op->kind != ForKind::kParallel &&
+          !parent_->analyzer_->CanProve(op->extent > 0))
+        uninitialized_ = std::move(saved);
+    }
+
+    void VisitStmt_(const IfThenElseNode *op) final {
+      bool saved = conditional_;
+      conditional_ = true;
+      StmtExprVisitor::VisitStmt_(op);
+      conditional_ = saved;
+    }
+    void VisitStmt_(const WhileNode *op) final {
+      auto saved = uninitialized_;
+      StmtExprVisitor::VisitStmt_(op);
+      uninitialized_ = std::move(saved);
     }
 
   private:
@@ -393,6 +468,9 @@ private:
     VerifyParallelToPTOImpl *parent_;
     const std::set<const VarNode *> &outer_defs_;
     bool in_parallel_ = false;
+    bool in_value_ = false;
+    bool conditional_ = false;
+    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> uninitialized_;
   };
 
   // ------------------------------------------------------------------
@@ -438,6 +516,20 @@ private:
 
     void VisitExpr_(const CallNode *op) final {
       Call call = GetRef<Call>(op);
+      if (pto::IsPtoShuffle(call)) {
+        // Reject before Legalize turns a branch into an eager Select.
+        if (!contexts_.empty())
+          parent_->Fail("shuffle participation",
+                        "conditional shuffle is unsupported in " +
+                            contexts_.back());
+        for (size_t i = 1; i < op->args.size(); ++i)
+          VisitExpr(op->args[i]);
+        return;
+      }
+      if (call->op.same_as(builtin::if_then_else()) &&
+          pto::ContainsPtoShuffle(call))
+        parent_->Fail("shuffle participation",
+                      "conditional shuffle under if_then_else is unsupported");
       if (pto_analysis::GetPtoBitOp(call) != pto_analysis::PtoBitOp::kNone ||
           pto_analysis::GetPtoMaskLogicOp(call) ||
           call->op.same_as(tl::ascend_fdiv()) ||
@@ -1272,6 +1364,22 @@ private:
         }
         if (const auto *call = e.as<CallNode>()) {
           Call value_call = GetRef<Call>(call);
+          if (pto::IsPtoShuffle(value_call)) {
+            try {
+              pto::PlanPtoShuffle(value_call, mapping_, bind_env_,
+                                  parent_->analyzer_);
+            } catch (const pto::PtoAnalysisError &err) {
+              parent_->Fail("shuffle", err.what());
+            }
+            // The first operand is the unused CUDA participation mask.
+            for (size_t i = 1; i < call->args.size(); ++i)
+              check(call->args[i]);
+            auto ctx = MakeLaneUseContext();
+            if (pto::AnalyzeLaneUse(call->args[1], &ctx, nullptr) ==
+                pto::LaneUse::kUniform)
+              pto::CheckBroadcastDType(call->dtype, "uniform shuffle source");
+            return;
+          }
           if (pto_analysis::GetPtoBitOp(value_call) !=
                   pto_analysis::PtoBitOp::kNone ||
               pto_analysis::GetPtoMaskLogicOp(value_call)) {
@@ -1569,6 +1677,18 @@ private:
         return;
       if (parent_->reducers_.storage_values.count(buffer->data)) {
         parent_->storage_.ResolveSlot(buffer, indices, &analyzer_, bind_env_);
+        if (parent_->reducers_.shuffle_locals.count(buffer->data)) {
+          auto it = parent_->shuffle_extents_
+                        .emplace(buffer->data, mapping_.logical_extent)
+                        .first;
+          if (mapping_.chunk_count != 1 || mapping_.SerialExtent() > 1 ||
+              it->second != mapping_.logical_extent)
+            parent_->Fail(
+                "shuffle layout",
+                "cross-Parallel local " + std::string(buffer->name) +
+                    " requires one chunk with matching lane ownership");
+          return;
+        }
         if (is_write)
           parent_->Fail(
               "memory access",
@@ -1721,6 +1841,13 @@ private:
   // definitions can no longer leak in and legitimately-defined outer
   // scalars (blockIdx, outer binds) are no longer rejected.
   // ------------------------------------------------------------------
+  void VisitExpr_(const CallNode *op) final {
+    if (pto::IsPtoShuffle(GetRef<Call>(op)))
+      Fail("shuffle position",
+           "shuffle requires an automatic SIMD_VF T.Parallel");
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
   void VisitStmt_(const ForNode *op) final {
     pto_analysis::ScopedPtoLoopBounds loop_bounds(analyzer_, GetRef<For>(op));
     if (op->kind != ForKind::kParallel) {
@@ -1893,6 +2020,9 @@ private:
     // Shared region scan: same implementation as Vectorize.
     const Stmt &region = op->body;
     pto_analysis::PtoRegionScan scan = pto_analysis::ScanPtoRegion(region);
+    if (!scan.has_any_parallel && scan.has_shuffle)
+      Fail("shuffle position",
+           "shuffle requires an automatic SIMD_VF T.Parallel");
     if (!scan.has_any_parallel && !scan.has_direct_reduce && !scan.has_fill &&
         !scan.has_region_float_math) {
       // Pure hand-written VMI region (possibly with control flow): skipped
@@ -1918,11 +2048,13 @@ private:
 
     auto saved_reducers = reducers_;
     auto saved_values = region_values_;
-    reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), storage_,
+    reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), scan, storage_,
                                           buffer_versions_);
     region_values_.clear();
+    shuffle_extents_.clear();
     // Region-level checks across the whole converting region.
-    RegionVisitor region_visitor(this, saved);
+    RegionVisitor region_visitor(
+        this, saved, scan.has_shuffle ? op->alloc_buffers : Array<Buffer>());
     region_visitor(region);
 
     // Access-predicate admission, with the lexical facts a predicate may rest
@@ -2656,7 +2788,7 @@ private:
                 Fail("fill", "casting a one-lane VMI value in a local Fill is "
                              "unsupported");
               pto::LocalFillWidth(call, storage_, reducers_, info, analyzer_);
-              if (info.IsVmi())
+              if (info.IsVmi() && !reducers_.shuffle_locals.count(dst->data))
                 reducers_.storage_values[dst->data] = info;
             } else {
               pto_analysis::CheckPtoFill(call, analyzer_, buffer_versions_);
@@ -2707,6 +2839,8 @@ private:
   }
 
   arith::Analyzer root_analyzer_;
+  std::unordered_map<Var, int64_t, ObjectPtrHash, ObjectPtrEqual>
+      shuffle_extents_;
   arith::Analyzer *analyzer_ = &root_analyzer_;
   // The lexical definition environment. Supersedes the earlier
   // function-wide external-def union, which missed scoped definitions

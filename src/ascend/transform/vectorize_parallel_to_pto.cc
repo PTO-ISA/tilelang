@@ -166,6 +166,7 @@ private:
         "tl.vmi.vcmp",
         "tl.vmi.vcmps",
         "tl.vmi.vsel",
+        "tl.vmi.vselr",
         "tl.vmi.vand",
         "tl.vmi.vor",
         "tl.vmi.vnot",
@@ -421,10 +422,14 @@ private:
     auto saved_masks = full_masks_;
     auto saved_prelude = mask_prelude_;
     int64_t saved_lanes = lanes_;
-    reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), storage_,
+    reducers_ = pto::CollectReducerStates(GetRef<SBlock>(op), scan, storage_,
                                           buffer_versions_);
     lanes_ = reducers_.lanes;
     vf_buffers_.clear();
+    shuffle_lanes_ = std::nullopt;
+    group_masks_.clear();
+    group_index_ = std::nullopt;
+    shuffle_indices_.clear();
     full_masks_.clear();
     mask_prelude_.clear();
     for (const auto &[data, info] : reducers_.storage_values) {
@@ -438,7 +443,10 @@ private:
           old->data,
           decl_buffer(shape, old->dtype.with_lanes(info.logical_lanes),
                       old->name + "_v",
-                      info.logical_lanes == 1 ? "local.var" : "local"));
+                      info.logical_lanes == 1 ||
+                              reducers_.shuffle_locals.count(data)
+                          ? "local.var"
+                          : "local"));
     }
     Stmt body = ConvertRegion(region);
     std::unordered_set<const VarNode *> visited_results;
@@ -463,10 +471,11 @@ private:
     auto wrap = [&](Stmt inner) {
       inner = SeqStmt::Flatten(mask_prelude_, inner);
       for (const auto &[old, replacement] : vf_buffers_) {
-        inner = AttrStmt(
-            replacement->data, attr::kVmiAllocKind,
-            StringImm(replacement->dtype.lanes() == 1 ? "data" : "data_array"),
-            inner);
+        inner = AttrStmt(replacement->data, attr::kVmiAllocKind,
+                         StringImm(replacement.scope() == "local.var"
+                                       ? "data"
+                                       : "data_array"),
+                         inner);
       }
       return inner;
     };
@@ -719,7 +728,66 @@ private:
     Buffer acc = vf_buffers_.at(op->accumulator->buffer->data);
     PrimExpr value =
         EmitBind("partial_snapshot", BufferLoad(acc, {slot}), &out);
-    const DataType elem = acc->dtype.element_of();
+    if (batch > 8 && !op->plan_steps.empty()) {
+      // A5 has eight FP32 reduction groups and requires contiguous slot
+      // stores. Pair rows g and g+8 in each group so the two masked
+      // reductions directly produce contiguous outputs 0..7 and 8..15.
+      PrepareGroupIndices();
+      value = EmitBind(
+          "paired_rows",
+          Call(value.dtype(), VmiOp("vselr"), {value, *group_index_}), &out);
+      for (int half = 0; half < 2; ++half)
+        FinalizeGroups(op, value, q, 8, 8 * half, group_masks_[half], out);
+    } else {
+      PrimExpr mask;
+      if (!op->plan_steps.empty())
+        mask = GetFullMask(lanes_);
+      FinalizeGroups(op, value, q, batch, 0, mask, out);
+    }
+    if (local)
+      return SeqStmt::Flatten(out);
+    return For(q, Integer(0), acc->shape[0], ForKind::kSerial,
+               SeqStmt::Flatten(out));
+  }
+
+  void PrepareGroupIndices() {
+    if (group_index_)
+      return;
+    Var lanes = ShuffleLanes();
+    Var full = GetFullMask(lanes_);
+    auto binary = [&](const char *op, PrimExpr a, PrimExpr b) {
+      return EmitBind(op, Call(lanes.dtype(), VmiOp(op), {a, b, full}),
+                      &mask_prelude_);
+    };
+    // Only the first eight lanes of each group participate. Lane
+    // group_width*g + 4*h + j takes lane 4*g + 32*h + j.
+    int group_width = lanes_ / 8;
+    auto low_bits = [&](int mask) {
+      return binary("vand", lanes,
+                    ToVmiWidth(Integer(mask), lanes_, &mask_prelude_));
+    };
+    Var position = low_bits(group_width - 4);
+    for (int start : {0, 4})
+      group_masks_.push_back(
+          EmitBind("group_mask",
+                   Call(full.dtype(), VmiOp("vcmps"),
+                        {position, Integer(start), full, StringImm("eq")}),
+                   &mask_prelude_));
+    int shift;
+    ICHECK(is_const_power_of_two_integer(Integer(group_width / 4), &shift));
+    Var row = binary("vshrs", low_bits(lanes_ - group_width),
+                     IntImm(DataType::Int(16), shift));
+    Var block = binary("vshls", group_width == 8 ? position : low_bits(4),
+                       IntImm(DataType::Int(16), 3));
+    Var base = binary("vadd", row, block);
+    group_index_ = binary("vadd", base, low_bits(3));
+  }
+
+  void FinalizeGroups(const PtoFinalizeReducerOp &op, PrimExpr value,
+                      const Var &q, int64_t batch, int offset,
+                      const PrimExpr &mask, Array<Stmt> &out) {
+    const Buffer &dst = op->result->buffer;
+    const DataType elem = value.dtype().element_of();
     // The VMI collectives take 16- or 32-bit integer operands. Extend byte
     // partials with their original signedness and return the low byte below.
     PrimExpr result = value;
@@ -738,7 +806,7 @@ private:
       result = EmitBind("reduced_one",
                         Call(value.dtype().with_lanes(batch),
                              VmiOp(names[static_cast<int>(op->op)]),
-                             {value, GetFullMask(lanes_)}, attrs),
+                             {value, mask}, attrs),
                         &out);
       if (elem.bits() == 8) {
         result = EmitBind("narrow_result",
@@ -748,8 +816,8 @@ private:
                           &out);
       }
     }
-    PrimExpr start =
-        analyzer_->Simplify(op->result_layout->Forward({q, Integer(0)})[0]);
+    PrimExpr start = analyzer_->Simplify(
+        op->result_layout->Forward({q, Integer(offset)})[0]);
     PrimExpr valid = Integer(batch);
     PrimExpr output_mask;
     if (op->plan_steps.empty()) {
@@ -771,10 +839,10 @@ private:
                 output_mask.defined() ? output_mask : GetFullMask(batch)}),
           &out);
     }
-    if (local) {
+    if (dst.scope() == "local") {
       out.push_back(
           BufferStore(vf_buffers_.at(dst->data), result, {Integer(0)}));
-      return SeqStmt::Flatten(out);
+      return;
     }
     Array<PrimExpr> indices;
     for (const Range &axis : op->result->region)
@@ -792,8 +860,6 @@ private:
     }
     out.push_back(
         Evaluate(Call(DataType::Void(), VmiOp("vstore"), args, store_attrs)));
-    return For(q, Integer(0), acc->shape[0], ForKind::kSerial,
-               SeqStmt::Flatten(out));
   }
 
   Stmt LowerDirectReduce(const Call &call, int64_t lanes) {
@@ -1313,6 +1379,7 @@ private:
     if (const auto *store = stmt.as<BufferStoreNode>()) {
       Array<Stmt> out;
       if (reducers_.accumulators.empty() &&
+          !reducers_.shuffle_locals.count(store->buffer->data) &&
           !pto::NeedsRegionValueLowering(store->value, value_infos_))
         return stmt;
       PrimExpr value = ConvertRegionValue(store->value, &out);
@@ -1924,7 +1991,8 @@ private:
       PrimExpr value = ConvertExpr(store->value, &pre);
       auto kind = storage_.Classify(store->buffer, current_unit_);
       bool accumulator = reducers_.accumulators.count(store->buffer->data);
-      if (kind == pto::StorageClass::kPrivate || accumulator) {
+      bool vf_local = reducers_.shuffle_locals.count(store->buffer->data);
+      if (kind == pto::StorageClass::kPrivate || accumulator || vf_local) {
         PrimExpr slot =
             accumulator ? BindChunkToQ(pto::AnalyzeReducerAccess(
                                            reducers_, store->buffer,
@@ -1936,8 +2004,9 @@ private:
                                   .ResolveSlot(store->buffer, store->indices,
                                                analyzer_, bind_env_)
                                   .slot));
-        Buffer target = accumulator ? vf_buffers_.at(store->buffer->data)
-                                    : promoted_.at(store->buffer->data);
+        Buffer target = (accumulator || vf_local)
+                            ? vf_buffers_.at(store->buffer->data)
+                            : promoted_.at(store->buffer->data);
         value = ToVmiWidth(value, lanes_, &pre);
         if (accumulator && unit_mapping_.tail_lanes != 0) {
           auto old =
@@ -2275,6 +2344,13 @@ private:
     }
     if (const auto *call = expr.as<CallNode>()) {
       Call value_call = GetRef<Call>(call);
+      if (pto::IsPtoShuffle(value_call)) {
+        PrimExpr value =
+            ToVmiWidth(ConvertExpr(call->args[1], pre), lanes_, pre);
+        PrimExpr index = ShuffleIndex(value_call, pre);
+        return EmitBind(
+            "vselr", Call(value.dtype(), VmiOp("vselr"), {value, index}), pre);
+      }
       auto bit_op = pto_analysis::GetPtoBitOp(value_call);
       if (bit_op != pto_analysis::PtoBitOp::kNone) {
         return ConvertBitOp(value_call, bit_op, pre);
@@ -2506,6 +2582,11 @@ private:
                           const char *cmp, Array<Stmt> *pre) {
     PrimExpr a = ConvertExpr(lhs, pre);
     PrimExpr b = ConvertExpr(rhs, pre);
+    return EmitCompare(a, b, cmp, pre);
+  }
+
+  PrimExpr EmitCompare(PrimExpr a, PrimExpr b, const char *cmp,
+                       Array<Stmt> *pre) {
     // Comparisons participate in the unit mask. Expand a finalized one-lane
     // data register before choosing the scalar or vector comparison form.
     if (Info(a).IsVmi() && a.dtype().lanes() == 1)
@@ -2544,6 +2625,104 @@ private:
         "vcmp",
         Call(mask_ty, VmiOp("vcmp"), {a, b, ActiveMask(), StringImm(cmp)}),
         pre);
+  }
+
+  Var ShuffleLanes() {
+    if (!shuffle_lanes_)
+      shuffle_lanes_ = EmitBind("shuffle_lanes",
+                                Call(DataType::Int(32, lanes_), VmiOp("vci"),
+                                     {Integer(0)}, {{"size", Integer(lanes_)}}),
+                                &mask_prelude_);
+    return *shuffle_lanes_;
+  }
+
+  PrimExpr ShuffleIndex(const Call &call, Array<Stmt> *pre) {
+    auto plan = pto::PlanPtoShuffle(call, unit_mapping_, bind_env_, analyzer_);
+    Var lanes = ShuffleLanes();
+    PrimExpr key;
+    if (plan.lane_only) {
+      // Use one scalar placeholder for equivalent layouts in different units.
+      key = tirx::Substitute(
+          plan.offset,
+          Map<Var, PrimExpr>{{unit_mapping_.lane_var, shuffle_lane_}});
+      for (const auto &entry : shuffle_indices_)
+        if (entry.op.same_as(call->op) && entry.bits == call->dtype.bits() &&
+            entry.width == *as_const_int(plan.width) &&
+            StructuralEqual()(entry.offset, key))
+          return entry.index;
+      pre = &mask_prelude_;
+      value_map_.Set(unit_mapping_.lane_var, lanes);
+    }
+
+    // All source indices refer to the current logical SIMD chunk.
+    auto binary = [&](const char *op, PrimExpr a, PrimExpr b) {
+      return EmitBinary(a, b, op, op, pre);
+    };
+    auto select = [&](PrimExpr valid, PrimExpr index) {
+      return EmitBind("shuffle_index",
+                      Call(lanes.dtype(), VmiOp("vsel"), {valid, index, lanes}),
+                      pre);
+    };
+    auto both = [&](PrimExpr a, PrimExpr b) {
+      return CombineBool(
+          a, b, [](const PrimExpr &a, const PrimExpr &b) { return a && b; },
+          "vand", pre);
+    };
+    PrimExpr offset = ConvertExpr(plan.offset, pre);
+    PrimExpr width = ConvertExpr(plan.width, pre);
+    PrimExpr low;
+    if (const auto *w = as_const_int(plan.width)) {
+      low = Integer(*w - 1);
+    } else {
+      width = ToVmiWidth(width, lanes_, pre);
+      low = binary("vsub", width, Integer(1));
+    }
+    PrimExpr index;
+    if (call->op.same_as(tl::shfl_sync())) {
+      PrimExpr base =
+          binary("vand", lanes, binary("vsub", Integer(lanes_ - 1), low));
+      if (!plan.within_width)
+        offset = binary("vand", ToVmiWidth(offset, lanes_, pre), low);
+      index = binary("vadd", base, offset);
+    } else if (call->op.same_as(tl::shfl_xor_sync())) {
+      index = binary("vxor", lanes, offset);
+      // The butterfly clamp permits earlier subgroups in the same vector.
+      if (!plan.within_width) {
+        PrimExpr upper = binary("vor", lanes, low);
+        PrimExpr valid = EmitCompare(index, upper, "le", pre);
+        valid = both(valid, EmitCompare(index, Integer(0), "ge", pre));
+        index = select(valid, index);
+      }
+    } else {
+      const bool down = call->op.same_as(tl::shfl_down_sync());
+      PrimExpr local = binary("vand", lanes, low);
+      PrimExpr limit = down ? binary("vsub", width, offset) : offset;
+      PrimExpr valid = EmitCompare(local, limit, down ? "lt" : "ge", pre);
+      if (!plan.within_width) {
+        PrimExpr offset_lanes = ToVmiWidth(offset, lanes_, pre);
+        valid = both(valid, EmitCompare(offset_lanes, Integer(0), "ge", pre));
+      }
+      index = select(valid, binary(down ? "vadd" : "vsub", lanes, offset));
+    }
+
+    if (unit_mapping_.tail_lanes)
+      index = select(EmitCompare(index, active_extent_, "lt", pre), index);
+
+    // The register gather requires integer indices as wide as the data.
+    // Even for VL=256 every physical index fits in an unsigned byte.
+    int bits = call->dtype.bits();
+    if (bits < 32) {
+      DataType dtype = DataType::UInt(bits);
+      index = EmitBind("shuffle_offset",
+                       Call(dtype.with_lanes(lanes_), VmiOp("vcvt"), {index},
+                            {{"to_dtype", StringImm(TvmDtypeName(dtype))},
+                             {"saturate", StringImm("NOSAT")}}),
+                       pre);
+    }
+    if (plan.lane_only)
+      shuffle_indices_.push_back(
+          {call->op, bits, *as_const_int(plan.width), key, index});
+    return index;
   }
 
   PrimExpr ConvertBitOp(const Call &call, pto_analysis::PtoBitOp op,
@@ -2732,6 +2911,18 @@ private:
   pto::ValueInfoMap value_infos_;
   std::map<int64_t, Var> full_masks_;
   Array<Stmt> mask_prelude_;
+  struct ShuffleIndexEntry {
+    ObjectRef op;
+    int bits;
+    int64_t width;
+    PrimExpr offset;
+    PrimExpr index;
+  };
+  Optional<Var> shuffle_lanes_;
+  std::vector<Var> group_masks_;
+  Optional<Var> group_index_;
+  Var shuffle_lane_{"shuffle_lane", DataType::Int(32)};
+  std::vector<ShuffleIndexEntry> shuffle_indices_;
   pto::ParallelStorageQuery storage_;
   For current_unit_;
   std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual> promoted_;

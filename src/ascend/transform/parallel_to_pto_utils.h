@@ -158,8 +158,7 @@ struct PtoInverseMapping {
   /*! Logical extent E of the vectorized dimension (the original loop
    * extent, without padding). */
   int64_t logical_extent = 0;
-  /*! Padded extent P = ceil(E / L) * L of the fragment input space on the
-   * vectorized dimension. E == P for divisible extents. */
+  /*! Extent P = ceil(E / L) * L covered by the executed chunks. */
   int64_t padded_extent = 0;
   /*! Chunk count Q = P / L — the per-row chunk range of the vectorized
    * dimension (never the global position K*Q). */
@@ -216,6 +215,26 @@ struct PtoInverseMapping {
  * Parallel nest (2D). Throws PtoAnalysisError when the fragment is
  * missing, has an unsupported shape, or cannot be inverted. */
 PtoInverseMapping InvertPtoLaneLayout(const For &loop);
+
+/*! Minimum row count covering the logical extent in whole rows and chunks. */
+int64_t CheckedPtoFusedRows(int64_t extent, int64_t columns, int64_t lanes);
+
+bool IsPtoShuffle(const Call &call);
+bool ContainsPtoShuffle(const ObjectRef &node);
+
+/*! Shuffle indices are relative to a SIMD VF chunk. Only a lane-only
+ * permutation can be computed at VF entry. */
+struct PtoShufflePlan {
+  PrimExpr width;
+  PrimExpr offset;
+  bool lane_only;
+  bool within_width;
+};
+
+PtoShufflePlan PlanPtoShuffle(const Call &call,
+                              const PtoInverseMapping &mapping,
+                              const Map<Var, PrimExpr> &bind_env,
+                              arith::Analyzer *scope);
 
 /*! Validate a packed FP4 contiguous access (even start/strides/allocation). */
 void CheckPtoFp4Access(const MemoryAccess &access,
@@ -447,7 +466,18 @@ struct ReducerLayoutValues {
  * Arbitrary vector resizing requires an explicit future conversion rule. */
 WidthAdaptation PlanWidthAdaptation(const ValueInfo &value, int64_t lanes);
 
+struct PtoRegionScan;
+
+/*! Find ordinary VF-owned slots written inside a shuffle region's Parallel
+ * units. Such slots can hold one vector across units. */
+Array<Var> CollectPtoShuffleLocals(const SBlockNode *vf,
+                                   const PtoRegionScan &scan,
+                                   const ParallelStorageQuery &storage);
+
 struct PtoReducerStates {
+  // VF-owned scalar slots promoted alongside the reducer registers.
+  std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      shuffle_locals;
   Map<Var, int> buffer_versions;
   int64_t lanes{0};
   Map<Var, Buffer> accumulators;
@@ -461,10 +491,14 @@ int64_t LocalFillWidth(const Call &call, const ParallelStorageQuery &storage,
                        const PtoReducerStates &states, const ValueInfo &source,
                        arith::Analyzer *analyzer);
 PtoReducerStates CollectReducerStates(const SBlock &vf,
+                                      const PtoRegionScan &scan,
                                       const ParallelStorageQuery &storage,
                                       const Map<Var, int> &versions);
 PartialFragment ProjectPtoReducer(const Buffer &buffer,
                                   const PtoInverseMapping &mapping);
+bool IsPtoReducerProjection(const Buffer &buffer, const PrimExpr &output,
+                            const PtoInverseMapping &mapping,
+                            arith::Analyzer *analyzer);
 void CheckPtoReducerResult(const BufferRegion &result,
                            const Buffer &accumulator,
                            const PtoReducerLayoutPlan &plan,
@@ -760,6 +794,7 @@ struct PtoRegionScan {
    * A region without Parallel, direct reduce or fill/clear remains on the
    * existing hand-written VMI path. */
   bool has_any_parallel = false;
+  bool has_shuffle = false;
   /*! True when a direct reduce occurs anywhere in the region. */
   bool has_direct_reduce = false;
   /*! True when a region-level fill/clear occurs in the region. */

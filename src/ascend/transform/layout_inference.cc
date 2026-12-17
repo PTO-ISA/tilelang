@@ -824,7 +824,8 @@ private:
   // without a Parallel requiring lane conversion needs no lanes annotation
   // and gets no lane context, including explicit SIMD nests.
   bool PushPtoSimdVFContext(const SBlockNode *op) {
-    if (!pto::ScanPtoRegion(op->body).has_any_parallel) {
+    auto scan = pto::ScanPtoRegion(op->body);
+    if (!scan.has_any_parallel) {
       return false;
     }
     auto lanes_anno = op->annotations.Get("tl.simdvf_lanes");
@@ -848,6 +849,9 @@ private:
     Range lane_bounds = Range::FromMinExtent(make_zero(DataType::Int(32)),
                                              IntImm(DataType::Int(32), lanes));
     pto_simd_ctx_stack_.push_back({lane_bounds, {}});
+    for (const Var &data : pto::CollectPtoShuffleLocals(op, scan, pto_storage_))
+      pto_simd_ctx_stack_.back().values.results.emplace(
+          data, pto::ValueInfo::Vmi(lanes));
     PostOrderVisit(op->body, [&](const ObjectRef &node) {
       if (auto call = node.as<Call>();
           call && (*call)->op.same_as(FinalizeReducerV2Op::Get())) {
@@ -1112,9 +1116,10 @@ private:
       if (InsidePtoSimdVF() && !pto::UsesExplicitSIMD(op->body)) {
         // PTO lane layouts depend only on the nest and its lexical environment.
         For root = GetRef<For>(op);
+        const auto &vf = pto_simd_ctx_stack_.back();
         Fragment layout = pto::InferPtoParallelLayout(
-            root, CurrentPtoLaneBounds(), active_allocations_, buffer_versions_,
-            &analyzer_, pto_storage_, pto_simd_ctx_stack_.back().values);
+            root, vf.lane_bounds, active_allocations_, buffer_versions_,
+            &analyzer_, pto_storage_, vf.values);
         pto_loop_layouts_.Set(root, layout);
         PostOrderVisit(root->body, [&](const ObjectRef &node) {
           const auto *call = node.as<CallNode>();
@@ -1128,12 +1133,11 @@ private:
           annotated.CopyOnWrite()->annotations.Set(attr::kPtoParallelLoopLayout,
                                                    layout);
           auto mapping = pto::InvertPtoLaneLayout(annotated);
-          ICHECK(mapping.is_2d && buffer->shape.size() == 1 &&
-                 analyzer_.CanProveEqual(buffer->shape[0],
-                                         Integer(mapping.outer_extent)) &&
-                 update.indices.size() == 1 &&
-                 analyzer_.CanProveEqual(update.indices[0], mapping.outer_var))
-              << "PTO multi-output reducer requires acc[g] in Parallel(G, S)";
+          ICHECK(update.indices.size() == 1 &&
+                 pto::IsPtoReducerProjection(buffer, update.indices[0], mapping,
+                                             &analyzer_))
+              << "PTO multi-output reducer requires acc[g] in Parallel(G, S) "
+                 "or a supported grouped projection acc[i // S]";
           auto partial = pto::ProjectPtoReducer(buffer, mapping);
           pto_reducer_layouts_.Set(buffer, partial);
         });
