@@ -37,6 +37,7 @@
 
 #include "../../transform/common/attr.h"
 #include "parallel_to_pto_utils.h"
+#include "vmi_alloc.h"
 
 namespace tvm {
 namespace tl {
@@ -60,12 +61,16 @@ public:
     for (const auto &kv : f->buffer_map) {
       defs_.insert(kv.second->data.get());
     }
+    storage_.Build(f->body);
+    storage_.ValidateUses(f->body);
     CollectVolatileAllocs(f->body);
     pto::CollectHandleBindTargets(f->body, &handle_bind_targets_);
     VisitStmt(f->body);
   }
 
 private:
+  pto::ParallelStorageQuery storage_;
+
   // Function-level pre-scan for AllocBuffer nodes carrying the
   // tirx.volatile annotation. Presence of the annotation marks the
   // allocation volatile (PTO codegen semantics:
@@ -146,6 +151,15 @@ private:
 
     void VisitStmt_(const BufferStoreNode *op) final {
       CheckScope(op->buffer);
+      if (!in_parallel_ && parent_->storage_.IsPrivate(op->buffer->data)) {
+        parent_->storage_.CheckSlot(op->buffer, op->indices,
+                                    &parent_->analyzer_);
+        if (op->predicate.defined() || !op->value.dtype().is_scalar())
+          parent_->Fail("memory access",
+                        "expected scalar initialization of a Parallel local");
+        pto::CheckBroadcastDType(op->buffer->dtype,
+                                 "Parallel local initialization");
+      }
       // The base visitor skips the optional predicate; accesses inside it
       // must obey the same region rules.
       if (op->predicate.defined()) {
@@ -155,6 +169,9 @@ private:
     }
     void VisitExpr_(const BufferLoadNode *op) final {
       CheckScope(op->buffer);
+      if (!in_parallel_ && parent_->storage_.IsPrivate(op->buffer->data))
+        parent_->Fail("expression", "lane-private value outside T.Parallel: " +
+                                        op->buffer->name);
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
       }
@@ -237,10 +254,15 @@ private:
         oss << ")";
         parent_->Fail("region", oss.str());
       }
+      bool saved = in_parallel_;
+      in_parallel_ |=
+          op->kind == ForKind::kParallel && !pto::UsesExplicitSIMD(op->body);
       StmtExprVisitor::VisitStmt_(op);
+      in_parallel_ = saved;
     }
 
   private:
+    bool in_parallel_ = false;
     void CheckScope(const Buffer &buffer) {
       // A buffer declared over a pointer a handle Bind produced (Bind(q,
       // A.data); DeclBuffer(B, data=q)) is a view whose storage the lane
@@ -277,12 +299,11 @@ private:
             << buffer->name << "` has scope global); stage through UB first";
         parent_->Fail("memory access", oss.str());
       }
-      // The remaining scopes only support UB accesses. local /
-      // shared.l1 (L1) and other scopes are rejected.
-      if (scope != "shared" && scope != "shared.dyn") {
+      if (!parent_->storage_.IsOrdinary(buffer) && scope != "shared" &&
+          scope != "shared.dyn") {
         std::ostringstream oss;
         oss << "buffer `" << buffer->name << "` has scope `" << scope
-            << "`; only UB (shared/shared.dyn) accesses are supported";
+            << "`; expected UB or an ordinary Parallel local";
         parent_->Fail("memory access", oss.str());
       }
       if (!pto_analysis::IsSupportedElementDType(buffer->dtype)) {
@@ -516,7 +537,9 @@ private:
                     "nested blocks inside T.Parallel are not yet "
                     "supported");
     }
-    void VisitStmt_(const AllocBufferNode *) final {
+    void VisitStmt_(const AllocBufferNode *op) final {
+      if (parent_->storage_.IsPrivate(op->buffer->data))
+        return;
       parent_->Fail("loop structure",
                     "buffer allocation inside T.Parallel is not yet "
                     "supported");
@@ -561,7 +584,11 @@ private:
       // cast plans, operation types, lane classification). The access itself is
       // checked against the layout; a store does not become supported just
       // because the enclosing If/Serial is supported.
-      CheckComputeValue(op->value, "store value");
+      auto use = CheckComputeValue(op->value, "store value");
+      if (use == pto_analysis::LaneUse::kUniform &&
+          parent_->storage_.IsPrivate(op->buffer->data)) {
+        pto::CheckBroadcastDType(op->value.dtype(), "Parallel local write");
+      }
       VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate);
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
@@ -582,6 +609,7 @@ private:
     // definition environment, classification cache and guards.
     pto_analysis::LaneUseContext MakeLaneUseContext() {
       pto_analysis::LaneUseContext ctx;
+      ctx.storage = &parent_->storage_;
       ctx.loop_var = loop_var_;
       ctx.serial_var = serial_var_;
       ctx.mapping = mapping_;
@@ -1074,6 +1102,13 @@ private:
                             "load/store is not yet supported");
         }
       }
+      if (parent_->storage_.IsOrdinary(buffer)) {
+        parent_->storage_.CheckSlot(buffer, indices, &analyzer_, bind_env_);
+        if (is_write && !parent_->storage_.IsPrivate(buffer->data))
+          parent_->Fail("memory access",
+                        "external ordinary storage write: " + buffer->name);
+        return;
+      }
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, &analyzer_,
@@ -1087,8 +1122,8 @@ private:
           parent_->Fail("memory access", oss.str());
         }
         if (access.pattern == pto_analysis::AccessPattern::kLaneUniform &&
-            is_write) {
-          // Lane-uniform is only a load pattern.
+            is_write && mapping_.logical_extent != 1) {
+          // A singleton executes exactly one writer.
           std::ostringstream oss;
           oss << "buffer `" << buffer->name
               << "`: lane-uniform stores are not yet supported";
@@ -1261,6 +1296,22 @@ private:
     int64_t lanes = ReadLanes(op);
     current_lanes_ = lanes;
     SetRegionContext(); // refresh the region context with the lane count
+
+    for (const Buffer &buffer : storage_.PrivateAllocations(op)) {
+      storage_.CheckSlot(buffer, {Integer(0)}, &analyzer_);
+      if (buffer.scope() == "local.var")
+        pto::CheckBroadcastDType(buffer->dtype,
+                                 "default zero initialization of " +
+                                     std::string(buffer->name));
+      Buffer promoted = buffer;
+      promoted.CopyOnWrite()->dtype = buffer->dtype.with_lanes(lanes);
+      if (buffer.scope() == "local.var")
+        vmi::ValidateDataSlot(promoted.get(),
+                              "PTO Parallel private allocation");
+      else
+        vmi::ValidateDataArray(promoted.get(),
+                               "PTO Parallel private allocation");
+    }
 
     // Region-level checks across the whole converting region.
     RegionVisitor region_visitor(this);

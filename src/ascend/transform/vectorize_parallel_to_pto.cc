@@ -12,7 +12,7 @@
  *      layout's own Forward result is the single source of truth);
  *   2. build the chunk loop for q in [0, E/L), mapping the loop variable
  *      to q * L + lane;
- *   3. classify every access via the shared MemoryAccess analysis
+ *   3. classify UB accesses via the shared MemoryAccess analysis
  *      (continuous -> vload/vstore via tl.access_ptr(start, L, rw);
  *      lane-uniform -> scalar BufferLoad with lane bound to 0);
  *   4. convert the structured source statements recursively: If becomes
@@ -23,6 +23,10 @@
  *      every VMI with a return value is bound through EmitBind before use;
  *   6. delete the consumed layout annotation, keep the SIMD_VF block
  *      annotations, and leave no unconverted Parallel behind.
+ *
+ * A local written in any automatic Parallel in a VF is a single register
+ * shared by the units of that VF. Branches and tails merge into its current
+ * value under the active mask. A full overwrite requires no merge.
  *
  * Mask model. The converter tracks SSA references to runtime VMI masks; no
  * runtime mask stack is emitted. The unit's chunk/tail root mask is
@@ -84,6 +88,7 @@
 #include <vector>
 
 #include "parallel_to_pto_utils.h"
+#include "vmi_alloc.h"
 
 namespace tvm {
 namespace tl {
@@ -282,6 +287,7 @@ public:
   static PrimFunc Substitute(PrimFunc f, bool relaxed_minmax) {
     VectorizeParallelToPTOImpl mutator;
     mutator.relaxed_minmax_ = relaxed_minmax;
+    mutator.storage_.Build(f->body);
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = mutator.VisitStmt(f->body);
     return GetRef<PrimFunc>(fptr);
@@ -316,7 +322,8 @@ private:
       active_allocations_.push_back(buffer);
     }
     if (op->name_hint != "SIMD_VF" || !unit_mappings_.empty()) {
-      return StmtExprMutator::VisitStmt_(op);
+      auto block = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
+      return RemovePromotedAllocations(block);
     }
     // Shared region scan: the same implementation Verify uses, so
     // skip/reject/convert decisions cannot drift apart.
@@ -343,37 +350,79 @@ private:
       unit_mappings_.emplace(unit, std::move(mapping));
     }
 
-    Stmt new_body = region;
+    // Keep the mapping alive across ConvertUnit and ConvertScoped resets.
+    lanes_ = unit_mappings_.at(scan.units.front()).lanes;
+    Array<Stmt> prologue;
     if (any_divisible) {
-      // Verify enforces the same lane count across all units in the VF.
-      const int lanes =
-          static_cast<int>(unit_mappings_.at(scan.units.front()).lanes);
-      shared_mask_ = Var("mask", DataType::Bool(lanes));
-      IntImm size(DataType::Int(32), lanes);
-      PrimExpr mask_value = Call(shared_mask_.dtype(), VmiOp("create_mask"),
-                                 {size}, {{"size", size}});
-      // VPTO rejects pset values crossing the vecscope boundary.
-      const auto *scope_attr = new_body.as<AttrStmtNode>();
-      if (scope_attr && scope_attr->attr_key == "tl.simdvf_scope") {
-        new_body = AttrStmt(
-            scope_attr->node, scope_attr->attr_key, scope_attr->value,
-            SeqStmt::Flatten(Bind(shared_mask_, mask_value), scope_attr->body));
-      } else {
-        new_body = SeqStmt::Flatten(Bind(shared_mask_, mask_value), new_body);
+      shared_mask_ = Var("mask", DataType::Bool(lanes_));
+      IntImm size(DataType::Int(32), lanes_);
+      prologue.push_back(
+          Bind(shared_mask_, Call(shared_mask_.dtype(), VmiOp("create_mask"),
+                                  {size}, {{"size", size}})));
+    }
+    for (const Buffer &old : storage_.PrivateAllocations(op)) {
+      Buffer slot = decl_buffer(old->shape, old->dtype.with_lanes(lanes_),
+                                old->name + "_v", old.scope());
+      promoted_.Set(old->data, slot);
+      bool scalar = old.scope() == "local.var";
+      prologue.push_back(
+          AllocBuffer(slot, {{attr::kVmiAllocKind,
+                              String(scalar ? attr::kVmiAllocKindData
+                                            : attr::kVmiAllocKindDataArray)}}));
+      if (scalar) {
+        PrimExpr zero =
+            BroadcastToLanes("zero", make_zero(old->dtype), &prologue);
+        prologue.push_back(BufferStore(slot, zero, {Integer(0)}));
       }
     }
-    // Visit the owners in lexical order so each unit sees the allocations
-    // in scope at its definition, including those inside the SIMD_VF.
-    new_body = VisitStmt(new_body);
+    Stmt new_body = VisitStmt(region);
+    if (!prologue.empty()) {
+      // Keep register values and masks inside the target vecscope.
+      const auto *scope = new_body.as<AttrStmtNode>();
+      if (scope && scope->attr_key == "tl.simdvf_scope") {
+        prologue.push_back(scope->body);
+        new_body = AttrStmt(scope->node, scope->attr_key, scope->value,
+                            SeqStmt::Flatten(prologue));
+      } else {
+        prologue.push_back(new_body);
+        new_body = SeqStmt::Flatten(prologue);
+      }
+    }
     unit_mappings_.clear();
+    promoted_.clear();
     SBlock block = GetRef<SBlock>(op);
     block.CopyOnWrite()->body = std::move(new_body);
+    return RemovePromotedAllocations(block);
+  }
+
+  SBlock RemovePromotedAllocations(SBlock block) const {
+    Array<Buffer> kept;
+    for (const Buffer &b : block->alloc_buffers) {
+      if (!storage_.IsPrivate(b->data))
+        kept.push_back(b);
+    }
+    if (kept.size() != block->alloc_buffers.size()) {
+      block.CopyOnWrite()->alloc_buffers = std::move(kept);
+    }
     return block;
   }
 
   Stmt VisitStmt_(const AllocBufferNode *op) final {
+    if (storage_.IsPrivate(op->buffer->data))
+      return Evaluate(0);
     active_allocations_.push_back(op->buffer);
     return GetRef<Stmt>(op);
+  }
+
+  // Explicit initializers and resets between units execute in source order.
+  Stmt VisitStmt_(const BufferStoreNode *op) final {
+    if (!promoted_.count(op->buffer->data))
+      return StmtExprMutator::VisitStmt_(op);
+    Array<Stmt> seq;
+    PrimExpr value = BroadcastToLanes("init", op->value, &seq);
+    seq.push_back(
+        BufferStore(promoted_[op->buffer->data], value, {Integer(0)}));
+    return SeqStmt::Flatten(seq);
   }
 
   Stmt VisitStmt_(const ForNode *op) final {
@@ -792,6 +841,10 @@ private:
   }
 
   void ConvertBody(const Stmt &body, Array<Stmt> *out) {
+    if (const auto *alloc = body.as<AllocBufferNode>()) {
+      ICHECK(storage_.IsPrivate(alloc->buffer->data));
+      return;
+    }
     if (const auto *seq = body.as<SeqStmtNode>()) {
       for (const auto &s : seq->seq) {
         ConvertBody(s, out);
@@ -817,10 +870,29 @@ private:
       // The access is unconditional within the current branch's active mask.
       Array<Stmt> pre;
       PrimExpr value = ConvertExpr(store->value, &pre);
+      if (promoted_.count(store->buffer->data)) {
+        Buffer slot = promoted_[store->buffer->data];
+        if (value.dtype().is_scalar())
+          value = BroadcastToLanes("brc", value, &pre);
+        ICHECK_EQ(value.dtype(), slot->dtype);
+        if (unit_mapping_.tail_lanes || !active_mask_.same_as(mask_var_)) {
+          // A branch or a partial chunk must preserve inactive lanes even
+          // when this is the last assignment in the unit.
+          PrimExpr old = BufferLoad(slot, {Integer(0)});
+          value = MergeLocal(value, old, &pre);
+        }
+        for (const auto &s : pre)
+          out->push_back(s);
+        InvalidateFloorReads(store->buffer->data);
+        out->push_back(BufferStore(slot, value, {Integer(0)}));
+        return;
+      }
       auto access = pto_analysis::AnalyzeBufferAccess(
           store->buffer, store->indices, /*is_write=*/true, loop_var_,
           CurrentMapping(), &analyzer_, bind_env_);
-      if (access.pattern == pto_analysis::AccessPattern::kContinuous) {
+      if (access.pattern == pto_analysis::AccessPattern::kContinuous ||
+          (access.pattern == pto_analysis::AccessPattern::kLaneUniform &&
+           unit_mapping_.logical_extent == 1)) {
         if (value.dtype().lanes() == 1) {
           value = BroadcastToLanes("vbrc_val", value, &pre);
         }
@@ -845,15 +917,10 @@ private:
             Call(DataType::Void(), VmiOp("vstore"),
                  {value, ptr, IntImm(DataType::Int(32), 0), active_mask_})));
       } else {
-        // Verify rejects lane-uniform stores (the current
-        // support boundary), so this branch is unreachable. Treat any
-        // survivor as an internal error, same style as the wrapper
-        // checks above.
         ICHECK(false)
-            << "[VectorizeParallelToPTO] internal error: lane-uniform store `"
-            << store->buffer->name
-            << "` passed Verify; lane-uniform stores must be rejected by "
-               "VerifyParallelToPTO";
+            << "[VectorizeParallelToPTO] multiple lanes store to the same "
+               "address in buffer "
+            << store->buffer->name;
       }
       return;
     }
@@ -1036,6 +1103,12 @@ private:
   // ------------------------------------------------------------------
   PrimExpr ConvertExpr(const PrimExpr &expr, Array<Stmt> *pre) {
     if (const auto *load = expr.as<BufferLoadNode>()) {
+      if (storage_.IsOrdinary(load->buffer)) {
+        Buffer slot = promoted_.count(load->buffer->data)
+                          ? promoted_[load->buffer->data]
+                          : load->buffer;
+        return EmitBind("local_snapshot", BufferLoad(slot, {Integer(0)}), pre);
+      }
       auto access = pto_analysis::AnalyzeBufferAccess(
           load->buffer, load->indices, /*is_write=*/false, loop_var_,
           CurrentMapping(), &analyzer_, bind_env_);
@@ -1554,10 +1627,10 @@ private:
       if (!vector) {
         return Call(dtype, call->op, {value}, call->span);
       }
-      return EmitBind(
-          "vnot",
-          Call(VectorDType(dtype, lanes_), VmiOp("vnot"), {value, active_mask_}),
-          pre);
+      return EmitBind("vnot",
+                      Call(VectorDType(dtype, lanes_), VmiOp("vnot"),
+                           {value, active_mask_}),
+                      pre);
     }
     PrimExpr rhs = ConvertExpr(call->args[1], pre);
     const bool rhs_vector = rhs.dtype().lanes() > 1;
@@ -1684,6 +1757,23 @@ private:
     return os.str();
   }
 
+  PrimExpr MergeLocal(PrimExpr value, PrimExpr old, Array<Stmt> *pre) {
+    DataType elem = value.dtype().element_of();
+    if (!pto::IsSupportedFloat8(elem))
+      return EmitSelectValues(active_mask_, value, old, pre);
+    // A5 can select bytes directly. Preserve FP8 payloads, including NaNs.
+    auto bits = [&](PrimExpr input, DataType to) {
+      return EmitBind("bits",
+                      Call(VectorDType(to, lanes_), VmiOp("vinterpret_cast"),
+                           {input},
+                           {{"to_dtype", StringImm(TvmDtypeName(to))}}),
+                      pre);
+    };
+    auto lhs = bits(value, DataType::UInt(8));
+    auto rhs = bits(old, DataType::UInt(8));
+    return bits(EmitSelectValues(active_mask_, lhs, rhs, pre), elem);
+  }
+
   // Broadcast a lane-uniform scalar to the current lane count (vbrc).
   PrimExpr BroadcastToLanes(const char *tag, const PrimExpr &scalar,
                             Array<Stmt> *pre) {
@@ -1701,6 +1791,8 @@ private:
     return result;
   }
 
+  pto::ParallelStorageQuery storage_;
+  Map<Var, Buffer> promoted_;
   arith::Analyzer analyzer_;
   std::unordered_map<For, pto_analysis::PtoInverseMapping, ObjectPtrHash,
                      ObjectPtrEqual>

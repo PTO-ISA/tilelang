@@ -1,0 +1,169 @@
+#include "ascend/pto_parallel_storage.h"
+
+#include "ascend/layout/pto_index_analysis.h"
+#include "ascend/transform/parallel_to_pto_utils.h"
+#include "ascend/transform/vmi_alloc.h"
+#include <tvm/tirx/builtin.h>
+#include <tvm/tirx/op.h>
+#include <tvm/tirx/stmt_functor.h>
+
+namespace tvm::tl::pto {
+using namespace tirx;
+using namespace ffi;
+
+bool ParallelStorageQuery::IsOrdinary(const Buffer &buffer) const {
+  return locals_.count(buffer->data.get());
+}
+
+void ParallelStorageQuery::Build(const Stmt &body) {
+  locals_.clear();
+  written_.clear();
+  private_.clear();
+  vmi::AllocMarkers markers;
+  vmi::CollectAllocMarkers(body, &markers, "PTO Parallel storage");
+
+  class Collector : public StmtVisitor {
+  public:
+    Collector(ParallelStorageQuery *query, const vmi::AllocMarkers &markers)
+        : query(query), markers(markers) {}
+
+    void Add(const Buffer &buffer) {
+      if ((buffer.scope() != "local.var" && buffer.scope() != "local") ||
+          markers.kinds.count(buffer->data))
+        return;
+      auto [it, inserted] =
+          query->locals_.emplace(buffer->data.get(), Local{buffer, vf});
+      if (inserted)
+        order.push_back(buffer);
+      else
+        ICHECK(it->second.vf == vf && it->second.buffer.same_as(buffer))
+            << "PTO Parallel conflicting allocations for " << buffer->name;
+    }
+    void VisitStmt_(const SBlockNode *op) final {
+      auto saved = vf;
+      if (op->name_hint == "SIMD_VF")
+        vf = op;
+      for (const Buffer &b : op->alloc_buffers)
+        Add(b);
+      StmtVisitor::VisitStmt_(op);
+      vf = saved;
+    }
+    void VisitStmt_(const AllocBufferNode *op) final { Add(op->buffer); }
+    void VisitStmt_(const ForNode *op) final {
+      bool saved = parallel;
+      if (vf && !parallel && op->kind == ForKind::kParallel &&
+          !UsesExplicitSIMD(op->body)) {
+        parallel = true;
+        // Also remember converting regions that only read ordinary locals.
+        query->private_.try_emplace(vf);
+      }
+      StmtVisitor::VisitStmt_(op);
+      parallel = saved;
+    }
+    void VisitStmt_(const BufferStoreNode *op) final {
+      if (!parallel)
+        return;
+      auto it = query->locals_.find(op->buffer->data.get());
+      if (it != query->locals_.end() && it->second.vf == vf)
+        query->written_.insert(op->buffer->data.get());
+    }
+    ParallelStorageQuery *query;
+    const vmi::AllocMarkers &markers;
+    const SBlockNode *vf = nullptr;
+    bool parallel = false;
+    Array<Buffer> order;
+  };
+  Collector collector(this, markers);
+  collector(body);
+  for (const Buffer &b : collector.order) {
+    if (IsPrivate(b->data))
+      private_[locals_.at(b->data.get()).vf].push_back(b);
+  }
+}
+
+const Array<Buffer> &
+ParallelStorageQuery::PrivateAllocations(const SBlockNode *vf) const {
+  static const Array<Buffer> empty;
+  auto it = private_.find(vf);
+  return it == private_.end() ? empty : it->second;
+}
+
+void ParallelStorageQuery::CheckSlot(const Buffer &b,
+                                     const Array<PrimExpr> &indices,
+                                     arith::Analyzer *analyzer,
+                                     const Map<Var, PrimExpr> &binds) const {
+  const Buffer &a = locals_.at(b->data.get()).buffer;
+  ICHECK(a->shape.size() == 1 && analyzer->CanProveEqual(a->shape[0], 1))
+      << "PTO Parallel ordinary storage requires shape (1,): " << b->name;
+  ICHECK(indices.size() == 1 && b->shape.size() == 1 &&
+         analyzer->CanProveEqual(b->shape[0], 1) && a->dtype.is_scalar() &&
+         a->dtype == b->dtype && a.scope() == b.scope() &&
+         analyzer->CanProveEqual(a->elem_offset, b->elem_offset) &&
+         a->strides.size() == b->strides.size() &&
+         (a->strides.empty() ||
+          analyzer->CanProveEqual(a->strides[0], b->strides[0])))
+      << "PTO Parallel incompatible ordinary access view: " << b->name;
+  auto idx = ResolveIndexAliases(indices[0], binds);
+  ICHECK(idx.defined() && IsSupportedAddressExpr(idx.value()) &&
+         is_zero(analyzer->Simplify(idx.value())))
+      << "PTO Parallel ordinary slot must be constant zero: " << b->name;
+}
+
+// Check the entire function, including uses after leaving a converting VF.
+// A private address cannot escape the replacement of its scalar allocation.
+void ParallelStorageQuery::ValidateUses(const Stmt &body) const {
+  if (private_.empty() || locals_.empty())
+    return;
+  class Uses : public StmtExprVisitor {
+  public:
+    explicit Uses(const ParallelStorageQuery *query) : query(query) {}
+    void VisitStmt_(const SBlockNode *op) final {
+      auto saved = vf;
+      if (op->name_hint == "SIMD_VF")
+        vf = op;
+      StmtExprVisitor::VisitStmt_(op);
+      vf = saved;
+    }
+    void Check(const Buffer &b) {
+      auto it = query->locals_.find(b->data.get());
+      if (it != query->locals_.end() && it->second.vf &&
+          (query->private_.count(it->second.vf) || query->private_.count(vf))) {
+        ICHECK(it->second.vf == vf)
+            << "PTO Parallel local used outside its SIMD_VF: " << b->name;
+      }
+    }
+    void VisitStmt_(const BufferStoreNode *op) final {
+      Check(op->buffer);
+      StmtExprVisitor::VisitStmt_(op);
+      if (op->predicate.defined())
+        VisitExpr(op->predicate.value());
+    }
+    void VisitExpr_(const BufferLoadNode *op) final {
+      Check(op->buffer);
+      StmtExprVisitor::VisitExpr_(op);
+      if (op->predicate.defined())
+        VisitExpr(op->predicate.value());
+    }
+    void VisitExpr_(const CallNode *op) final {
+      // Both intrinsics encode an address as a BufferLoad rather than a raw
+      // data Var. A promoted register no longer has an addressable allocation.
+      if ((op->op.same_as(builtin::address_of()) ||
+           op->op.same_as(tl::access_ptr())) &&
+          !op->args.empty()) {
+        if (const auto *load = op->args[0].as<BufferLoadNode>()) {
+          ICHECK(!query->IsPrivate(load->buffer->data))
+              << "PTO Parallel private address escape: " << load->buffer->name;
+        }
+      }
+      StmtExprVisitor::VisitExpr_(op);
+    }
+    void VisitExpr_(const VarNode *op) final {
+      ICHECK(!query->written_.count(op))
+          << "PTO Parallel private address escape: " << op->name_hint;
+    }
+    const ParallelStorageQuery *query;
+    const SBlockNode *vf = nullptr;
+  };
+  Uses(this)(body);
+}
+} // namespace tvm::tl::pto
