@@ -402,7 +402,8 @@ private:
     // skip/reject/convert decisions cannot drift apart.
     const Stmt &region = op->body;
     pto_analysis::PtoRegionScan scan = pto_analysis::ScanPtoRegion(region);
-    if (!scan.has_any_parallel && !scan.has_direct_reduce && !scan.has_fill) {
+    if (!scan.has_any_parallel && !scan.has_direct_reduce && !scan.has_fill &&
+        !scan.has_region_float_math) {
       // Pure hand-written VMI region (possibly with control flow): skipped
       // by both passes; no lanes annotation needed.
       return StmtExprMutator::VisitStmt_(op);
@@ -559,6 +560,29 @@ private:
         pre);
   }
 
+  PrimExpr EmitLoad(const BufferLoad &load, int64_t width, Array<Stmt> *pre) {
+    PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
+                        {load, Integer(width), Integer(1)});
+    return EmitBind("vload",
+                    Call(load.dtype().with_lanes(width), VmiOp("vload"),
+                         {ptr, Integer(0)}, {{"size", Integer(width)}}),
+                    pre);
+  }
+
+  PrimExpr EmitFloatOp(const pto::PtoArithmeticOp &op,
+                       const Array<PrimExpr> &args, Array<Stmt> *pre) {
+    // An ordinary float ALU instruction cannot execute inside an A5 VF.
+    // A uniform runtime value has one result; broadcast only at a wider use.
+    int64_t width = 1;
+    for (const PrimExpr &arg : args)
+      width = std::max(width, Info(arg).logical_lanes);
+    auto operands = args.Map(
+        [&](const PrimExpr &arg) { return ToVmiWidth(arg, width, pre); });
+    operands.push_back(width == 1 ? GetFullMask(1) : ActiveMask());
+    return EmitBind(op.name,
+                    Call(operands[0].dtype(), VmiOp(op.name), operands), pre);
+  }
+
   PrimExpr ReadRegionValue(const PrimExpr &source, Array<Stmt> *pre) {
     if (const auto *load = source.as<BufferLoadNode>()) {
       auto it = vf_buffers_.find(load->buffer->data);
@@ -575,6 +599,112 @@ private:
         return mapped.value();
     }
     return source;
+  }
+
+  PrimExpr EmitCast(const CastNode *cast, const PrimExpr &value, bool point,
+                    Array<Stmt> *pre) {
+    pto_analysis::CastContext context;
+    context.allow_point_float_conversion = point;
+    int64_t cast_lanes = Info(value).logical_lanes;
+    if (Info(value).kind == pto::ValueKind::kScalar) {
+      context.value_kind = pto_analysis::CastValueKind::kScalar;
+      context.logical_lanes = 1;
+    } else {
+      ICHECK(value.dtype().lanes() == 1 || value.dtype().lanes() == lanes_)
+          << "[VectorizeParallelToPTO] internal error: Cast input has "
+             "unexpected lanes "
+          << value.dtype().lanes() << " (current VL " << lanes_ << ")";
+      context.value_kind = pto_analysis::CastValueKind::kVectorVmi;
+      context.logical_lanes = cast_lanes;
+    }
+    ICHECK_EQ(value.dtype().element_of(), cast->value.dtype())
+        << "[VectorizeParallelToPTO] internal error: converted Cast input "
+           "element type "
+        << value.dtype().element_of() << " does not match the original "
+        << cast->value.dtype();
+    std::string plan_why;
+    auto plan = pto_analysis::PlanValueCast(cast, context, &plan_why);
+    ICHECK(plan.has_value())
+        << "[VectorizeParallelToPTO] internal error: Cast passed Verify "
+           "without a conversion plan: "
+        << plan_why;
+    if (const auto *scalar =
+            std::get_if<pto_analysis::ScalarCastPlan>(&plan.value())) {
+      ICHECK_EQ(value.dtype().lanes(), 1)
+          << "[VectorizeParallelToPTO] internal error: scalar Cast plan "
+             "for a vector input";
+      if (scalar->action == pto_analysis::ScalarCastAction::kKeepInput) {
+        return value;
+      }
+      // Rebuild the ordinary scalar Cast with the validated annotations and
+      // the original span; the scalar lowering itself is unchanged.
+      return Cast(cast->dtype, value, scalar->annotations, cast->span);
+    }
+    const auto &vector = std::get<pto_analysis::VectorCastPlan>(plan.value());
+    PrimExpr current = value;
+    for (const auto &step : vector.steps) {
+      ICHECK_EQ(current.dtype().element_of(), step.from)
+          << "[VectorizeParallelToPTO] internal error: Cast step expects "
+          << step.from << ", got " << current.dtype().element_of();
+      if (step.op == pto_analysis::VectorCastOp::kClampToInt8) {
+        auto bound = [&](const char *op, int value) {
+          return EmitBind(
+              op,
+              Call(current.dtype(), VmiOp(op),
+                   {current, IntImm(step.from, value), ActiveMask()}),
+              pre);
+        };
+        current = bound("vmaxs", -128);
+        current = bound("vmins", 127);
+        continue;
+      }
+      Map<String, ObjectRef> attrs;
+      attrs.Set("to_dtype", StringImm(TvmDtypeName(step.to)));
+      Call call;
+      if (step.op == pto_analysis::VectorCastOp::kIntegerReinterpret) {
+        call = Call(VectorDType(step.to, cast_lanes), VmiOp("vinterpret_cast"),
+                    {current}, attrs);
+      } else {
+        if (!step.saturate.empty()) {
+          attrs.Set("saturate", StringImm(step.saturate));
+        }
+        if (!step.rounding.empty()) {
+          attrs.Set("rounding", StringImm(step.rounding));
+        }
+        call = Call(VectorDType(step.to, cast_lanes), VmiOp("vcvt"), {current},
+                    attrs);
+      }
+      current = EmitBind("cast", call, pre);
+    }
+    // Zero steps is the proven identity; a final type check keeps every
+    // multi-step chain honest (source convert once, dtype/VL continuous).
+    ICHECK_EQ(current.dtype(), VectorDType(cast->dtype, cast_lanes))
+        << "[VectorizeParallelToPTO] internal error: Cast plan ended at "
+        << current.dtype() << ", expected "
+        << VectorDType(cast->dtype, cast_lanes);
+    return current;
+  }
+  PrimExpr ConvertRegionValue(const PrimExpr &expr, Array<Stmt> *pre) {
+    if (pto::IsPtoFloatToIndex(expr)) {
+      const auto *cast = expr.as<CastNode>();
+      PrimExpr value = ConvertRegionValue(cast->value, pre);
+      return EmitCast(cast, ToVmiWidth(value, 1, pre), false, pre);
+    }
+    if (auto op = pto::MatchPtoRegionOp(expr)) {
+      Array<PrimExpr> args;
+      for (const auto &arg : op->operands) {
+        if (const auto *load = arg.as<BufferLoadNode>();
+            load && pto::IsFloatFamily(expr.dtype()) &&
+            pto::IsOrdinaryUbScope(load->buffer.scope()))
+          args.push_back(EmitLoad(GetRef<BufferLoad>(load), 1, pre));
+        else
+          args.push_back(ConvertRegionValue(arg, pre));
+      }
+      if (!pto::IsFloatFamily(expr.dtype()))
+        return EmitBinary(args[0], args[1], op->name, op->name, pre);
+      return EmitFloatOp(*op, args, pre);
+    }
+    return ReadRegionValue(expr, pre);
   }
 
   Stmt ConvertPtoFinalize(const PtoFinalizeReducerOp &op) {
@@ -1112,6 +1242,9 @@ private:
         pto::SetPtoIndexStorage(&mapping, storage_.PrivateAllocations(unit),
                                 reducers_.storage_values, active_allocations_,
                                 buffer_versions_);
+        for (const auto &[var, info] : value_infos_)
+          if (info.IsVmi())
+            mapping.vmi_registers[var.get()] = info.logical_lanes;
         result = ConvertUnit(unit, mapping);
         Array<Stmt> declarations;
         for (const auto &old : storage_.PrivateAllocations(unit))
@@ -1152,11 +1285,13 @@ private:
     }
     if (const auto *bind = stmt.as<BindNode>()) {
       Array<Stmt> out;
-      if (reducers_.accumulators.empty())
+      if (reducers_.accumulators.empty() &&
+          !pto::NeedsRegionValueLowering(bind->value, value_infos_))
         return stmt;
-      auto value = ReadRegionValue(bind->value, &out);
+      auto value = ConvertRegionValue(bind->value, &out);
       Var replacement = bind->var;
-      bind_env_.Set(bind->var, bind->value);
+      if (!Info(value).IsVmi())
+        bind_env_.Set(bind->var, bind->value);
       value_map_.Set(bind->var, replacement);
       value_infos_[replacement] = Info(value);
       out.push_back(Bind(replacement, value));
@@ -1177,9 +1312,10 @@ private:
     }
     if (const auto *store = stmt.as<BufferStoreNode>()) {
       Array<Stmt> out;
-      if (reducers_.accumulators.empty())
+      if (reducers_.accumulators.empty() &&
+          !pto::NeedsRegionValueLowering(store->value, value_infos_))
         return stmt;
-      PrimExpr value = ReadRegionValue(store->value, &out);
+      PrimExpr value = ConvertRegionValue(store->value, &out);
       auto data = store->buffer->data;
       bool seed = false;
       for (const auto &site : reducers_.finalizes)
@@ -1426,7 +1562,7 @@ private:
           needs_vmi |= Info(mapped.value()).IsVmi();
       }
     });
-    if (needs_vmi)
+    if (needs_vmi || pto::NeedsVmiIndexValue(expr, unit_mapping_, bind_env_))
       return false;
     return pto_analysis::IsPtoLaneUniform(simplified, loop_var_, unit_mapping_,
                                           bind_env_);
@@ -1835,16 +1971,16 @@ private:
                buffer_versions_, analyzer_, /*check_slot_span=*/false));
       if (continuous || (access.pattern == pto::AccessPattern::kLaneUniform &&
                          unit_mapping_.logical_extent == 1 &&
-                         is_zero(access.original_offset))) {
+                         (point_store || is_zero(access.original_offset)))) {
         Array<PrimExpr> starts = access.start_indices.Map(
             [&](const PrimExpr &index) { return BindChunkToQ(index); });
         const int64_t extent = point_store ? 1 : lanes_;
-        PrimExpr ptr =
-            Call(DataType::Handle(), tl::access_ptr(),
-                 {ScalarBufferLoad(store->buffer, starts),
-                  active_extent_.defined() ? active_extent_
-                                           : PrimExpr(Integer(extent)),
-                  Integer(2)});
+        PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
+                            {ScalarBufferLoad(store->buffer, starts),
+                             !point_store && active_extent_.defined()
+                                 ? active_extent_
+                                 : PrimExpr(Integer(extent)),
+                             Integer(2)});
         Array<PrimExpr> args = {ToVmiWidth(value, extent, &pre), ptr,
                                 Integer(0)};
         if (!point_store) {
@@ -1995,20 +2131,22 @@ private:
       auto access = pto_analysis::AnalyzeBufferAccess(
           load->buffer, load->indices, /*is_write=*/false, loop_var_,
           unit_mapping_, bind_env_, analyzer_);
-      if (access.pattern == pto_analysis::AccessPattern::kContinuous ||
-          (access.pattern == pto_analysis::AccessPattern::kLaneUniform &&
-           unit_mapping_.logical_extent == 1 &&
-           is_zero(access.original_offset))) {
+      if (int64_t width =
+              access.VectorLoadWidth(unit_mapping_.logical_extent, lanes_)) {
         Array<PrimExpr> starts = access.start_indices.Map(
             [&](const PrimExpr &index) { return BindChunkToQ(index); });
-        PrimExpr width = Integer(lanes_);
+        if (width == 1)
+          return EmitLoad(
+              Downcast<BufferLoad>(ScalarBufferLoad(load->buffer, starts)), 1,
+              pre);
+        PrimExpr size = Integer(width);
         PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
                             {ScalarBufferLoad(load->buffer, starts),
-                             active_extent_.defined() ? active_extent_ : width,
+                             active_extent_.defined() ? active_extent_ : size,
                              Integer(1)});
         return EmitBind("vload",
-                        Call(VectorDType(load->dtype, lanes_), VmiOp("vload"),
-                             {ptr, Integer(0)}, {{"size", width}}),
+                        Call(VectorDType(load->dtype, width), VmiOp("vload"),
+                             {ptr, Integer(0)}, {{"size", size}}),
                         pre);
       }
       if (access.pattern == pto_analysis::AccessPattern::kGroupedRead) {
@@ -2089,6 +2227,11 @@ private:
     }
     if (expr.as<IntImmNode>() || expr.as<FloatImmNode>()) {
       return expr;
+    }
+    if (auto op = pto::MatchPtoFloatOp(expr)) {
+      auto args = op->operands.Map(
+          [&](const PrimExpr &arg) { return ConvertExpr(arg, pre); });
+      return EmitFloatOp(*op, args, pre);
     }
     if (const auto *add = expr.as<AddNode>()) {
       return ConvertBinary(add->a, add->b, "vadd", pre);
@@ -2191,85 +2334,9 @@ private:
       // Convert the input exactly once, then plan from the explicit shape of
       // that converted input (the original Cast carries the element types).
       PrimExpr value = ConvertExpr(cast->value, pre);
-      pto_analysis::CastContext context;
-      int64_t cast_lanes = Info(value).logical_lanes;
-      if (Info(value).kind == pto::ValueKind::kScalar) {
-        context.value_kind = pto_analysis::CastValueKind::kScalar;
-        context.logical_lanes = 1;
-      } else {
-        ICHECK(value.dtype().lanes() == 1 || value.dtype().lanes() == lanes_)
-            << "[VectorizeParallelToPTO] internal error: Cast input has "
-               "unexpected lanes "
-            << value.dtype().lanes() << " (current VL " << lanes_ << ")";
-        context.value_kind = pto_analysis::CastValueKind::kVectorVmi;
-        context.logical_lanes = cast_lanes;
-      }
-      ICHECK_EQ(value.dtype().element_of(), cast->value.dtype())
-          << "[VectorizeParallelToPTO] internal error: converted Cast input "
-             "element type "
-          << value.dtype().element_of() << " does not match the original "
-          << cast->value.dtype();
-      std::string plan_why;
-      auto plan = pto_analysis::PlanValueCast(cast, context, &plan_why);
-      ICHECK(plan.has_value())
-          << "[VectorizeParallelToPTO] internal error: Cast passed Verify "
-             "without a conversion plan: "
-          << plan_why;
-      if (const auto *scalar =
-              std::get_if<pto_analysis::ScalarCastPlan>(&plan.value())) {
-        ICHECK_EQ(value.dtype().lanes(), 1)
-            << "[VectorizeParallelToPTO] internal error: scalar Cast plan "
-               "for a vector input";
-        if (scalar->action == pto_analysis::ScalarCastAction::kKeepInput) {
-          return value;
-        }
-        // Rebuild the ordinary scalar Cast with the validated annotations and
-        // the original span; the scalar lowering itself is unchanged.
-        return Cast(cast->dtype, value, scalar->annotations, cast->span);
-      }
-      const auto &vector = std::get<pto_analysis::VectorCastPlan>(plan.value());
-      PrimExpr current = value;
-      for (const auto &step : vector.steps) {
-        ICHECK_EQ(current.dtype().element_of(), step.from)
-            << "[VectorizeParallelToPTO] internal error: Cast step expects "
-            << step.from << ", got " << current.dtype().element_of();
-        if (step.op == pto_analysis::VectorCastOp::kClampToInt8) {
-          auto bound = [&](const char *op, int value) {
-            return EmitBind(
-                op,
-                Call(current.dtype(), VmiOp(op),
-                     {current, IntImm(step.from, value), ActiveMask()}),
-                pre);
-          };
-          current = bound("vmaxs", -128);
-          current = bound("vmins", 127);
-          continue;
-        }
-        Map<String, ObjectRef> attrs;
-        attrs.Set("to_dtype", StringImm(TvmDtypeName(step.to)));
-        Call call;
-        if (step.op == pto_analysis::VectorCastOp::kIntegerReinterpret) {
-          call = Call(VectorDType(step.to, cast_lanes),
-                      VmiOp("vinterpret_cast"), {current}, attrs);
-        } else {
-          if (!step.saturate.empty()) {
-            attrs.Set("saturate", StringImm(step.saturate));
-          }
-          if (!step.rounding.empty()) {
-            attrs.Set("rounding", StringImm(step.rounding));
-          }
-          call = Call(VectorDType(step.to, cast_lanes), VmiOp("vcvt"),
-                      {current}, attrs);
-        }
-        current = EmitBind("cast", call, pre);
-      }
-      // Zero steps is the proven identity; a final type check keeps every
-      // multi-step chain honest (source convert once, dtype/VL continuous).
-      ICHECK_EQ(current.dtype(), VectorDType(cast->dtype, cast_lanes))
-          << "[VectorizeParallelToPTO] internal error: Cast plan ended at "
-          << current.dtype() << ", expected "
-          << VectorDType(cast->dtype, cast_lanes);
-      return current;
+      if (pto::IsPtoFloatToIndex(expr) && !Info(value).IsVmi())
+        value = ToVmiWidth(value, 1, pre);
+      return EmitCast(cast, value, unit_mapping_.logical_extent == 1, pre);
     }
     if (pto_analysis::IsPtoScalarCoordinate(expr, loop_var_, bind_env_,
                                             unit_mapping_)) {
