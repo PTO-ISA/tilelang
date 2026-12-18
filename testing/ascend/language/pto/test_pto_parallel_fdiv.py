@@ -271,3 +271,61 @@ def test_fdiv_uniform_run(dtype, ulp):
     kernel = tilelang.compile(_uniform(dtype, ulp), target="pto")
     kernel(x, out)
     assert (out.cpu() == 2).all()
+
+
+def _sigmoid_divisions(mode, lanes=64, extent=128):
+    @T.prim_func
+    def main(a: T.Tensor((128,), "float32"), out: T.Tensor((3, 128), "float32")):
+        with T.Kernel(1):
+            x = T.alloc_shared((128,), "float32")
+            z = T.alloc_shared((3, 128), "float32")
+            T.copy(a, x)
+            T.copy(out, z)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(extent):
+                    u = T.bind(x[i])
+                    v = T.min(u, 2.0) if mode == "clamp" else u
+                    d = T.exp(v if mode == "positive" else -v) + 1.0
+                    z[0, i] = T.fdiv(T.float32(1.0), d)
+                    if mode != "single":
+                        z[1, i] = T.fdiv(v + 2.0 if mode == "other" else v, d, ftz=mode != "ftz_false")
+                    if mode == "third":
+                        z[2, i] = d
+            T.copy(z, out)
+
+    return main
+
+
+@pytest.mark.parametrize("mode", ["single", "pair", "clamp"])
+def test_sigmoid_divisions_use_fused_residuals(mode):
+    source = _source(_sigmoid_divisions(mode))
+    count = 1 if mode == "single" else 2
+    assert source.count("pto.vmi.vdiv(") == count
+    assert source.count("pto.vmi.vmula(") == 2 * count
+    assert "precision_0ulp" not in source
+
+
+@pytest.mark.parametrize(
+    "mode,lanes,extent",
+    [("other", 64, 128), ("positive", 64, 128), ("third", 64, 128), ("ftz_false", 64, 128), ("pair", 128, 128), ("pair", 64, 97)],
+)
+def test_sigmoid_divisions_keep_unmatched_precision(mode, lanes, extent):
+    source = _source(_sigmoid_divisions(mode, lanes, extent))
+    assert "pto.vmi.vmula(" not in source
+    assert source.count('precision="precision_0ulp_ftz_') == 2
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("mode", ["pair", "clamp"])
+def test_sigmoid_divisions_match_generic_ftz(mode):
+    import torch
+
+    # A partial final chunk forces the generic precise divide on both chunks.
+    tiny = torch.finfo(torch.float32).tiny
+    values = [-0.0, 0.0, -tiny, tiny / 2, -3.0, 2**-23, -87.3365478515625, 90.0, -90.0, 3.0]
+    x = torch.tensor(values, dtype=torch.float32).repeat(13)[:128].npu()
+    expected = torch.zeros((3, 128), dtype=torch.float32).npu()
+    actual = torch.zeros_like(expected)
+    tilelang.compile(_sigmoid_divisions(mode, extent=97), target="pto")(x, expected)
+    tilelang.compile(_sigmoid_divisions(mode), target="pto")(x, actual)
+    assert torch.equal(actual[:2, :97].cpu().view(torch.int32), expected[:2, :97].cpu().view(torch.int32))

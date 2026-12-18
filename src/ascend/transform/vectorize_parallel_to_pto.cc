@@ -324,6 +324,9 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
 public:
   static PrimFunc Substitute(PrimFunc f) {
     VectorizeParallelToPTOImpl mutator;
+    // PTO JIT defaults to A5 when arch is omitted.
+    auto target = f->GetAttr<Target>(tvm::attr::kTarget).value();
+    mutator.is_a5_ = target->GetAttr<String>("arch").value_or("a5") == "a5";
     for (const Var &parameter : f->params) {
       mutator.parameters_.insert(parameter);
     }
@@ -1481,9 +1484,21 @@ private:
     const Stmt &source = inner.defined() ? inner.value()->body : loop->body;
     floor_groups_.clear();
     available_floor_groups_.clear();
+    has_fdiv_ = false;
     ConvertBody(source, &statements);
     Stmt converted = DeadBindElim()(SeqStmt::Flatten(statements));
     converted = ShareFloorDivMod(converted);
+    if (has_fdiv_ && is_a5_ && lanes_ == 64 && !has_tail &&
+        full_masks_.count(64)) {
+      // A converted chunk can contain serial loops. Examine each statement
+      // sequence separately so both divisions stay in their original scope.
+      converted = IRTransform(
+          converted, nullptr,
+          ffi::Function::FromTyped([&](const ObjectRef &node) -> ObjectRef {
+            return CombineSigmoidDivides(Downcast<SeqStmt>(node));
+          }),
+          Array<String>{"tirx.SeqStmt"});
+    }
     Array<Stmt> chunk_body;
     const bool uses_remaining =
         has_tail && (tail_mask_.has_value() || fp4_pair_tail_mask_.has_value());
@@ -1882,6 +1897,175 @@ private:
         }),
         Array<String>{"tirx.Bind"});
     return DeadBindElim()(shared);
+  }
+
+  // A5 FP32 hardware division followed by single-neighbour correction. For
+  // d = 1 + exp(-x), the residual r = n - q*d determines the direction of
+  // the adjacent float. Compare the midpoint via r + (n - adjacent*d).
+  // Both residuals must stay fused. The tie behaviour is specific to this
+  // input relation and must not be used for arbitrary FP32 division.
+  void EmitSigmoidDivide(const BindNode *bind, const Var &neg_d,
+                         const Var &zero, const Var &minus, const Var &plus,
+                         bool reciprocal, bool split_guard, Array<Stmt> *out) {
+    const auto *div = bind->value.as<CallNode>();
+    const auto &n = div->args[0];
+    const auto &mask = div->args[2];
+    const auto fp = div->dtype;
+    const auto bits = minus.dtype();
+    const auto pred = mask.dtype();
+    auto emit = [&](const char *op, DataType dtype, Array<PrimExpr> args) {
+      return EmitBind(op, Call(dtype, VmiOp(op), args), out);
+    };
+    auto compare = [&](const Var &v, const char *cmp) {
+      return emit("vcmp", pred, {v, zero, mask, StringImm(cmp)});
+    };
+    auto bitcast = [&](const Var &v, DataType dtype) {
+      return EmitBind("reinterpret",
+                      Call(dtype, VmiOp("vinterpret_cast"), {v},
+                           {{"to_dtype", StringImm(TvmDtypeName(dtype))}}),
+                      out);
+    };
+    Var q = emit("vdiv", fp, div->args);
+    Var r = emit("vmula", fp, {n, q, neg_d, mask});
+    Var negative_q;
+    if (!reciprocal) {
+      negative_q = compare(q, "lt");
+    }
+    Var negative_r = compare(r, "lt");
+    Var down =
+        reciprocal ? negative_r : emit("vxor", pred, {negative_q, negative_r});
+    Var step = emit("vsel", bits, {down, minus, plus});
+    Var next = emit("vadd", bits, {bitcast(q, bits), step, mask});
+    Var adjacent = bitcast(next, fp);
+    Var t = emit("vmula", fp, {n, adjacent, neg_d, mask});
+    Var positive = compare(emit("vadd", fp, {r, t, mask}), "gt");
+    Var take = emit("vxor", pred, {positive, negative_r});
+    Var valid = compare(q, reciprocal ? "gt" : "ne");
+    // With a selected input, keeping the zero guard live through a masked
+    // XOR can exceed the predicate budget. Select the candidate first.
+    if (split_guard) {
+      adjacent = emit("vsel", fp, {valid, adjacent, q});
+    } else {
+      take = emit("vand", pred, {take, valid});
+    }
+    out->push_back(
+        Bind(bind->var, Call(fp, VmiOp("vsel"), {take, adjacent, q})));
+  }
+
+  // Match only the SSA binds in one converted Parallel chunk. Follow simple
+  // aliases, but never equate two loads or cross a statement scope.
+  Stmt CombineSigmoidDivides(const SeqStmt &body) {
+    const Var &mask = full_masks_.at(64);
+    const auto fp = DataType::Float(32, 64);
+    struct Uses : StmtExprVisitor {
+      std::unordered_map<const VarNode *, const VarNode *> aliases;
+      std::unordered_map<const VarNode *, int> count;
+      const VarNode *Root(const PrimExpr &e) const {
+        auto *v = e.as<VarNode>();
+        auto it = aliases.find(v);
+        return it == aliases.end() ? v : it->second;
+      }
+      void VisitExpr_(const VarNode *v) final {
+        auto it = aliases.find(v);
+        ++count[it == aliases.end() ? v : it->second];
+      }
+    } uses;
+    std::unordered_map<const VarNode *, const CallNode *> defs;
+    std::unordered_map<const VarNode *, std::vector<const BindNode *>> divides;
+    for (const Stmt &s : body->seq) {
+      if (const auto *b = s.as<BindNode>()) {
+        if (const auto *alias = uses.Root(b->value)) {
+          uses.aliases.emplace(b->var.get(), alias);
+          continue;
+        }
+        if (const auto *c = b->value.as<CallNode>(); c && c->dtype == fp) {
+          defs.emplace(b->var.get(), c);
+          if (c->op.same_as(VmiOp("vdiv")) && c->args[2].same_as(mask)) {
+            auto precision = c->annotations.Get("precision");
+            if (precision && Downcast<StringImm>(precision.value())->value ==
+                                 "precision_0ulp_ftz_true") {
+              divides[uses.Root(c->args[1])].push_back(b);
+            }
+          }
+        }
+      }
+      uses(s);
+    }
+    auto producer = [&](const PrimExpr &v, const char *op) -> const CallNode * {
+      auto it = defs.find(uses.Root(v));
+      if (it == defs.end() || !it->second->op.same_as(VmiOp(op))) {
+        return nullptr;
+      }
+      return it->second;
+    };
+    auto splat = [&](const PrimExpr &v, double value) {
+      auto *c = producer(v, "vbrc");
+      auto *imm = c ? c->args[0].as<FloatImmNode>() : nullptr;
+      return imm && imm->value == value;
+    };
+    std::unordered_map<const BindNode *, Stmt> replacements;
+    for (const auto &[den, group] : divides) {
+      if (!den || group.size() > 2 || group.size() != uses.count[den]) {
+        continue;
+      }
+      const auto *first = group.front()->value.as<CallNode>();
+      const auto &d = first->args[1];
+      auto *add = producer(d, "vadd");
+      if (!splat(first->args[0], 1) || !add || !add->args[2].same_as(mask)) {
+        continue;
+      }
+      int one = splat(add->args[0], 1) ? 0 : 1;
+      auto *exp = producer(add->args[1 - one], "vexp");
+      if (!splat(add->args[one], 1) || !exp || !exp->args[1].same_as(mask)) {
+        continue;
+      }
+      auto *neg = producer(exp->args[0], "vmul");
+      if (!neg || !neg->args[2].same_as(mask) || !splat(neg->args[1], -1)) {
+        continue;
+      }
+      const auto &x = neg->args[0];
+      bool paired = group.size() == 2;
+      if (paired &&
+          (!uses.Root(x) ||
+           uses.Root(x) !=
+               uses.Root(group.back()->value.as<CallNode>()->args[0]))) {
+        continue;
+      }
+      Array<Stmt> pre;
+      Var zero =
+          EmitBind("zero",
+                   Call(fp, VmiOp("vbrc"), {FloatImm(DataType::Float(32), 0)},
+                        {{"size", Integer(64)}}),
+                   &pre);
+      auto delta = [&](int step) {
+        return EmitBind("delta",
+                        Call(DataType::Int(32, 64), VmiOp("vbrc"),
+                             {Integer(step)}, {{"size", Integer(64)}}),
+                        &pre);
+      };
+      Var minus = delta(-1);
+      Var plus = delta(1);
+      Var neg_d = EmitBind(
+          "neg_d", Call(fp, VmiOp("vmul"), {d, neg->args[1], mask}), &pre);
+      EmitSigmoidDivide(group.front(), neg_d, zero, minus, plus, true,
+                        paired && producer(x, "vsel"), &pre);
+      replacements.emplace(group.front(), SeqStmt::Flatten(pre));
+      if (paired) {
+        Array<Stmt> post;
+        EmitSigmoidDivide(group.back(), neg_d, zero, minus, plus, false, false,
+                          &post);
+        replacements.emplace(group.back(), SeqStmt::Flatten(post));
+      }
+    }
+    if (replacements.empty()) {
+      return body;
+    }
+    Array<Stmt> out;
+    for (const Stmt &s : body->seq) {
+      auto it = replacements.find(s.as<BindNode>());
+      out.push_back(it == replacements.end() ? s : it->second);
+    }
+    return SeqStmt::Flatten(out);
   }
 
   void ConvertBody(const Stmt &body, Array<Stmt> *out) {
@@ -2308,6 +2492,7 @@ private:
             mask_op, pre);
       }
       if (call->op.same_as(tl::ascend_fdiv())) {
+        has_fdiv_ = true;
         auto precision = pto_analysis::GetPtoFDivPrecision(value_call);
         PrimExpr a = ToVmiWidth(ConvertExpr(call->args[0], pre), lanes_, pre);
         PrimExpr b = ToVmiWidth(ConvertExpr(call->args[1], pre), lanes_, pre);
@@ -2739,7 +2924,10 @@ private:
   arith::Analyzer root_analyzer_;
   arith::Analyzer *analyzer_ = &root_analyzer_;
 
+  bool is_a5_ = false;
+
   // Per-unit state.
+  bool has_fdiv_ = false;
   Var loop_var_;
   Var chunk_index_; // emitted chunk loop Var
   pto_analysis::PtoInverseMapping unit_mapping_;
