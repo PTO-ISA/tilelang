@@ -14,6 +14,7 @@
 #include "../../layout/utils.h"
 
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -440,8 +441,8 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
   // loop vars/consts) may be expanded. A Bind whose definition contains a
   // BufferLoad holds an SSA value: re-expanding it into a memory read can
   // cross a same-point store and wrongly cancel (the loaded value and the
-  // current buffer state differ). Addresses that depend on loaded values
-  // have no supported lowering and are rejected here.
+  // current buffer state differ). A point store can already have a
+  // verified scalar SSA index, which its caller keeps out of this map.
   Array<PrimExpr> resolved;
   for (const auto &idx : indices) {
     auto opt = ResolveIndexAliases(idx, bind_env);
@@ -1043,17 +1044,35 @@ PtoRegionScan ScanPtoRegion(const Stmt &region) {
   // in a VF. Do not route explicit SIMD or hand-written VMI through this pass.
   if (!scan.has_any_parallel && !UsesExplicitSIMD(region)) {
     bool explicit_vmi = false;
-    PostOrderVisit(region, [&](const ObjectRef &node) {
-      if (const auto *call = node.as<CallNode>()) {
-        if (const auto *op = call->op.as<OpNode>())
-          explicit_vmi |= std::string(op->name).rfind("tl.vmi.", 0) == 0;
-      }
-      if (const auto *e = node.as<PrimExprNode>()) {
-        const auto *cast = node.as<CastNode>();
-        scan.has_point_math |= IsPointArithmetic(GetRef<PrimExpr>(e)) ||
-                               (cast && IsPointCast(cast, true));
-      }
-    });
+    // TIR visits indices and conditions but skips Buffer fields at the
+    // access site. Follow used metadata, including a load in a stride.
+    std::function<void(const ObjectRef &)> inspect =
+        [&](const ObjectRef &node) {
+          if (const auto *call = node.as<CallNode>()) {
+            if (const auto *op = call->op.as<OpNode>())
+              explicit_vmi |= std::string(op->name).rfind("tl.vmi.", 0) == 0;
+          }
+          if (const auto *e = node.as<PrimExprNode>()) {
+            const auto *cast = node.as<CastNode>();
+            scan.has_point_math |= IsPointArithmetic(GetRef<PrimExpr>(e)) ||
+                                   (cast && IsPointCast(cast, true));
+          }
+          if (scan.has_point_math || explicit_vmi)
+            return;
+          if (const auto *attr = node.as<AttrStmtNode>()) {
+            if (auto expr = attr->node.try_cast<PrimExpr>())
+              PostOrderVisit(expr.value(), inspect);
+          } else if (const auto *load = node.as<BufferLoadNode>()) {
+            for (const auto &field :
+                 PtoAddressMetadata(load->buffer, load->indices))
+              PostOrderVisit(field, inspect);
+          } else if (const auto *store = node.as<BufferStoreNode>()) {
+            for (const auto &field :
+                 PtoAddressMetadata(store->buffer, store->indices))
+              PostOrderVisit(field, inspect);
+          }
+        };
+    PostOrderVisit(region, inspect);
     scan.has_point_math &= !explicit_vmi;
   }
   if (scan.has_any_parallel && scan.units.empty()) {

@@ -45,6 +45,11 @@ PrimExpr SubstituteVar(const PrimExpr &expr, const VarNode *from, PrimExpr to);
 Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
                                        const Map<Var, PrimExpr> &bind_env);
 
+// Only the view fields used to compute this address. For example, [0, j]
+// does not use stride[0] or the trailing shape of a compact 2D view.
+ffi::Array<PrimExpr> PtoAddressMetadata(const tirx::Buffer &buffer,
+                                        const ffi::Array<PrimExpr> &indices);
+
 // One ordinary local scalar slot. Verify checks ownership and rejects writes
 // in the converting Parallel before it can be used as a uniform address.
 bool IsScalarSlot(const tirx::Buffer &buffer);

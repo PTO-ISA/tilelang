@@ -20,6 +20,7 @@ namespace tl {
 namespace pto {
 
 using namespace tirx;
+using ffi::Array;
 using ffi::GetRef;
 using ffi::Map;
 using ffi::ObjectRef;
@@ -160,6 +161,25 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
         err.what());
   }
   return result;
+}
+
+Array<PrimExpr> PtoAddressMetadata(const Buffer &buffer,
+                                   const Array<PrimExpr> &indices) {
+  Array<PrimExpr> metadata;
+  if (!is_zero(buffer->elem_offset))
+    metadata.push_back(buffer->elem_offset);
+  bool uses_outer_coordinate = false;
+  for (size_t axis = 0; axis < indices.size(); ++axis) {
+    if (buffer->strides.empty()) {
+      if (uses_outer_coordinate) {
+        metadata.push_back(buffer->shape[axis]);
+      }
+      uses_outer_coordinate |= !is_zero(indices[axis]);
+    } else if (!is_zero(indices[axis])) {
+      metadata.push_back(buffer->strides[axis]);
+    }
+  }
+  return metadata;
 }
 
 bool IsScalarSlot(const Buffer &buffer) {

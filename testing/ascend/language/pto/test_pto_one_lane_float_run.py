@@ -232,3 +232,54 @@ def test_cross_unit_cast_on_device(lanes, n):
         expected[:n] = float("inf") if alpha > 0 else -3
         kernel(x.npu(), out, alpha)
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "payload,index_dtype,as_unsigned,origin,target",
+    [
+        ("float32", "int8", False, 128, 127),
+        ("float16", "int8", True, 32, 287),
+        ("float16", "uint8", False, 32, 287),
+    ],
+)
+def test_point_view_store(payload, index_dtype, as_unsigned, origin, target):
+    from testing.ascend.language.pto.test_pto_simdvf_scalar_consumers import point_view_store
+
+    kernel = tilelang.compile(point_view_store(payload, index_dtype, as_unsigned, origin), target="pto")
+    x = torch.arange(512, dtype=getattr(torch, payload))
+    indices = torch.full((256,), -1 if index_dtype == "int8" else 255, dtype=getattr(torch, index_dtype))
+    expected = torch.full_like(x, -211)
+    out = expected.npu()
+    expected[target] = x[0]
+    kernel(x.npu(), indices.npu(), out)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("consumer", ["stride", "conditions"])
+def test_scalar_readback(consumer):
+    from testing.ascend.language.pto.test_pto_simdvf_scalar_consumers import scalar_readback_kernel
+
+    kernel = tilelang.compile(scalar_readback_kernel(consumer), target="pto")
+    x = torch.arange(1, 257, dtype=torch.float32)
+    expected = torch.full_like(x, -88)
+    out = expected.npu()
+    if consumer == "stride":
+        alpha = 127.25
+        expected[128] = x[0]
+    else:
+        alpha = 1.25
+        expected[:2] = x[:2]
+    kernel(x.npu(), out, alpha)
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rounding,shifts", [("rp", (2, -1)), ("", (1, -1)), ("rm", (1, -2))])
+def test_bound_cast_in_parallel(rounding, shifts):
+    from testing.ascend.language.pto.test_pto_simdvf_scalar_consumers import bound_cast_kernel
+
+    kernel = tilelang.compile(bound_cast_kernel(rounding), target="pto")
+    x = torch.ones(128, dtype=torch.float32).npu()
+    for alpha, shift in zip((1.25, -1.25), shifts):
+        out = torch.zeros(128, dtype=torch.int32).npu()
+        kernel(x, out, alpha)
+        torch.testing.assert_close(out.cpu(), torch.arange(128, dtype=torch.int32) + shift, rtol=0, atol=0)

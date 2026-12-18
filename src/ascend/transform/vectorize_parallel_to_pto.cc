@@ -920,10 +920,23 @@ private:
       // The access is unconditional within the current branch's active mask.
       Array<Stmt> pre;
       PrimExpr value = ConvertExpr(store->value, &pre);
-      auto access = pto_analysis::AnalyzeBufferAccess(
-          store->buffer, store->indices, /*is_write=*/true, loop_var_,
-          CurrentMapping(), &analyzer_, bind_env_);
       const bool single = unit_mapping_.logical_extent == 1;
+      auto indices = store->indices;
+      if (single && !unit_mapping_.is_2d) {
+        // Verify permits a scalar Bind as a point destination. Reference
+        // the converted SSA value even if its source has since changed.
+        for (size_t i = 0; i < indices.size(); ++i) {
+          if (auto var = indices[i].as<Var>()) {
+            auto bound = value_map_.Get(var.value());
+            if (bound && bound.value().dtype().is_scalar() &&
+                !IsPoint(bound.value()))
+              indices.Set(i, bound.value());
+          }
+        }
+      }
+      auto access = pto_analysis::AnalyzeBufferAccess(
+          store->buffer, indices, /*is_write=*/true, loop_var_,
+          CurrentMapping(), &analyzer_, bind_env_);
       Array<PrimExpr> start_idx;
       for (const auto &idx : access.start_indices)
         start_idx.push_back(

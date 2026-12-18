@@ -641,8 +641,7 @@ private:
       // cast plans, operation types, lane classification). The access itself is
       // checked against the layout; a store does not become supported just
       // because the enclosing If/Serial is supported.
-      for (const auto &index : op->indices)
-        parent_->RequireScalar(index, "store address", classified_);
+      CheckAddress(op->buffer, op->indices, "store address");
       CheckComputeValue(op->value, "store value");
       VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate);
       if (op->predicate.defined()) {
@@ -693,6 +692,33 @@ private:
       classified_ = std::move(saved_classified);
     }
 
+    void CheckAddress(const Buffer &buffer, const Array<PrimExpr> &indices,
+                      const std::string &what) {
+      auto check = [&](const PrimExpr &expr, bool metadata) {
+        parent_->RequireScalar(expr, what, classified_);
+        PostOrderVisit(expr, [&](const ObjectRef &n) {
+          const auto *v = n.as<VarNode>();
+          if (!v)
+            return;
+          auto rhs = bind_env_.Get(GetRef<Var>(v));
+          if (rhs)
+            parent_->RequireScalar(rhs.value(), what, classified_);
+          // Vectorize remaps indices, but retains the original Buffer.
+          // A loop-local definition would dangle in its shape or strides.
+          if (metadata && (v == loop_var_.get() || rhs))
+            parent_->Fail(
+                "expression",
+                what +
+                    " uses a Parallel-local value "
+                    "in view metadata; define the scalar outside T.Parallel");
+        });
+      };
+      for (const auto &index : indices)
+        check(index, false);
+      for (const auto &field : pto::PtoAddressMetadata(buffer, indices))
+        check(field, true);
+    }
+
     // One admission entry for every compute-value position (Bind RHS,
     // Evaluate, store value, If condition): whitelist, cast plans, operation
     // types and lane classification. The classification also routes every
@@ -706,15 +732,7 @@ private:
       }
       PostOrderVisit(value, [&](const ObjectRef &node) {
         if (const auto *load = node.as<BufferLoadNode>())
-          for (const auto &index : load->indices) {
-            parent_->RequireScalar(index, "load address", classified_);
-            PostOrderVisit(index, [&](const ObjectRef &n) {
-              if (const auto *v = n.as<VarNode>())
-                if (auto rhs = bind_env_.Get(GetRef<Var>(v)))
-                  parent_->RequireScalar(rhs.value(), "load address",
-                                         classified_);
-            });
-          }
+          CheckAddress(load->buffer, load->indices, "load address");
       });
       CheckValueCasts(value);
       CheckBinaryOpTypes(value);
@@ -1071,10 +1089,22 @@ private:
                             "load/store is not yet supported");
         }
       }
+      // A point write can use an already computed scalar index. Keep
+      // that SSA snapshot instead of expanding the Bind into another load.
+      auto bindings = bind_env_;
+      if (is_write && !mapping_.is_2d && mapping_.logical_extent == 1) {
+        for (const auto &index : indices) {
+          if (auto var = index.as<Var>();
+              var && bindings.count(var.value()) &&
+              classified_[var.value()]->value ==
+                  static_cast<int>(pto::LaneUse::kUniform))
+            bindings.erase(var.value());
+        }
+      }
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, &analyzer_,
-            bind_env_);
+            bindings);
         if (access.pattern != pto_analysis::AccessPattern::kContinuous &&
             access.pattern != pto_analysis::AccessPattern::kLaneUniform) {
           std::ostringstream oss;
@@ -1400,6 +1430,15 @@ private:
   void RequireScalar(const PrimExpr &expr, const std::string &what,
                      const Map<Var, Integer> &values, bool shell = false) {
     PostOrderVisit(expr, [&](const ObjectRef &node) {
+      // PostOrderVisit already checks the subscript expressions. A load
+      // in a condition, loop bound or another view can hide further casts
+      // in its own address metadata.
+      if (const auto *load = node.as<BufferLoadNode>()) {
+        for (const auto &field :
+             pto::PtoAddressMetadata(load->buffer, load->indices))
+          RequireScalar(field, "region-level buffer address", values);
+        return;
+      }
       if (const auto *v = node.as<VarNode>()) {
         auto info = values.Get(GetRef<Var>(v));
         if (!info ||
@@ -1435,11 +1474,18 @@ private:
     });
   }
 
+  void CheckRegionAddress(const Buffer &buffer,
+                          const Array<PrimExpr> &indices) {
+    for (const auto &index : indices)
+      RequireScalar(index, "region-level buffer address", region_values_);
+    for (const auto &field : pto::PtoAddressMetadata(buffer, indices))
+      RequireScalar(field, "region-level buffer address", region_values_);
+  }
+
   pto::LaneUse CheckRegionValue(const PrimExpr &expr) {
     using pto::LaneUse;
     if (const auto *load = expr.as<BufferLoadNode>()) {
-      for (const auto &index : load->indices)
-        RequireScalar(index, "region-level buffer address", region_values_);
+      CheckRegionAddress(load->buffer, load->indices);
       return LaneUse::kUniform;
     }
     if (const auto *var = expr.as<VarNode>()) {
@@ -1509,9 +1555,9 @@ private:
       defs_ = std::move(saved);
       return;
     }
-    if (stmt.as<AssertStmtNode>() != nullptr) {
-      // No body and no definitions; an assertion inside a unit stays rejected
-      // by the unit statement visitor.
+    if (const auto *assertion = stmt.as<AssertStmtNode>()) {
+      RequireScalar(assertion->condition, "region-level assert condition",
+                    region_values_);
       return;
     }
     if (const auto *seq = stmt.as<SeqStmtNode>()) {
@@ -1521,7 +1567,11 @@ private:
       return;
     }
     if (const auto *attr = stmt.as<AttrStmtNode>()) {
-      // The body is a nested statement scope.
+      if (auto expr = attr->node.try_cast<PrimExpr>())
+        RequireScalar(expr.value(), "region-level AttrStmt metadata",
+                      region_values_);
+      RequireScalar(attr->value, "region-level AttrStmt metadata",
+                    region_values_);
       std::set<const VarNode *> saved = defs_;
       WalkRegion(attr->body, units, lanes, next_unit);
       defs_ = std::move(saved);
@@ -1567,8 +1617,7 @@ private:
       return;
     }
     if (const auto *store = stmt.as<BufferStoreNode>()) {
-      for (const auto &index : store->indices)
-        RequireScalar(index, "region-level buffer address", region_values_);
+      CheckRegionAddress(store->buffer, store->indices);
       if (CheckRegionValue(store->value) == pto::LaneUse::kOneLane) {
         if (pto::IsScalarSlot(store->buffer))
           Fail("memory access", "a one-lane result requires a UB destination");
@@ -1577,11 +1626,12 @@ private:
       }
       return;
     }
-    if (stmt.as<EvaluateNode>() != nullptr) {
+    if (const auto *eval = stmt.as<EvaluateNode>()) {
+      RequireScalar(eval->value, "region-level evaluate value", region_values_);
       return;
     }
     if (const auto *ite = stmt.as<IfThenElseNode>()) {
-      RequireScalar(ite->condition, "region-level if condition",
+      RequireScalar(ite->condition, "region-level If condition",
                     region_values_);
       // A Parallel under control flow is rejected by ScanPtoRegion, so
       // the branches carry plain statements only; branch-local
@@ -1599,7 +1649,7 @@ private:
       return;
     }
     if (const auto *while_node = stmt.as<WhileNode>()) {
-      RequireScalar(while_node->condition, "region-level while condition",
+      RequireScalar(while_node->condition, "region-level While condition",
                     region_values_);
       std::set<const VarNode *> saved = defs_;
       WalkRegion(while_node->body, units, lanes, next_unit);
