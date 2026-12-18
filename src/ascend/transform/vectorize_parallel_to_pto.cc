@@ -460,10 +460,9 @@ private:
         return PointLoad(load->buffer, load->indices, pre);
     }
     if (const auto *cast = expr.as<CastNode>()) {
-      if (pto::IsPointCast(cast, true) || IsPoint(cast->value) ||
+      if (pto::IsPointCast(cast) || IsPoint(cast->value) ||
           pto::IsPointArithmetic(cast->value))
-        return EmitCast(cast, ConvertRegionValue(cast->value, pre, true), true,
-                        pre);
+        return EmitCast(cast, ConvertRegionValue(cast->value, pre, true), pre);
     }
     if (pto::IsPointArithmetic(expr))
       return ConvertExpr(expr, pre);
@@ -1103,7 +1102,11 @@ private:
   void ConvertIf(const IfThenElseNode *node, Array<Stmt> *out) {
     const Var parent = active_mask_;
     Array<Stmt> pre;
-    PrimExpr cond = ConvertExpr(node->condition, &pre);
+    // Only an immediate comparison may use the active mask directly.
+    // A saved predicate must retain its definition even if lane 0 is off.
+    PrimExpr cond = ConvertExpr(node->condition, &pre, /*branch=*/true);
+    if (IsPoint(cond))
+      cond = ExpandPredicate(cond, &pre);
     for (const auto &s : pre) {
       out->push_back(s);
     }
@@ -1169,7 +1172,8 @@ private:
   // ------------------------------------------------------------------
   // Expression conversion (index vars resolve through bind_env_)
   // ------------------------------------------------------------------
-  PrimExpr ConvertExpr(const PrimExpr &expr, Array<Stmt> *pre) {
+  PrimExpr ConvertExpr(const PrimExpr &expr, Array<Stmt> *pre,
+                       bool branch = false) {
     if (!in_unit_ && !pto::IsPointArithmetic(expr))
       return ConvertRegionValue(expr, pre, true);
     if (const auto *load = expr.as<BufferLoadNode>()) {
@@ -1329,7 +1333,7 @@ private:
                       pre);
     }
     if (const auto *cast = expr.as<CastNode>()) {
-      return EmitCast(cast, ConvertExpr(cast->value, pre), false, pre);
+      return EmitCast(cast, ConvertExpr(cast->value, pre), pre);
     }
     if (const auto *andn = expr.as<AndNode>()) {
       PrimExpr a = ConvertExpr(andn->a, pre);
@@ -1350,11 +1354,6 @@ private:
       return CombineNot(a, [](const PrimExpr &x) { return Not(x); }, pre);
     }
     if (const auto *sel = expr.as<SelectNode>()) {
-      // Select has two lowerings. When the condition and both arms are
-      // lane-uniform it stays a scalar Select (codegen emits pto.select), which
-      // keeps scalar-only operations such as int8 multiply legal. Otherwise the
-      // condition becomes a lane mask, scalar arms are broadcast, and it lowers
-      // to one vsel.
       PrimExpr cond = ConvertExpr(sel->condition, pre);
       PrimExpr tval = ConvertExpr(sel->true_value, pre);
       PrimExpr fval = ConvertExpr(sel->false_value, pre);
@@ -1374,20 +1373,19 @@ private:
             pto::MatchRelational(expr, &rel_a, &rel_b)) {
       PrimExpr a = ConvertExpr(rel_a, pre);
       PrimExpr b = ConvertExpr(rel_b, pre);
-      return EmitCompareValues(a, b, rel->cmp, pre);
+      return EmitCompareValues(a, b, rel->cmp, pre, branch);
     }
     LOG(FATAL) << "[VectorizeParallelToPTO] internal error: unsupported "
                   "expression passed Verify: "
                << expr->GetTypeKey();
   }
 
-  PrimExpr EmitCast(const CastNode *cast, PrimExpr value, bool region,
-                    Array<Stmt> *pre) {
+  PrimExpr EmitCast(const CastNode *cast, PrimExpr value, Array<Stmt> *pre) {
     const auto input =
         IsPoint(value) ? pto::LaneUse::kOneLane
                        : (value.dtype().is_scalar() ? pto::LaneUse::kUniform
                                                     : pto::LaneUse::kVarying);
-    auto context = pto::GetCastContext(cast, input, lanes_, region);
+    auto context = pto::GetCastContext(cast, input, lanes_);
     if (context.value_kind == pto::CastValueKind::kVectorVmi &&
         context.logical_lanes == 1)
       value = ToPoint(value, pre);
@@ -1463,31 +1461,38 @@ private:
     return IsPoint(e) ? BroadcastToLanes("brc", e, pre) : e;
   }
 
-  // A bool with no lanes: a kernel parameter, a value read from a 1-element
-  // buffer, or the result of scalar-only arithmetic. It is a valid scalar
-  // Select condition; a mask consumer lifts it via ScalarBoolToMask.
-  static bool IsScalarBool(const PrimExpr &e) {
-    return e.dtype().is_bool() && e.dtype().lanes() == 1;
+  bool IsScalarBool(const PrimExpr &e) const {
+    return e.dtype().is_bool() && e.dtype().is_scalar() && !IsPoint(e);
   }
 
-  // Materialise a scalar bool as a lane mask that is either all-true or
-  // all-false, which is exactly the semantics of applying one scalar
-  // predicate to a whole vector. A VMI mask must be produced by
-  // pto.vmi.create_mask, so the flag becomes the active-lane count: all lanes
-  // when it is true, none when it is false. The mask therefore stays in the
-  // VMI domain from the start, with no vector operand and no carrier dtype.
-  PrimExpr ScalarBoolToMask(const PrimExpr &flag, Array<Stmt> *pre) {
-    DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
-    PrimExpr active = EmitBind(
-        "pcount",
-        Select(flag, IntImm(DataType::Int(32), static_cast<int>(lanes_)),
-               IntImm(DataType::Int(32), 0)),
-        pre);
-    return EmitBind(
-        "cmask",
-        Call(mask_ty, VmiOp("create_mask"), {active},
-             {{"size", IntImm(DataType::Int(32), static_cast<int>(lanes_))}}),
-        pre);
+  // A predicate has no direct broadcast. Encode its saved bit as FP32
+  // data, broadcast that element, then compare under the consumer's mask.
+  PrimExpr ExpandPredicate(const PrimExpr &predicate, Array<Stmt> *pre) {
+    const auto f32 = DataType::Float(32);
+    PrimExpr one = ToPoint(make_const(f32, 1.0), pre);
+    PrimExpr zero = ToPoint(make_zero(f32), pre);
+    PrimExpr flag =
+        EmitBind("flag", Call(f32, VmiOp("vsel"), {predicate, one, zero}), pre);
+    PrimExpr wide = BroadcastToLanes("flag_vl", flag, pre);
+    return EmitBind("predicate",
+                    Call(DataType::Bool(lanes_), VmiOp("vcmps"),
+                         {wide, make_zero(f32), active_mask_, StringImm("ne")}),
+                    pre);
+  }
+
+  PrimExpr AsMask(const PrimExpr &value, int width, Array<Stmt> *pre) {
+    if (IsScalarBool(value)) {
+      PrimExpr count =
+          EmitBind("pcount", Select(value, Integer(width), Integer(0)), pre);
+      return EmitBind("cmask",
+                      Call(DataType::Bool(width), VmiOp("create_mask"), {count},
+                           {{"size", Integer(width)}}),
+                      pre);
+    }
+    if (IsPoint(value) && width != 1)
+      return ExpandPredicate(value, pre);
+    ICHECK_EQ(value.dtype(), DataType::Bool(width));
+    return value;
   }
 
   // Boolean EQ/NE over lane masks (a mask with a scalar bool included):
@@ -1495,9 +1500,10 @@ private:
   // so build the truth table out of vand/vor/vnot instead.
   PrimExpr BoolCompareToMask(const PrimExpr &a, const PrimExpr &b,
                              const char *cmp, Array<Stmt> *pre) {
-    DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
-    PrimExpr am = AsLaneMask(a, pre);
-    PrimExpr bm = AsLaneMask(b, pre);
+    const int width = std::max(a.dtype().lanes(), b.dtype().lanes());
+    DataType mask_ty = DataType::Bool(width);
+    PrimExpr am = AsMask(a, width, pre);
+    PrimExpr bm = AsMask(b, width, pre);
     PrimExpr na = EmitBind("mnot", Call(mask_ty, VmiOp("vnot"), {am}), pre);
     PrimExpr nb = EmitBind("mnot", Call(mask_ty, VmiOp("vnot"), {bm}), pre);
     if (std::string(cmp) == "eq") {
@@ -1514,35 +1520,18 @@ private:
     return EmitBind("vor", Call(mask_ty, VmiOp("vor"), {left, right}), pre);
   }
 
-  // Turn a value that may still be a scalar bool into a lane mask. Anything
-  // that is already a lane vector (a real mask) passes through untouched.
-  PrimExpr AsLaneMask(const PrimExpr &value, Array<Stmt> *pre) {
-    if (value.dtype().lanes() > 1) {
-      return value;
-    }
-    if (IsScalarBool(value)) {
-      return ScalarBoolToMask(value, pre);
-    }
-    return value;
-  }
-
-  // One dispatch for every boolean combination, over operands that were each
-  // converted exactly once. Verify admits the scalar domain, so a fully
-  // lane-uniform combination must stay scalar.
+  // Combine two saved predicates at width one until a wide user needs them.
   PrimExpr
   CombineBool(const PrimExpr &a, const PrimExpr &b,
               const std::function<PrimExpr(const PrimExpr &, const PrimExpr &)>
                   &scalar_form,
               const char *mask_op, Array<Stmt> *pre) {
-    if (a.dtype().lanes() == 1 && b.dtype().lanes() == 1) {
+    if (IsScalarBool(a) && IsScalarBool(b))
       return scalar_form(a, b);
-    }
-    PrimExpr am = AsLaneMask(a, pre);
-    PrimExpr bm = AsLaneMask(b, pre);
-    DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
-    ICHECK(am.dtype().lanes() > 1 && bm.dtype().lanes() > 1)
-        << "[VectorizeParallelToPTO] " << mask_op
-        << " expects lane masks (a non-bool scalar operand has no lane mask)";
+    const int width = std::max(a.dtype().lanes(), b.dtype().lanes());
+    PrimExpr am = AsMask(a, width, pre);
+    PrimExpr bm = AsMask(b, width, pre);
+    DataType mask_ty = DataType::Bool(width);
     return EmitBind(mask_op, Call(mask_ty, VmiOp(mask_op), {am, bm}), pre);
   }
 
@@ -1551,23 +1540,19 @@ private:
   CombineNot(const PrimExpr &a,
              const std::function<PrimExpr(const PrimExpr &)> &scalar_form,
              Array<Stmt> *pre) {
-    if (a.dtype().lanes() == 1) {
+    if (IsScalarBool(a))
       return scalar_form(a);
-    }
-    PrimExpr am = AsLaneMask(a, pre);
-    DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
-    ICHECK(am.dtype().lanes() > 1)
-        << "[VectorizeParallelToPTO] vnot expects a lane mask";
-    return EmitBind("vnot", Call(mask_ty, VmiOp("vnot"), {am}), pre);
+    return EmitBind("vnot", Call(a.dtype(), VmiOp("vnot"), {a}), pre);
   }
 
   // The single compare dispatch over *already converted* operands. Every entry
   // point (an expression compare, a Select condition, a Min/Max) reaches it, so
   // the scalar/mask choice cannot diverge. Native integer comparisons and
   // folded constants stay scalar. Runtime float comparisons and one-lane
-  // registers require vcmp/vcmps under the enclosing branch mask.
+  // registers use a full one-element mask for a shared comparison.
   PrimExpr EmitCompareValues(const PrimExpr &a, const PrimExpr &b,
-                             const char *cmp, Array<Stmt> *pre) {
+                             const char *cmp, Array<Stmt> *pre,
+                             bool branch = false) {
     const pto::RelationalKind *kind = pto::RelationalByName(cmp);
     ICHECK(kind != nullptr)
         << "[VectorizeParallelToPTO] internal error: unknown cmp " << cmp;
@@ -1583,6 +1568,14 @@ private:
         a.dtype().is_bool() && b.dtype().is_bool()) {
       return BoolCompareToMask(a, b, cmp, pre);
     }
+    if (!branch && a.dtype().is_scalar() && b.dtype().is_scalar()) {
+      PrimExpr lhs = ToPoint(a, pre);
+      return EmitBind("point_cmp",
+                      Call(DataType::Bool(),
+                           VmiOp(IsPoint(b) ? "vcmp" : "vcmps"),
+                           {lhs, b, PointMask(), StringImm(cmp)}),
+                      pre);
+    }
     DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
     PrimExpr lhs = a.dtype().is_scalar() ? BroadcastToLanes("brc", a, pre) : a;
     PrimExpr rhs = ExpandPoint(b, pre);
@@ -1593,37 +1586,27 @@ private:
         pre);
   }
 
-  // The single value-select dispatch over already converted operands:
-  // native scalar inputs keep a scalar Select (codegen emits pto.select),
-  // otherwise a scalar condition becomes an all-lanes mask (or none), scalar
-  // arms are broadcast and the result is one vsel.
+  // Integer scalar selects stay native. A floating-point result needs
+  // vsel even when its condition is a native integer comparison.
   PrimExpr EmitSelectValues(const PrimExpr &condition,
                             const PrimExpr &true_value,
                             const PrimExpr &false_value, Array<Stmt> *pre) {
-    PrimExpr cond = condition;
-    PrimExpr tval = ExpandPoint(true_value, pre);
-    PrimExpr fval = ExpandPoint(false_value, pre);
-    if (IsScalarBool(cond) && tval.dtype().lanes() == 1 &&
-        fval.dtype().lanes() == 1) {
-      // A vector consumer broadcasts this at the combination point.
-      return Select(cond, tval, fval);
-    }
-    if (IsScalarBool(cond)) {
-      cond = ScalarBoolToMask(cond, pre);
-    }
-    if (tval.dtype().lanes() == 1) {
-      tval = BroadcastToLanes("brc", tval, pre);
-    }
-    if (fval.dtype().lanes() == 1) {
-      fval = BroadcastToLanes("brc", fval, pre);
-    }
-    ICHECK(cond.dtype().lanes() > 1)
-        << "[VectorizeParallelToPTO] internal error: Select condition has "
-           "neither a scalar bool nor a lane mask: "
-        << cond.dtype();
-    ICHECK_EQ(tval.dtype(), fval.dtype())
-        << "[VectorizeParallelToPTO] internal error: Select arms disagree: "
-        << tval.dtype() << " vs " << fval.dtype();
+    const bool point = condition.dtype().is_scalar() &&
+                       true_value.dtype().is_scalar() &&
+                       false_value.dtype().is_scalar();
+    if (point && IsScalarBool(condition) && !IsPoint(true_value) &&
+        !IsPoint(false_value) && !pto::IsPointFloat(true_value.dtype()))
+      return Select(condition, true_value, false_value);
+    PrimExpr cond = AsMask(condition, point ? 1 : lanes_, pre);
+    auto prepare = [&](const PrimExpr &value) {
+      if (point)
+        return ToPoint(value, pre);
+      return value.dtype().is_scalar() ? BroadcastToLanes("brc", value, pre)
+                                       : value;
+    };
+    PrimExpr tval = prepare(true_value);
+    PrimExpr fval = prepare(false_value);
+    ICHECK_EQ(tval.dtype(), fval.dtype());
     return EmitBind("vsel",
                     Call(tval.dtype(), VmiOp("vsel"), {cond, tval, fval}), pre);
   }
@@ -1676,22 +1659,21 @@ private:
                         Array<Stmt> *pre) {
     using pto_analysis::PtoBitOp;
     PrimExpr value = ConvertExpr(call->args[0], pre);
-    value = ExpandPoint(value, pre);
-    const bool vector = value.dtype().lanes() > 1;
     const DataType dtype = call->dtype;
     if (op == PtoBitOp::kReinterpret) {
       if (dtype == call->args[0].dtype()) {
         return value;
       }
-      if (!vector) {
+      if (value.dtype().is_scalar() && !IsPoint(value))
         return Call(dtype, call->op, {value}, call->span);
-      }
       return EmitBind("reinterpret",
-                      Call(VectorDType(dtype, lanes_), VmiOp("vinterpret_cast"),
-                           {value},
+                      Call(VectorDType(dtype, value.dtype().lanes()),
+                           VmiOp("vinterpret_cast"), {value},
                            {{"to_dtype", StringImm(TvmDtypeName(dtype))}}),
                       pre);
     }
+    value = ExpandPoint(value, pre);
+    const bool vector = value.dtype().lanes() > 1;
     if (op == PtoBitOp::kNot) {
       if (!vector) {
         return Call(dtype, call->op, {value}, call->span);

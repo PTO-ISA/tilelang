@@ -306,7 +306,7 @@ PtoBitOp GetPtoBitOp(const tirx::Call &call);
 enum class LaneUse {
   kUniform, ///< stays scalar under the current conversion rules
   kVarying, ///< needs a full-width vector or branch mask
-  kOneLane, ///< a VMI register holding one element, never a scalar
+  kOneLane, ///< one VMI data element or predicate, never a scalar
   kUnknown, ///< cannot analyze; caller must reject with the reason
 };
 
@@ -316,11 +316,10 @@ std::string LaneUseToString(LaneUse use);
 // element. The result and any arithmetic over it are VMI registers. In
 // particular a scalar TIR dtype alone cannot select a scalar cast plan.
 bool IsPointFloat(DataType type);
-bool IsPointCast(const CastNode *cast, bool in_region);
+bool IsPointCast(const CastNode *cast);
 bool IsPointArithmetic(const PrimExpr &expr);
 bool UsePointLoad(const Buffer &buffer, int64_t extent);
-CastContext GetCastContext(const CastNode *cast, LaneUse input, int64_t lanes,
-                           bool in_region);
+CastContext GetCastContext(const CastNode *cast, LaneUse input, int64_t lanes);
 
 /*! Analysis context for AnalyzeLaneUse: the unit's loop var, inverse
  * mapping and analyzer, the bind-definition environment, a cache of
@@ -349,7 +348,7 @@ struct LaneUseContext {
 /*! Classify \p expr bottom-up. Constants and *known*
  * external scalar vars are Uniform; the loop var as a value is Varying;
  * single-iteration float UB reads and uniform float arithmetic produce
- * OneLane. Runtime float comparisons produce full-width masks. Bind
+ * OneLane. Shared float comparisons produce one-element masks. Bind
  * vars use their recorded classification (on-demand analysis is guarded
  * by the visiting set and budget; cycles and exhaustion -> Unknown).
  * \p reason is filled on kUnknown. */

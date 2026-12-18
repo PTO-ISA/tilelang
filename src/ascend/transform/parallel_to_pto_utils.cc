@@ -1008,17 +1008,16 @@ bool UsePointLoad(const Buffer &buffer, int64_t extent) {
          (buffer.scope() == "shared" || buffer.scope() == "shared.dyn");
 }
 
-bool IsPointCast(const CastNode *cast, bool in_region) {
+bool IsPointCast(const CastNode *cast) {
   DataType from = cast->value.dtype(), to = cast->dtype;
   return (from == DataType::Float(32) && to == DataType::Int(32)) ||
-         (in_region && from != to && IsPointFloat(from) && IsPointFloat(to));
+         (from != to && IsPointFloat(from) && IsPointFloat(to));
 }
 
-CastContext GetCastContext(const CastNode *cast, LaneUse input, int64_t lanes,
-                           bool in_region) {
+CastContext GetCastContext(const CastNode *cast, LaneUse input, int64_t lanes) {
   if (input == LaneUse::kVarying)
     return {CastValueKind::kVectorVmi, lanes};
-  if (input == LaneUse::kOneLane || IsPointCast(cast, in_region))
+  if (input == LaneUse::kOneLane || IsPointCast(cast))
     return {CastValueKind::kVectorVmi, 1};
   return {CastValueKind::kScalar, 1};
 }
@@ -1055,7 +1054,7 @@ PtoRegionScan ScanPtoRegion(const Stmt &region) {
           if (const auto *e = node.as<PrimExprNode>()) {
             const auto *cast = node.as<CastNode>();
             scan.has_point_math |= IsPointArithmetic(GetRef<PrimExpr>(e)) ||
-                                   (cast && IsPointCast(cast, true));
+                                   (cast && IsPointCast(cast));
           }
           if (scan.has_point_math || explicit_vmi)
             return;
@@ -1214,7 +1213,10 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
     }
   }
   if (const auto *call = expr.as<CallNode>()) {
-    if (GetPtoBitOp(GetRef<Call>(call)) != PtoBitOp::kNone) {
+    auto bit_op = GetPtoBitOp(GetRef<Call>(call));
+    if (bit_op != PtoBitOp::kNone) {
+      if (bit_op == PtoBitOp::kReinterpret)
+        return AnalyzeLaneUseImpl(call->args[0], ctx, reason, metadata_mode);
       LaneUse use = LaneUse::kUniform;
       for (const PrimExpr &arg : call->args) {
         LaneUse arg_use = AnalyzeLaneUseImpl(arg, ctx, reason, metadata_mode);
@@ -1329,9 +1331,11 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
         rhs != LaneUse::kVarying) {
       if (IsPointArithmetic(expr))
         return LaneUse::kOneLane;
-      if (expr.dtype().is_bool() && IsPointFloat(a->dtype()) &&
-          (ContainsRuntimeValue(*a) || ContainsRuntimeValue(*b)))
-        return LaneUse::kVarying;
+      if (expr.dtype().is_bool() &&
+          (lhs == LaneUse::kOneLane || rhs == LaneUse::kOneLane ||
+           (IsPointFloat(a->dtype()) &&
+            (ContainsRuntimeValue(*a) || ContainsRuntimeValue(*b)))))
+        return LaneUse::kOneLane;
     }
     return (lhs == LaneUse::kUniform && rhs == LaneUse::kUniform)
                ? LaneUse::kUniform
@@ -1363,8 +1367,8 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
             AnalyzeLaneUseImpl(call->args[i], ctx, reason, metadata_mode);
         if (u == LaneUse::kUnknown)
           return LaneUse::kUnknown;
-        if (u == LaneUse::kVarying)
-          acc = LaneUse::kVarying;
+        if (u == LaneUse::kVarying || acc == LaneUse::kUniform)
+          acc = u;
       }
       return acc;
     }
@@ -1386,14 +1390,18 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       }
       return LaneUse::kUnknown;
     }
-    return (c == LaneUse::kUniform && tv == LaneUse::kUniform &&
-            fv == LaneUse::kUniform)
-               ? LaneUse::kUniform
-               : LaneUse::kVarying;
+    if (c == LaneUse::kVarying || tv == LaneUse::kVarying ||
+        fv == LaneUse::kVarying)
+      return LaneUse::kVarying;
+    if (c == LaneUse::kOneLane || tv == LaneUse::kOneLane ||
+        fv == LaneUse::kOneLane ||
+        (!metadata_mode && IsPointFloat(expr.dtype())))
+      return LaneUse::kOneLane;
+    return LaneUse::kUniform;
   }
   if (const auto *cast = expr.as<CastNode>()) {
     auto use = AnalyzeLaneUseImpl(cast->value, ctx, reason, metadata_mode);
-    if (!metadata_mode && use == LaneUse::kUniform && IsPointCast(cast, false))
+    if (!metadata_mode && use == LaneUse::kUniform && IsPointCast(cast))
       return LaneUse::kOneLane;
     return use;
   }
@@ -1887,7 +1895,7 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
   } else {
     const bool point =
         context.logical_lanes == 1 &&
-        (IsPointCast(cast, true) || (from == to && IsPointFloat(from)));
+        (IsPointCast(cast) || (from == to && IsPointFloat(from)));
     if (!point && !IsVmiLogicalLaneCount(context.logical_lanes)) {
       return reject(pair +
                     ": a VMI cast context requires logical lanes "

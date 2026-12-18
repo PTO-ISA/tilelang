@@ -564,3 +564,136 @@ def test_point_index_behind_bind_chain(write):
 
     with pytest.raises(tvm.error.InternalError, match="VerifyParallelToPTO.*reload it as a scalar of the same type"):
         _lower_capture(main)
+
+
+def shared_condition(lanes, mode="float"):
+    @T.prim_func
+    def main(X: T.Tensor((lanes,), "float32"), Y: T.Tensor((lanes,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((lanes,), "float32")
+            out = T.alloc_shared((lanes,), "float32")
+            T.copy(X, a)
+            T.copy(Y, out)
+            with T.SimdVF(lanes=lanes):
+                for i in T.Parallel(lanes):
+                    if i % 2 == 1:
+                        if mode == "integer":
+                            p = T.bind(T.cast(a[0], T.int32, round="rp") > 0)
+                        elif mode == "logic":
+                            p = T.bind((a[0] > 0.5) & ~(a[1] < 0.0))
+                        else:
+                            p = T.bind(a[0] > 0.5)
+                        v = T.bind(T.Select(p, a[1], a[2]))
+                        if p:
+                            out[i] = v + a[i]
+                        else:
+                            out[i] = v - a[i]
+            T.copy(out, Y)
+
+    return main
+
+
+@pytest.mark.parametrize("lanes", [64, 128, 256])
+@pytest.mark.parametrize("mode", ["float", "integer", "logic"])
+def test_shared_condition(lanes, mode):
+    ops, defs = lower_ops(shared_condition(lanes, mode))
+    comparisons = [c for op in ("tl.vmi.vcmps", "tl.vmi.vcmp") for c in ops.get(op, []) if c.dtype.lanes == 1]
+    assert len(comparisons) == (2 if mode == "logic" else 1)
+    for comparison in comparisons:
+        mask = defs[comparison.args[2]]
+        assert mask.op.name == "tl.vmi.create_mask" and int(mask.annotations["size"]) == int(mask.args[0]) == 1
+    # The value select and the broadcast flag consume the same snapshot.
+    value, flag = ops["tl.vmi.vsel"]
+    assert value.args[0].same_as(flag.args[0])
+    assert value.dtype.lanes == flag.dtype.lanes == value.args[0].dtype.lanes == 1
+    (wide,) = [c for c in ops["tl.vmi.vbrc"] if c.args[0] in defs and defs[c.args[0]].same_as(flag)]
+    assert wide.dtype.lanes == lanes and int(wide.annotations["group"]) == 1
+    (use,) = [c for c in ops["tl.vmi.vcmps"] if c.args[0] in defs and defs[c.args[0]].same_as(wide)]
+    assert defs[use.args[2]].op.name == "tl.vmi.vand"
+    for store in ops["tl.vmi.vstore"]:
+        assert defs[store.args[-1]].args[0].same_as(use.args[2])
+
+
+def selected_float():
+    @T.prim_func
+    def main(X: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32"), n: T.int32):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            out = T.alloc_shared((128,), "float32")
+            T.copy(X, a)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    out[i] = T.Select(n > 0, a[0], a[1])
+            T.copy(out, Y)
+
+    return main
+
+
+def test_native_condition_selects_float_in_vmi():
+    ops, defs = lower_ops(selected_float())
+    (select,) = ops["tl.vmi.vsel"]
+    assert str(select.dtype) == "float32"
+    count = defs[select.args[0]]
+    assert count.op.name == "tl.vmi.create_mask" and int(count.annotations["size"]) == 1
+    (store,) = ops["tl.vmi.vstore"]
+    assert int(defs[store.args[0]].annotations["group"]) == 1
+
+
+def inside_cast(mode, sat, rounding):
+    @T.prim_func
+    def main(X: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float16")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            out = T.alloc_shared((128,), "float16")
+            T.copy(X, a)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    if mode == "inline":
+                        out[i] = T.cast(a[0], "float16", sat=sat, round=rounding)
+                    elif mode == "input":
+                        x = T.bind(a[0])
+                        out[i] = T.cast(x, "float16", sat=sat, round=rounding)
+                    elif mode == "result":
+                        h = T.bind(T.cast(a[0], "float16", sat=sat, round=rounding))
+                        out[i] = h
+                    else:
+                        x = T.bind(a[0])
+                        h = T.bind(T.cast(x, "float16", sat=sat, round=rounding))
+                        out[i] = h
+            T.copy(out, Y)
+
+    return main
+
+
+@pytest.mark.parametrize("mode", ["inline", "input", "result", "both"])
+@pytest.mark.parametrize("sat", [False, True])
+@pytest.mark.parametrize("rounding", ["", "rn", "rz"])
+def test_cast_in_parallel(mode, sat, rounding):
+    ops, defs = lower_ops(inside_cast(mode, sat, rounding))
+    (cast,) = ops["tl.vmi.vcvt"]
+    assert str(cast.dtype) == "float16"
+    assert cast.annotations["rounding"].value == ("Z" if rounding == "rz" else "R")
+    assert cast.annotations["saturate"].value == ("SAT" if sat else "NOSAT")
+    (store,) = ops["tl.vmi.vstore"]
+    assert int(defs[store.args[0]].annotations["group"]) == 1
+
+
+def test_point_reinterpret_before_broadcast():
+    @T.prim_func
+    def main(X: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "uint32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            out = T.alloc_shared((128,), "uint32")
+            T.copy(X, a)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    bits = T.bind(T.reinterpret(a[0] * T.float32(0.5), "uint32"))
+                    out[i] = bits
+            T.copy(out, Y)
+
+    ops, defs = lower_ops(main)
+    (view,) = ops["tl.vmi.vinterpret_cast"]
+    assert str(view.args[0].dtype) == "float32" and str(view.dtype) == "uint32"
+    (store,) = ops["tl.vmi.vstore"]
+    brc = defs[store.args[0]]
+    assert brc.op.name == "tl.vmi.vbrc" and int(brc.annotations["group"]) == 1

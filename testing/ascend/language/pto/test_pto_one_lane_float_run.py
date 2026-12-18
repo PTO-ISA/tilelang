@@ -6,6 +6,9 @@ import torch
 
 from testing.ascend.language.pto.test_pto_one_lane_masks import (
     RELATIONS,
+    shared_condition,
+    selected_float,
+    inside_cast,
     CROSS_UNIT_CASES,
     cross_unit_cast,
     cast_kernel,
@@ -283,3 +286,41 @@ def test_bound_cast_in_parallel(rounding, shifts):
         out = torch.zeros(128, dtype=torch.int32).npu()
         kernel(x, out, alpha)
         torch.testing.assert_close(out.cpu(), torch.arange(128, dtype=torch.int32) + shift, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("lanes", [64, 128, 256])
+@pytest.mark.parametrize("mode", ["float", "integer", "logic"])
+def test_shared_condition_on_device(lanes, mode):
+    kernel = tilelang.compile(shared_condition(lanes, mode), target="pto")
+    for first in (0.75, 0.5, -0.25):
+        x = torch.arange(1, lanes + 1, dtype=torch.float32)
+        x[0] = first
+        expected = torch.full_like(x, -88)
+        out = expected.npu()
+        # The integer case rounds up before comparing, so 0.5 selects the true arm.
+        keep = first > 0 if mode == "integer" else first > 0.5
+        expected[1::2] = x[1] + x[1::2] if keep else x[2] - x[1::2]
+        kernel(x.npu(), out)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+def test_native_condition_float_select_on_device():
+    kernel = tilelang.compile(selected_float(), target="pto")
+    x = torch.arange(1, 129, dtype=torch.float32)
+    for n in (-1, 0, 1):
+        out = torch.zeros_like(x).npu()
+        kernel(x.npu(), out, n)
+        torch.testing.assert_close(out.cpu(), x[0 if n > 0 else 1].expand(128), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["inline", "input", "result", "both"])
+@pytest.mark.parametrize("sat", [False, True])
+def test_inside_cast_on_device(mode, sat):
+    kernel = tilelang.compile(inside_cast(mode, sat, "rn"), target="pto")
+    for value in (70000.0, -70000.0, 1 + 3 / 4096):
+        x = torch.zeros(128, dtype=torch.float32)
+        x[0] = value
+        out = torch.zeros(128, dtype=torch.float16).npu()
+        kernel(x.npu(), out)
+        expected = x[0].clamp(-65504, 65504) if sat else x[0]
+        torch.testing.assert_close(out.cpu(), expected.half().expand(128), rtol=0, atol=0)

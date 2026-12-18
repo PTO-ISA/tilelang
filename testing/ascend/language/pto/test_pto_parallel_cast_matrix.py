@@ -618,17 +618,13 @@ def test_lane_uniform_fp8_conversion_is_rejected():
 # E. Scalar paths and literal boundaries (existing semantics)
 # ---------------------------------------------------------------------------
 @pytest.mark.pto
-def test_scalar_float_widening_stays_scalar():
-    source = _lower_source(_ann_kernel("float16", "float32", 128, {}, uniform=True))
-    assert _cast_lines(source) == []
-    assert "vbrc" in source
-
-
-@pytest.mark.pto
-def test_scalar_float_narrowing_stays_scalar():
-    source = _lower_source(_ann_kernel("float32", "float16", 128, {}, uniform=True))
-    assert _cast_lines(source) == []
-    assert "vbrc" in source
+@pytest.mark.parametrize(("src", "dst"), [("float16", "float32"), ("float32", "float16"), ("bfloat16", "float32"), ("float32", "bfloat16")])
+def test_uniform_float_cast_precedes_broadcast(src, dst):
+    source = _lower_source(_ann_kernel(src, dst, 128, {}, uniform=True))
+    (converted,) = _cast_lines(source)
+    result = converted.split(" = ")[0]
+    assert "vmi.vcvt" in converted
+    assert f"vmi.vbrc({result}, group=1, size=128)" in source
 
 
 @pytest.mark.pto

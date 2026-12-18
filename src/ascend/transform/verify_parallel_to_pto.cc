@@ -1036,8 +1036,7 @@ private:
             parent_->parent_->Fail("dtype", oss.str());
             return;
           }
-          auto context =
-              pto::GetCastContext(op, use, parent_->mapping_.lanes, false);
+          auto context = pto::GetCastContext(op, use, parent_->mapping_.lanes);
           std::string why;
           auto plan = pto_analysis::PlanValueCast(op, context, &why);
           if (!plan.has_value()) {
@@ -1448,7 +1447,7 @@ private:
         if (const auto *load = cast->value.as<BufferLoadNode>();
             load && load->predicate.defined())
           return; // Preserve the existing predicate diagnostic in codegen.
-        if (!pto::IsPointCast(cast, true))
+        if (!pto::IsPointCast(cast))
           return;
       } else if (const auto *e = node.as<PrimExprNode>()) {
         PrimExpr value = GetRef<PrimExpr>(e);
@@ -1495,7 +1494,7 @@ private:
     }
     if (const auto *cast = expr.as<CastNode>()) {
       auto input = CheckRegionValue(cast->value);
-      auto ctx = pto::GetCastContext(cast, input, current_lanes_, true);
+      auto ctx = pto::GetCastContext(cast, input, current_lanes_);
       if (ctx.value_kind == pto::CastValueKind::kVectorVmi) {
         std::string why;
         if (!pto::PlanValueCast(cast, ctx, &why))
