@@ -690,12 +690,16 @@ private:
     return result;
   }
 
-  // Substitute the analysis chunk var with the real loop var q (and keep
-  // the lane placeholder for lane-binding steps).
-  PrimExpr BindChunkToQ(const PrimExpr &expr) const {
+  // Materialize the chunk base. Keep the lazy condition intact and expose
+  // any common alignment factor to both the final UB check and PTOAS.
+  PrimExpr BindChunkToQ(const PrimExpr &expr, int store_bits = 0) {
     class Replacer : public ExprMutator {
     public:
-      Replacer(const VarNode *from, const Var &to) : from_(from), to_(to) {}
+      Replacer(const VarNode *from, const Var &to, arith::Analyzer *analyzer,
+               int store_bits)
+          : from_(from), to_(to), analyzer_(analyzer), store_bits_(store_bits) {
+      }
+
       PrimExpr VisitExpr_(const VarNode *op) final {
         if (op == from_) {
           return to_;
@@ -703,11 +707,48 @@ private:
         return ffi::GetRef<PrimExpr>(op);
       }
 
+      PrimExpr VisitExpr_(const CallNode *op) final {
+        auto call = Downcast<Call>(ExprMutator::VisitExpr_(op));
+        if (!op->op.same_as(builtin::if_then_else()) || !op->dtype.is_int() ||
+            op->dtype.bits() < 32)
+          return call;
+
+        auto a = call->args[1], b = call->args[2];
+        // e.g. (p ? (8 // k) * 8 : 0) -> (p ? 8 // k : 0) * 8.
+        // Neither arm is speculated. The physical base and any remaining
+        // offsets still have to pass the final alignment check.
+        int factor = 1;
+        if (store_bits_) {
+          auto scale = IntImm(op->dtype, 32 * 8 / store_bits_);
+          if (analyzer_->CanProveEqual(floormod(a, scale), 0) &&
+              analyzer_->CanProveEqual(floormod(b, scale), 0)) {
+            factor = scale->value;
+            a = analyzer_->Simplify(floordiv(a, scale));
+            b = analyzer_->Simplify(floordiv(b, scale));
+          }
+        }
+        // FlattenBuffer may widen the whole address to int64. A VF cannot
+        // divide at that width. Extend the *results* of the guarded arms
+        // and preserve the original type of surrounding index arithmetic.
+        auto divides = [](const PrimExpr &e) {
+          return e.as<FloorDivNode>() || e.as<FloorModNode>() ||
+                 e.as<DivNode>() || e.as<ModNode>();
+        };
+        if (op->dtype == DataType::Int(32) && (divides(a) || divides(b))) {
+          a = cast(DataType::Int(64), a);
+          b = cast(DataType::Int(64), b);
+        }
+        return cast(op->dtype, if_then_else(call->args[0], a, b)) * factor;
+      }
+
     private:
       const VarNode *from_;
       Var to_;
+      arith::Analyzer *analyzer_;
+      int store_bits_;
     };
-    return Replacer(chunk_analysis_.get(), chunk_var_)(expr);
+    return Replacer(chunk_analysis_.get(), chunk_var_, &analyzer_,
+                    store_bits)(expr);
   }
 
   // Rewrite Var references inside metadata objects through value_map_
@@ -988,9 +1029,10 @@ private:
           store->buffer, indices, /*is_write=*/true, loop_var_,
           CurrentMapping(), &analyzer_, bind_env_);
       Array<PrimExpr> start_idx;
+      const int bits = store->buffer->dtype.bits();
       for (const auto &idx : access.start_indices)
         start_idx.push_back(
-            analyzer_.Simplify(BindChunkToQ(SubstituteLaneZero(idx))));
+            analyzer_.Simplify(BindChunkToQ(SubstituteLaneZero(idx), bits)));
       InvalidateFloorReads(store->buffer->data);
       // A scalar If still guards a point store. Under a vector branch only
       // the current lane mask can suppress it, even for Parallel(1).
@@ -1007,7 +1049,6 @@ private:
       Stmt write;
       // Ordinary masked stores require 32-byte alignment. Parallel(1)
       // has a single chunk, hence q == 0 even for a dynamic point address.
-      const int bits = store->buffer->dtype.bits();
       if (single && !analyzer_.CanProveEqual(
                         floormod(access.start_offset, 32 * 8 / bits), 0)) {
         Array<PrimExpr> origin;

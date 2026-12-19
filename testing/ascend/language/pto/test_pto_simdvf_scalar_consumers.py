@@ -1,8 +1,13 @@
 """Consumers of scalar and one-lane values across Parallel units."""
 
+import shutil
+import subprocess
+
 import pytest
+import tilelang
 from tilelang import tvm
 from tilelang.ascend import language as T
+from tilelang.contrib.pto_toolchain import compile_ptodsl_to_pto, parse_pto_kernel_names, resolve_pto_options, run_ptoas
 
 from testing.ascend.language.pto.test_pto_parallel_vectorize_structure import _collect, _lower_capture, _verify_boundary_capture, _vmi_calls
 
@@ -449,6 +454,10 @@ def test_scalar_cast_options_are_checked_at_every_use(site, kind, reason):
 
 
 def lazy_offset_kernel(mode):
+    threshold = int(mode == "gt1")
+    write = mode in ("write", "guarded_write", "bad_write")
+    read = mode in ("inline", "div", "nested", "varying", "load")
+
     @T.prim_func
     def main(X: T.Tensor((256,), "int32"), Y: T.Tensor((256,), "int32"), k: T.int32):
         with T.Kernel(1):
@@ -457,14 +466,33 @@ def lazy_offset_kernel(mode):
             T.copy(X, x)
             T.copy(Y, y)
             with T.SimdVF(lanes=64):
+                if mode == "gt0" or mode == "gt1":
+                    n = T.bind(T.if_then_else(k > threshold, 3 // k, 0))
+                    for j in T.serial(n):
+                        for i in T.Parallel(64):
+                            y[i + j * 64] = x[i]
+                if mode == "stmt":  # noqa: SIM102 - keep the runtime branch separate from the test parameter
+                    if k > 0:
+                        for i in T.Parallel(64):
+                            y[i] = x[i + 64 // k]
                 if mode == "bind":
                     offset = T.bind(T.if_then_else(k > 0, 1, 0))
                     for i in T.Parallel(64):
                         y[i] = x[i + offset]
-                else:
+                if write:
+                    for i in T.Parallel(64):
+                        if mode == "write":
+                            y[i + T.if_then_else(k > 0, 64, 0)] = x[i]
+                        elif mode == "guarded_write":
+                            y[i + T.if_then_else(k > 0, (8 // k) * 8, 0)] = x[i]
+                        else:
+                            y[i + T.if_then_else(k > 0, 8, 1)] = x[i]
+                if read:
                     for i in T.Parallel(64):
                         if mode == "div":
                             y[i] = x[i + T.if_then_else(k > 0, 64 // k, 0)]
+                        elif mode == "nested":
+                            y[i] = x[i + T.if_then_else(k > 0, T.if_then_else(k > 1, 64 // (k - 1), 1), 0)]
                         elif mode == "varying":
                             y[i] = x[i + T.if_then_else(i > k, 1, 0)]
                         elif mode == "load":
@@ -481,15 +509,62 @@ def test_lazy_scalar_offset_preserves_guard(mode):
     mod, _ = _lower_capture(lazy_offset_kernel(mode))
     (load,) = _vmi_calls(mod)["tl.vmi.vload"]
     index = load.args[0].args[0].indices[0]
-    assert isinstance(index, tvm.tirx.Call) and index.op.name == "tirx.if_then_else"
-    assert index.args[0].dtype == "bool" and int(index.args[2]) == 0
+    choice = index.value if isinstance(index, tvm.tirx.Cast) else index
+    assert isinstance(choice, tvm.tirx.Call) and choice.op.name == "tirx.if_then_else"
+    assert choice.args[0].dtype == "bool" and int(choice.args[2]) == 0
     if mode == "div":
-        assert isinstance(index.args[1], tvm.tirx.FloorDiv)
+        assert isinstance(choice.args[1], tvm.tirx.Cast)
+        division = choice.args[1].value
+        assert isinstance(division, tvm.tirx.FloorDiv) and division.dtype == "int32"
     else:
-        assert int(index.args[1]) == 1
+        assert int(choice.args[1]) == 1
 
 
 @pytest.mark.parametrize("mode,reason", [("varying", "lane-uniform scalar"), ("load", "loaded value")])
 def test_lazy_offset_keeps_address_restrictions(mode, reason):
     with pytest.raises(tvm.error.InternalError, match=f"VerifyParallelToPTO.*{reason}"):
         _lower_capture(lazy_offset_kernel(mode))
+
+
+def test_lazy_store_requires_both_arms_aligned():
+    with pytest.raises(tvm.error.InternalError, match="VerifyPTOCodegenLegality.*alignment"):
+        _lower_capture(lazy_offset_kernel("bad_write"))
+
+
+@pytest.mark.parametrize("mode", ["div", "nested", "gt0", "gt1", "stmt", "write", "guarded_write"])
+def test_lazy_offset_device_code(mode, tmp_path, monkeypatch):
+    # A correct scf.if and matching output can still hide an unconditional
+    # DIV by zero on the scalar core. Check the final A5 object as well.
+    monkeypatch.delenv("PTO_FLAGS", raising=False)
+    source = tilelang.lower(lazy_offset_kernel(mode), target="pto", enable_device_compile=False).kernel_source
+    arch, flags = resolve_pto_options(source)
+    assert ("-cce-vf-hoist-para-max-num=0" in flags) == (mode != "write")
+    pto = tmp_path / "kernel.pto"
+    obj = tmp_path / "kernel.o"
+    compile_ptodsl_to_pto(source, parse_pto_kernel_names(source), tmp_path / "kernel.py", pto)
+    run_ptoas(pto, obj, arch, flags)
+    if mode == "write":
+        return
+    if not shutil.which("llvm-objcopy") or not shutil.which("llvm-objdump"):
+        pytest.skip("A5 disassembly needs the CANN LLVM tools")
+    inner = tmp_path / "device.o"
+    subprocess.run(["llvm-objcopy", f"--dump-section=__aicore_rel_binary={inner}", obj, tmp_path / "host.o"], check=True)
+    asm = subprocess.check_output(["llvm-objdump", "-d", inner], text=True)
+    scalar, _, vf = asm.partition(".vector.thread>:")
+    assert vf and "DIV." not in scalar, asm
+    if mode in ("div", "gt0", "gt1"):
+        assert "SCBZI" in vf, asm
+
+
+def test_guarded_division_options(monkeypatch):
+    source = "with pto.vecscope():\n    if k > 0:\n        x = 10 % k"
+    flag = "-cce-vf-hoist-para-max-num=0"
+    monkeypatch.setenv("PTO_FLAGS", f"--pto-backend=vpto -mllvm {flag}")
+    assert resolve_pto_options(source)[1].count(flag) == 1
+    monkeypatch.setenv("PTO_FLAGS", "-mllvm -cce-vf-hoist-para-max-num=8")
+    with pytest.raises(ValueError, match="Guarded VF division"):
+        resolve_pto_options(source)
+    monkeypatch.delenv("PTO_FLAGS")
+    assert flag in resolve_pto_options(source)[1]
+    assert flag not in resolve_pto_options("with pto.vecscope():\n    x = pto.div(64, k)")[1]
+    assert flag not in resolve_pto_options("if k > 0:\n    x = pto.div(64, k)")[1]

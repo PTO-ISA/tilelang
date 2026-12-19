@@ -90,7 +90,7 @@ def test_pto_binary_cache_hit_skips_toolchain(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("backend", ["tvm_ffi", "pto"])
-@pytest.mark.parametrize("component", ["ptoas", "cann", "bisheng"])
+@pytest.mark.parametrize("component", ["ptoas", "cann", "bisheng", "guarded_vf_division"])
 def test_pto_binary_cache_separates_toolchain_identities(monkeypatch, tmp_path, backend, component):
     """Changing one tool invalidates both caches. Restoring it reuses the original entry."""
     from tilelang.cache import _resolve_cache_dispatch
@@ -112,11 +112,14 @@ def test_pto_binary_cache_separates_toolchain_identities(monkeypatch, tmp_path, 
     first_key = full_kernel_key()
     first = compile_pto(source, target)
 
-    toolchain[component] = "upgraded"
-    assert full_kernel_key() != first_key
-    compile_pto(source, target)
+    with monkeypatch.context() as upgrade:
+        if component == "guarded_vf_division":
+            upgrade.setattr("tilelang.contrib.pto_toolchain._GUARDED_VF_DIVISION", "previous-policy")
+        else:
+            upgrade.setitem(toolchain, component, "upgraded")
+        assert full_kernel_key() != first_key
+        compile_pto(source, target)
 
-    del toolchain[component]
     assert full_kernel_key() == first_key
     restored = compile_pto(source, target)
 

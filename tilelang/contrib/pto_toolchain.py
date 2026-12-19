@@ -33,16 +33,56 @@ logger = logging.getLogger(__name__)
 # the extracted device binary directly with host-side packed arguments, so no
 # host launcher object is needed.
 BISHENG_FATOBJ_LINK_FLAGS = ("-fPIC", "-shared", "--cce-fatobj-link")
+_GUARDED_VF_DIVISION = "-cce-vf-hoist-para-max-num=0"
 
 
-def resolve_pto_options() -> tuple[str, list[str]]:
-    """Resolve the ptoas arch and extra flags from the environment."""
+def _has_guarded_vf_division(source: str) -> bool:
+    """Find scalar division/remainder inside generated VF branches, including lazy arms."""
+    if "pto.vecscope(" not in source or not any(op in source for op in ("pto.div(", "/", "%")):
+        return False
+
+    def is_call(node, module, name):
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == module
+            and node.func.attr == name
+        )
+
+    def visit(node, in_vf=False, guarded=False):
+        if isinstance(node, ast.With) and any(is_call(item.context_expr, "pto", "vecscope") for item in node.items):
+            in_vf = True
+        if in_vf:
+            # tl.if_then_else emits the two arms as separate lambdas.
+            guarded |= isinstance(node, (ast.If, ast.IfExp, ast.While, ast.Lambda))
+            if guarded and (
+                is_call(node, "pto", "div") or (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)))
+            ):
+                return True
+        return any(visit(child, in_vf, guarded) for child in ast.iter_child_nodes(node))
+
+    return visit(ast.parse(source))
+
+
+def resolve_pto_options(ptodsl_source: str = "") -> tuple[str, list[str]]:
+    """Resolve PTOAS flags before binary cache lookup and device compilation."""
     pto_arch = os.environ.get("PTO_ARCH", "a5").strip().lower()
     if pto_arch != "a5":
         raise RuntimeError(f"Unsupported PTO_ARCH for PTO JIT: {pto_arch}")
     pto_flags = shlex.split(os.environ.get("PTO_FLAGS", ""))
     if not any(flag == "--pto-backend" or flag.startswith("--pto-backend=") for flag in pto_flags):
         pto_flags.append("--pto-backend=vpto")
+    # BiSheng can hoist VF arguments before the branch guarding a division.
+    # This can both divide by zero and replace a zero loop count by the
+    # quotient. Keep the arithmetic in the VF only for affected modules.
+    if _has_guarded_vf_division(ptodsl_source):
+        option = _GUARDED_VF_DIVISION.split("=")[0]
+        overrides = [flag for flag in pto_flags if option in flag]
+        if not overrides:
+            pto_flags.extend(["-mllvm", _GUARDED_VF_DIVISION])
+        elif any(not flag.endswith(_GUARDED_VF_DIVISION) for flag in overrides):
+            raise ValueError(f"Guarded VF division requires {_GUARDED_VF_DIVISION}")
     return pto_arch, pto_flags
 
 
@@ -200,6 +240,9 @@ def toolchain_stamp() -> dict[str, str]:
         "ptoas": _ptoas_version(ptoas_path),
         "cann": _cann_identity(),
         "bisheng": bisheng.get_bisheng_version(),
+        # The full kernel cache is queried before PTODSL exists. Invalidate
+        # artifacts built before guarded division was protected.
+        "guarded_vf_division": _GUARDED_VF_DIVISION,
     }
 
 

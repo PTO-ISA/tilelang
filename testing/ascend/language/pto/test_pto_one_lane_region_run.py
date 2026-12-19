@@ -95,3 +95,23 @@ def test_lazy_address_on_device(mode):
         kernel(x.npu(), out, k)
         expected[:64] = x[offset : offset + 64]
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["gt0", "gt1", "write", "guarded_write", "nested"])
+def test_lazy_destination_on_device(mode):
+    kernel = tilelang.compile(lazy_offset_kernel(mode), target="pto")
+    x = torch.arange(256, dtype=torch.int32)
+    for k in (1, 3, -1, 0):
+        expected = torch.full_like(x, -88)
+        out = expected.npu()
+        kernel(x.npu(), out, k)
+        if mode in ("gt0", "gt1"):
+            count = 3 // k if k > (0 if mode == "gt0" else 1) else 0
+            expected[: count * 64] = x[:64].repeat(count)
+        elif mode == "nested":
+            offset = 64 // (k - 1) if k > 1 else int(k > 0)
+            expected[:64] = x[offset : offset + 64]
+        else:
+            dest = (64 if mode == "write" else (8 // k) * 8) if k > 0 else 0
+            expected[dest : dest + 64] = x[:64]
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
