@@ -5,17 +5,11 @@ Hardware independent: each case lowers TileLang IR for the PTO target with
 compile and no device execution) and inspects the modules captured around
 ``VerifyParallelToPTO`` and ``VectorizeParallelToPTO``.
 
-Expected contract after this change (design section 3.3):
+Expected contract:
 
-* A floating-point ``Min``/``Max`` whose two operands are both lane-uniform and
-  carry a runtime value is rejected by Verify. The diagnostic names the source
-  operation (``Min``/``Max``), the element type and the lane-uniform reason.
-  This holds for f16/bf16/f32, for ``Min`` and ``Max``, and for an omitted,
-  explicitly-true and explicitly-false ``tl.pto.relaxed_minmax``.
-* One runtime floating-point scalar plus a constant is rejected by the same
-  rule; two constants are not rejected by it.
-* A lane-varying operand is not mistaken for a double scalar merely because
-  the source TIR operand is lane-1 typed.
+* Uniform floating-point Min/Max uses a one-element VMI register. Relaxed
+  mode uses a direct instruction. Strict mode compares and selects in source
+  order. A varying operand requires the full vector width.
 * FP8 ``Min``/``Max`` with any runtime operand is rejected and names the
   operation and the concrete dtype, independent of the operand shape and of
   ``tl.pto.relaxed_minmax``. An explicit conversion to a supported type follows
@@ -23,9 +17,8 @@ Expected contract after this change (design section 3.3):
 * FP8 comparisons that would emit ``vcmp``/``vcmps`` are rejected and name the
   compare op (``lt``/``le``/``gt``/``ge``/``eq``/``ne``) and dtype. An explicit
   conversion to f16 follows the f16 rule.
-* Floating-point comparisons with two lane-uniform operands are rejected if
-  either operand contains a runtime value. Constant comparisons can reach
-  Verify before folding.
+* Runtime uniform floating-point comparisons produce masks. Constant
+  comparisons can reach Verify before folding.
 * Inside an auto-converted ``T.Parallel`` an access predicate is admitted only
   when it is absent or the expression alone simplifies to true. Vectorize
   drops the admitted field and a branch store still uses its branch mask.
@@ -340,7 +333,27 @@ def _minmax(op):
     return T.min if op == "min" else T.max
 
 
+def _k_uniform_bf16_minmax(op, constant=False):
+    # BF16 is not a scalar argument type in the packed host ABI.
+    mm = _minmax(op)
+
+    @T.prim_func
+    def main(X: T.Tensor((_E,), "bfloat16"), Out: T.Tensor((_E,), "bfloat16")):
+        with T.Kernel(1):
+            x = T.alloc_shared((_E,), T.bfloat16)
+            out = T.alloc_shared((_E,), T.bfloat16)
+            T.copy(X, x)
+            with T.SimdVF(lanes=_LANES):
+                for i in T.Parallel(_E):
+                    out[i] = mm(x[0], T.bfloat16(0.5) if constant else x[1])
+            T.copy(out, Out)
+
+    return main
+
+
 def _k_float_scalar_pair_minmax(dtype, op):
+    if dtype == "bfloat16":
+        return _k_uniform_bf16_minmax(op)
     value_dtype = getattr(T, dtype)
     mm = _minmax(op)
 
@@ -357,6 +370,8 @@ def _k_float_scalar_pair_minmax(dtype, op):
 
 
 def _k_float_scalar_constant_minmax(dtype, op):
+    if dtype == "bfloat16":
+        return _k_uniform_bf16_minmax(op, constant=True)
     value_dtype = getattr(T, dtype)
     mm = _minmax(op)
 
@@ -684,45 +699,35 @@ def test_invalid_mask_operand_reports_unit(make_condition, reason):
 
 
 # ---------------------------------------------------------------------------
-# Runtime floating-point scalar Min/Max diagnostics
+# Runtime uniform floating-point Min/Max
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
 @pytest.mark.parametrize("op", ["min", "max"])
 @pytest.mark.parametrize("config", ["default", "true", "false"])
-def test_runtime_float_scalar_pair_minmax_is_rejected(dtype, op, config):
-    """Both operands are runtime lane-uniform floats: no scalar float ALU."""
-    _, error = _lower_capture(
-        _k_float_scalar_pair_minmax(dtype, op),
-        expect_error=True,
-        pass_configs=_minmax_config(config),
-    )
-    assert error is not None, f"{op} over two runtime {dtype} scalars must be rejected"
-    message = str(error)
-    assert "[VerifyParallelToPTO]" in message, message
-    assert op.capitalize() in message, f"the diagnostic must name {op.capitalize()}: {message}"
-    assert dtype in message, f"the diagnostic must name {dtype}: {message}"
-    assert "lane-uniform" in message, f"the diagnostic must give the lane-uniform reason: {message}"
+def test_runtime_float_scalar_pair_minmax(dtype, op, config):
+    stages, _ = _lower_capture(_k_float_scalar_pair_minmax(dtype, op), pass_configs=_minmax_config(config))
+    mod = stages["vectorize"]
+    (result,) = _collect(mod, lambda n: _is_vmi_call(n, "vsel" if config == "false" else "v" + op + "s"))
+    assert result.dtype.lanes == 1
+    if config == "false":
+        assert _is_vmi_call(_bind_value(result.args[0], mod), "vcmps")
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
 @pytest.mark.parametrize("op", ["min", "max"])
-def test_runtime_float_scalar_with_constant_minmax_is_rejected(dtype, op):
-    """A runtime float scalar plus a constant is still a double scalar."""
-    _, error = _lower_capture(_k_float_scalar_constant_minmax(dtype, op), expect_error=True)
-    assert error is not None
-    message = str(error)
-    assert op.capitalize() in message and dtype in message and "lane-uniform" in message, message
+def test_runtime_float_scalar_with_constant_minmax(dtype, op):
+    stages, _ = _lower_capture(_k_float_scalar_constant_minmax(dtype, op))
+    (value,) = _collect(stages["vectorize"], lambda n: _is_vmi_call(n, "v" + op + "s"))
+    assert value.dtype.lanes == 1
 
 
 @pytest.mark.parametrize("op", ["min", "max"])
-def test_runtime_float_scalar_bind_alias_minmax_is_rejected(op):
-    """A legal Bind alias of a runtime value is classified by its definition."""
-    _, error = _lower_capture(_k_float_scalar_bind_minmax("float32", op), expect_error=True)
-    assert error is not None, "a Bind-aliased runtime scalar must still be rejected"
-    message = str(error)
-    assert op.capitalize() in message and "float32" in message and "lane-uniform" in message, message
+def test_runtime_float_scalar_bind_alias_minmax(op):
+    stages, _ = _lower_capture(_k_float_scalar_bind_minmax("float32", op))
+    (value,) = _collect(stages["vectorize"], lambda n: _is_vmi_call(n, "v" + op + "s"))
+    assert value.dtype.lanes == 1
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])

@@ -46,6 +46,7 @@ namespace pto {
 /*! Explicit legacy SIMD instructions already operate on vector blocks.
  * Their containing Parallel nest retains its pre-VMI treatment. */
 bool UsesExplicitSIMD(const Stmt &stmt);
+bool IsExplicitSIMDCall(const PrimExpr &expr);
 
 /*!
  * \brief Classification of one buffer access against the lane mapping.
@@ -312,9 +313,8 @@ enum class LaneUse {
 
 std::string LaneUseToString(LaneUse use);
 
-// An ordinary UB float load in a single-iteration unit reads exactly one
-// element. The result and any arithmetic over it are VMI registers. In
-// particular a scalar TIR dtype alone cannot select a scalar cast plan.
+// A fixed-address f16/bf16/f32 UB read stays scalar until a VMI consumer needs
+// it. In particular a bit reinterpretation alone does not promote the load.
 bool IsPointFloat(DataType type);
 bool IsPointCast(const CastNode *cast);
 bool IsPointArithmetic(const PrimExpr &expr);
@@ -379,8 +379,8 @@ LaneUse AnalyzeLaneUseMeta(const PrimExpr &expr, LaneUseContext *ctx,
  *    vcvt NOSAT. All 36 supported pairs are represented; no consumer-layout
  *    feasibility is guessed here;
  *  - VMI floating-point conversions select attributes per type pair and
- *    use integer steps where A5 lacks a direct conversion. Width one is
- *    restricted to supported point floats and FP32 to signed INT32.
+ *    use integer steps where A5 lacks a direct conversion. Logical widths
+ *    1, 64, 128 and 256 share the type and attribute matrix.
  *
  * `cast` carries the backend annotations written by the frontend cast
  * helpers (rounding mode, saturation flag, stochastic rbits operand). They

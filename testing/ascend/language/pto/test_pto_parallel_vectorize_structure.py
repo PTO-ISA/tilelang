@@ -560,7 +560,7 @@ def test_single_iteration_scalar_float_in_address_is_rejected(saved):
                         c[i] = a[T.reinterpret(a[0] + T.float32(1), "uint32") & T.uint32(15)]
             T.copy(c, C)
 
-    with pytest.raises(Exception, match=r"VerifyParallelToPTO.*runtime lane-uniform float computation"):
+    with pytest.raises(Exception, match=r"VerifyParallelToPTO.*load address requires a scalar.*OneLaneVmi"):
         _lower(main, target="pto")
 
 

@@ -78,7 +78,7 @@ def test_region_load_address(use):
         ("inner_min", "T.serial shell lower bound"),
         ("inner_extent", "T.serial shell extent"),
         ("inner_mod", "T.serial shell extent"),
-        ("if", "region-level If condition"),
+        ("if", None),
         ("while", "region-level While condition"),
         ("integer_if", None),
         ("integer_while", None),

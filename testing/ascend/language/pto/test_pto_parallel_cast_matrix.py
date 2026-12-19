@@ -22,8 +22,7 @@ Covered contract:
   into generic codegen;
 * attribute rules: accepted conversions pin the emitted rounding/saturation
   mode, and unsupported combinations are rejected with a reason (unknown keys,
-  illegal sat policies, unsupported type pairs and rounding modes,
-  lane-uniform FP8);
+  illegal sat policies, unsupported type pairs and rounding modes);
 * classification scenarios: external scalars, uniform loads, Bind aliases, 2D
   kept/selected coordinates, nested casts, and scalar cast then broadcast.
 
@@ -579,8 +578,11 @@ def test_float_narrowing_options(dst, options, rounding, saturate):
         ("float32", "int16", {"round": "rm", "sat": False}, "F", "NOSAT"),
     ],
 )
-def test_vector_cast_instruction_options(src, dst, options, rounding, saturate):
-    line = _one(_lower_ann(src, dst, options), "vmi.vcvt(")
+@pytest.mark.parametrize("uniform", [False, True])
+def test_vector_cast_instruction_options(src, dst, options, rounding, saturate, uniform):
+    source = _lower_source(_ann_kernel(src, dst, 128, options, uniform=uniform))
+    line = _one(source, "vmi.vcvt(")
+    assert ("group=1," in source) == uniform
     for key, mode in [("rounding", rounding), ("saturate", saturate)]:
         if mode is None:
             assert f"{key}=" not in line
@@ -607,11 +609,17 @@ def test_unsupported_vector_cast(src, dst, options, error):
 
 
 @pytest.mark.pto
-def test_lane_uniform_fp8_conversion_is_rejected():
-    _expect_lower_error(
-        _ann_kernel("float8_e4m3fn", "float32", 128, {}, uniform=True),
-        "non-identity FP8 conversions have no scalar lowering",
-    )
+@pytest.mark.parametrize("src,dst", [("float16", "int16"), ("float16", "int32"), ("bfloat16", "int32")])
+@pytest.mark.parametrize("uniform", [False, True])
+def test_unavailable_float_integer_conversions(src, dst, uniform):
+    _expect_lower_error(_ann_kernel(src, dst, 128, {}, uniform=uniform), f"{src} -> {dst}.*unsupported")
+
+
+@pytest.mark.pto
+def test_lane_uniform_fp8_load_uses_point_register():
+    source = _lower_source(_ann_kernel("float8_e4m3fn", "float32", 128, {}, uniform=True))
+    assert "size=1)" in _one(source, "vmi.vload(")
+    assert "to_dtype=pto.f32" in _one(source, "vmi.vcvt(")
 
 
 # ---------------------------------------------------------------------------
@@ -687,7 +695,7 @@ def test_plan_value_cast_context_matrix_directly(tmp_path):
     run = subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stdout + run.stderr
     assert "FAIL" not in run.stdout, run.stdout
-    assert "one-lane integer widening is rejected" in run.stdout
+    assert "one-lane integer widening" in run.stdout
     assert "one-lane float conversion" in run.stdout
     assert "kScalar lanes=128 is rejected" in run.stdout
 

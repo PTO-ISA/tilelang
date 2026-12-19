@@ -460,7 +460,7 @@ def test_point_unary_contract(dtype):
             T.copy(y, Y)
 
     if dtype == "bfloat16":
-        with pytest.raises(tvm.error.InternalError, match="VerifyParallelToPTO.*unsupported one-lane unary"):
+        with pytest.raises(tvm.error.InternalError, match="VerifyParallelToPTO.*sqrt vectorization does not support bfloat16"):
             _lower_capture(main)
     else:
         ops, _ = lower_ops(main)

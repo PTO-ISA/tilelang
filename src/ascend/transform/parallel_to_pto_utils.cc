@@ -644,7 +644,7 @@ static void CheckPtoBitOp(const Call &call, PtoBitOp op) {
   const DataType to = call->dtype;
   if (op == PtoBitOp::kReinterpret) {
     if (!IsSupportedElementDType(from) || !IsSupportedElementDType(to) ||
-        from.bits() != to.bits()) {
+        from.is_bool() || to.is_bool() || from.bits() != to.bits()) {
       throw PtoAnalysisError(
           "tirx.reinterpret requires supported element types of equal width");
     }
@@ -749,6 +749,10 @@ public:
   void VisitExpr_(const ShuffleNode *) final { MarkUnsupported("Shuffle"); }
   void VisitExpr_(const ReduceNode *) final { MarkUnsupported("Reduce"); }
   void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(builtin::if_then_else())) {
+      ExprVisitor::VisitExpr_(op);
+      return;
+    }
     Call call = GetRef<Call>(op);
     PtoBitOp bit_op = GetPtoBitOp(call);
     if (bit_op != PtoBitOp::kNone) {
@@ -826,14 +830,17 @@ public:
 // ---------------------------------------------------------------------------
 // Shared SIMD_VF region scan: one implementation for both passes.
 // ---------------------------------------------------------------------------
+bool IsExplicitSIMDCall(const PrimExpr &expr) {
+  const auto *call = expr.as<CallNode>();
+  const auto *op = call ? call->op.as<OpNode>() : nullptr;
+  return op && std::string(op->name).rfind("tl.simd.", 0) == 0;
+}
+
 bool UsesExplicitSIMD(const Stmt &stmt) {
   bool found = false;
   PostOrderVisit(stmt, [&](const ObjectRef &node) {
-    if (const auto *call = node.as<CallNode>()) {
-      if (const auto *op = call->op.as<OpNode>()) {
-        found |= std::string(op->name).rfind("tl.simd.", 0) == 0;
-      }
-    }
+    if (auto call = node.as<Call>())
+      found |= IsExplicitSIMDCall(call.value());
   });
   return found;
 }
@@ -979,18 +986,18 @@ void DiscoverUnitsShared(const Stmt &stmt, PtoRegionScan *scan) {
     DiscoverUnitsShared(realize->block->body, scan);
     return;
   }
-  if (stmt.as<IfThenElseNode>() != nullptr || stmt.as<WhileNode>() != nullptr) {
-    // Control-flow wrappers: a Parallel under them is rejected; without
-    // one the region may still be a legitimate hand-written VMI region.
+  if (const auto *branch = stmt.as<IfThenElseNode>()) {
+    DiscoverUnitsShared(branch->then_case, scan);
+    if (branch->else_case)
+      DiscoverUnitsShared(branch->else_case.value(), scan);
+    return;
+  }
+  if (stmt.as<WhileNode>()) {
     std::vector<const ForNode *> under;
     CollectAllParallelDeep(stmt, under);
     if (!under.empty()) {
       scan->has_unsupported_wrapper = true;
-      scan->issue = stmt.as<IfThenElseNode>() != nullptr
-                        ? "T.Parallel under a conditional branch is not yet "
-                          "supported"
-                        : "T.Parallel under a while loop is not yet "
-                          "supported";
+      scan->issue = "T.Parallel under a while loop is not yet supported";
     }
     return;
   }
@@ -1010,8 +1017,8 @@ bool UsePointLoad(const Buffer &buffer, int64_t extent) {
 
 bool IsPointCast(const CastNode *cast) {
   DataType from = cast->value.dtype(), to = cast->dtype;
-  return (from == DataType::Float(32) && to == DataType::Int(32)) ||
-         (from != to && IsPointFloat(from) && IsPointFloat(to));
+  return from != to && !IsSupportedFloat8(from) &&
+         (IsFloatFamily(from) || IsFloatFamily(to) || IsSupportedFloat8(to));
 }
 
 CastContext GetCastContext(const CastNode *cast, LaneUse input, int64_t lanes) {
@@ -1194,16 +1201,18 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
     return LaneUse::kUnknown;
   }
   if (const auto *load = expr.as<BufferLoadNode>()) {
+    // A single UB element normally stays scalar. FP8 has no scalar
+    // broadcast instruction, so read it directly into a VMI register.
+    auto single =
+        IsSupportedFloat8(load->dtype) ? LaneUse::kOneLane : LaneUse::kUniform;
+    if (ctx->mapping.logical_extent == 0)
+      return single;
     try {
       auto access = AnalyzeBufferAccess(
           load->buffer, load->indices, /*is_write=*/false, ctx->loop_var,
           ctx->mapping, ctx->analyzer, ctx->bind_env);
-      if (!metadata_mode &&
-          UsePointLoad(load->buffer, ctx->mapping.logical_extent))
-        return LaneUse::kOneLane;
-      if (access.pattern == AccessPattern::kLaneUniform) {
-        return LaneUse::kUniform;
-      }
+      if (access.pattern == AccessPattern::kLaneUniform)
+        return single;
       return LaneUse::kVarying;
     } catch (const PtoAnalysisError &err) {
       if (reason != nullptr) {
@@ -1223,9 +1232,8 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
         if (arg_use == LaneUse::kUnknown) {
           return arg_use;
         }
-        if (arg_use != LaneUse::kUniform) {
-          use = LaneUse::kVarying;
-        }
+        if (arg_use == LaneUse::kVarying || use == LaneUse::kUniform)
+          use = arg_use;
       }
       return use;
     }
@@ -1234,8 +1242,7 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       if (VectorUnaryVmiOpName(name) != nullptr) {
         auto use =
             AnalyzeLaneUseImpl(call->args[0], ctx, reason, metadata_mode);
-        if (!metadata_mode && use == LaneUse::kUniform &&
-            IsFloatFamily(expr.dtype()))
+        if (use == LaneUse::kUniform && IsFloatFamily(expr.dtype()))
           return LaneUse::kOneLane;
         return use;
       }
@@ -1327,19 +1334,16 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
       }
       return LaneUse::kUnknown;
     }
-    if (!metadata_mode && lhs != LaneUse::kVarying &&
-        rhs != LaneUse::kVarying) {
-      if (IsPointArithmetic(expr))
-        return LaneUse::kOneLane;
-      if (expr.dtype().is_bool() &&
-          (lhs == LaneUse::kOneLane || rhs == LaneUse::kOneLane ||
-           (IsPointFloat(a->dtype()) &&
-            (ContainsRuntimeValue(*a) || ContainsRuntimeValue(*b)))))
-        return LaneUse::kOneLane;
-    }
-    return (lhs == LaneUse::kUniform && rhs == LaneUse::kUniform)
-               ? LaneUse::kUniform
-               : LaneUse::kVarying;
+    if (lhs == LaneUse::kVarying || rhs == LaneUse::kVarying)
+      return LaneUse::kVarying;
+    if (lhs == LaneUse::kOneLane || rhs == LaneUse::kOneLane ||
+        IsPointArithmetic(expr) ||
+        ((expr.as<MinNode>() || expr.as<MaxNode>()) &&
+         IsPointFloat(expr.dtype())) ||
+        (expr.dtype().is_bool() && IsPointFloat(a->dtype()) &&
+         (ContainsRuntimeValue(*a) || ContainsRuntimeValue(*b))))
+      return LaneUse::kOneLane;
+    return LaneUse::kUniform;
   }
   if (const auto *notn = expr.as<NotNode>()) {
     return AnalyzeLaneUseImpl(notn->a, ctx, reason, metadata_mode);
@@ -1348,6 +1352,28 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
     std::string name;
     if (const auto *op_node = call->op.as<OpNode>()) {
       name = op_node->name;
+    }
+    if (call->op.same_as(builtin::if_then_else())) {
+      auto c = AnalyzeLaneUseImpl(call->args[0], ctx, reason, metadata_mode);
+      if (c != LaneUse::kUniform) {
+        if (reason && c != LaneUse::kUnknown)
+          *reason =
+              std::string("lazy tirx.if_then_else requires Scalar Bool, got ") +
+              (c == LaneUse::kVarying ? "MaskVL" : "Mask1") +
+              ". Use T.Select only when both arms are safe to evaluate and "
+              "free of side effects";
+        return LaneUse::kUnknown;
+      }
+      auto t = AnalyzeLaneUseImpl(call->args[1], ctx, reason, metadata_mode);
+      auto f = AnalyzeLaneUseImpl(call->args[2], ctx, reason, metadata_mode);
+      if (t == LaneUse::kUnknown || f == LaneUse::kUnknown)
+        return LaneUse::kUnknown;
+      if (t == LaneUse::kVarying || f == LaneUse::kVarying)
+        return LaneUse::kVarying;
+      return t == LaneUse::kOneLane || f == LaneUse::kOneLane ||
+                     IsPointFloat(call->dtype)
+                 ? LaneUse::kOneLane
+                 : LaneUse::kUniform;
     }
     auto is_mask_logic = [&](const std::string &n) {
       return MaskLogicVmiOpName(n) != nullptr;
@@ -1394,14 +1420,13 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
         fv == LaneUse::kVarying)
       return LaneUse::kVarying;
     if (c == LaneUse::kOneLane || tv == LaneUse::kOneLane ||
-        fv == LaneUse::kOneLane ||
-        (!metadata_mode && IsPointFloat(expr.dtype())))
+        fv == LaneUse::kOneLane || IsPointFloat(expr.dtype()))
       return LaneUse::kOneLane;
     return LaneUse::kUniform;
   }
   if (const auto *cast = expr.as<CastNode>()) {
     auto use = AnalyzeLaneUseImpl(cast->value, ctx, reason, metadata_mode);
-    if (!metadata_mode && use == LaneUse::kUniform && IsPointCast(cast))
+    if (use == LaneUse::kUniform && IsPointCast(cast))
       return LaneUse::kOneLane;
     return use;
   }
@@ -1605,7 +1630,7 @@ bool NormalizeCastRounding(const std::string &raw, std::string *token,
 }
 
 bool IsVmiLogicalLaneCount(int64_t lanes) {
-  return lanes == 64 || lanes == 128 || lanes == 256;
+  return lanes == 1 || lanes == 64 || lanes == 128 || lanes == 256;
 }
 
 std::string CastContextName(const CastContext &context) {
@@ -1893,13 +1918,10 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
                     std::to_string(context.logical_lanes));
     }
   } else {
-    const bool point =
-        context.logical_lanes == 1 &&
-        (IsPointCast(cast) || (from == to && IsPointFloat(from)));
-    if (!point && !IsVmiLogicalLaneCount(context.logical_lanes)) {
+    if (!IsVmiLogicalLaneCount(context.logical_lanes)) {
       return reject(pair +
                     ": a VMI cast context requires logical lanes "
-                    "64/128/256, got " +
+                    "1/64/128/256, got " +
                     std::to_string(context.logical_lanes));
     }
   }
