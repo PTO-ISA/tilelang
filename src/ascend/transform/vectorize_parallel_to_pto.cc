@@ -717,28 +717,16 @@ private:
         // e.g. (p ? (8 // k) * 8 : 0) -> (p ? 8 // k : 0) * 8.
         // Neither arm is speculated. The physical base and any remaining
         // offsets still have to pass the final alignment check.
-        int factor = 1;
-        if (store_bits_) {
-          auto scale = IntImm(op->dtype, 32 * 8 / store_bits_);
-          if (analyzer_->CanProveEqual(floormod(a, scale), 0) &&
-              analyzer_->CanProveEqual(floormod(b, scale), 0)) {
-            factor = scale->value;
-            a = analyzer_->Simplify(floordiv(a, scale));
-            b = analyzer_->Simplify(floordiv(b, scale));
-          }
-        }
-        // FlattenBuffer may widen the whole address to int64. A VF cannot
-        // divide at that width. Extend the *results* of the guarded arms
-        // and preserve the original type of surrounding index arithmetic.
-        auto divides = [](const PrimExpr &e) {
-          return e.as<FloorDivNode>() || e.as<FloorModNode>() ||
-                 e.as<DivNode>() || e.as<ModNode>();
-        };
-        if (op->dtype == DataType::Int(32) && (divides(a) || divides(b))) {
-          a = cast(DataType::Int(64), a);
-          b = cast(DataType::Int(64), b);
-        }
-        return cast(op->dtype, if_then_else(call->args[0], a, b)) * factor;
+        if (!store_bits_)
+          return call;
+        auto scale = IntImm(op->dtype, 32 * 8 / store_bits_);
+        if (!analyzer_->CanProveEqual(floormod(a, scale), 0) ||
+            !analyzer_->CanProveEqual(floormod(b, scale), 0))
+          return call;
+        return if_then_else(call->args[0],
+                            analyzer_->Simplify(floordiv(a, scale)),
+                            analyzer_->Simplify(floordiv(b, scale))) *
+               scale;
       }
 
     private:

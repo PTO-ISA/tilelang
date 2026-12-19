@@ -8248,6 +8248,39 @@ void CodeGenTileLangPTO::VisitStmt_(const ForNode *op) {
   const bool has_unroll_factor =
       current_unroll_factor_loop_var_.defined() &&
       current_unroll_factor_loop_var_.value().same_as(op->loop_var);
+  // PTOAS LICM can move a scalar remainder (including the sign
+  // correction for floor division) before a zero-trip loop. A BiSheng
+  // option cannot undo that move. Keep the loop preheader guarded too.
+  bool guard_range = false;
+  if (simdvf_nesting_depth_ && !emit_static_range &&
+      !analyzer.CanProve(extent > 0)) {
+    tirx::PostOrderVisit(op->body, [&](const ObjectRef &node) {
+      auto dynamic = [](const auto *expr) {
+        return expr && expr->dtype.is_scalar() &&
+               !expr->b.template as<IntImmNode>();
+      };
+      guard_range |= dynamic(node.as<ModNode>()) ||
+                     dynamic(node.as<FloorModNode>()) ||
+                     dynamic(node.as<FloorDivNode>());
+    });
+  }
+  int guard_scope = -1;
+  if (guard_range) {
+    // Evaluate each bound once, as in the original range.
+    auto bind_bound = [&](const PrimExpr &expr, std::string &text) {
+      if (expr.as<IntImmNode>() || expr.as<VarNode>())
+        return;
+      auto name = name_supply_->FreshName("_tl_bound", false);
+      PrintIndent();
+      stream << name << " = " << text << "\n";
+      text = name;
+    };
+    bind_bound(start, begin);
+    bind_bound(stop, end);
+    PrintIndent();
+    stream << "if tl.as_logical_bool(" << begin << " < " << end << "):\n";
+    guard_scope = BeginScope();
+  }
   PrintIndent();
   if (emit_static_range) {
     // Preserve explicit TIR unrolling as trace-time Python expansion.
@@ -8285,6 +8318,8 @@ void CodeGenTileLangPTO::VisitStmt_(const ForNode *op) {
     stream << "pass\n";
   }
   EndScope(for_scope);
+  if (guard_range)
+    EndScope(guard_scope);
   current_copy_pad_value_id_ = entry_pad_value_id;
   current_copy_pad_value_dtype_ = entry_pad_value_dtype;
 }

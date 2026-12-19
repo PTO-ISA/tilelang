@@ -37,7 +37,7 @@ _GUARDED_VF_DIVISION = "-cce-vf-hoist-para-max-num=0"
 
 
 def _has_guarded_vf_division(source: str) -> bool:
-    """Find scalar division/remainder inside generated VF branches, including lazy arms."""
+    """Find division or remainder in VF expressions that may be skipped."""
     if "pto.vecscope(" not in source or not any(op in source for op in ("pto.div(", "/", "%")):
         return False
 
@@ -50,12 +50,32 @@ def _has_guarded_vf_division(source: str) -> bool:
             and node.func.attr == name
         )
 
+    def nonempty_range(node):
+        # PTODSL emits range(start, stop, step). A dynamic trip count can
+        # be zero, but an unconditional fixed trip loop needs no protection.
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "range"):
+            return False
+        if not all(isinstance(arg, ast.Constant) and isinstance(arg.value, int) for arg in node.args):
+            return False
+        return bool(range(*(arg.value for arg in node.args)))
+
     def visit(node, in_vf=False, guarded=False):
         if isinstance(node, ast.With) and any(is_call(item.context_expr, "pto", "vecscope") for item in node.items):
             in_vf = True
         if in_vf:
-            # tl.if_then_else emits the two arms as separate lambdas.
-            guarded |= isinstance(node, (ast.If, ast.IfExp, ast.While, ast.Lambda))
+            if is_call(node, "tl", "if_then_else"):
+                # Only the arms are lazy. Signed floor division also emits
+                # lambdas, but invokes them immediately to bind intermediates.
+                return any(visit(arg, True, guarded or i > 0) for i, arg in enumerate(node.args))
+            if isinstance(node, (ast.If, ast.IfExp, ast.While, ast.For)):
+                # A condition or trip count is evaluated even if the body
+                # never runs. Preserve an enclosing guard on the header.
+                is_for = isinstance(node, ast.For)
+                header = node.iter if is_for else node.test
+                body_guard = guarded or not (is_for and nonempty_range(header))
+                return visit(header, True, guarded) or any(
+                    visit(stmt, True, body_guard) for stmt in ast.iter_child_nodes(node) if stmt is not header
+                )
             if guarded and (
                 is_call(node, "pto", "div") or (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)))
             ):
@@ -242,7 +262,7 @@ def toolchain_stamp() -> dict[str, str]:
         "bisheng": bisheng.get_bisheng_version(),
         # The full kernel cache is queried before PTODSL exists. Invalidate
         # artifacts built before guarded division was protected.
-        "guarded_vf_division": _GUARDED_VF_DIVISION,
+        "guarded_vf_division": f"v2:{_GUARDED_VF_DIVISION}",
     }
 
 

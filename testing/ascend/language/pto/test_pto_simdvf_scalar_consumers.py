@@ -7,6 +7,7 @@ import pytest
 import tilelang
 from tilelang import tvm
 from tilelang.ascend import language as T
+from tilelang.ascend.target import normalize_pto_target
 from tilelang.contrib.pto_toolchain import compile_ptodsl_to_pto, parse_pto_kernel_names, resolve_pto_options, run_ptoas
 
 from testing.ascend.language.pto.test_pto_parallel_vectorize_structure import _collect, _lower_capture, _verify_boundary_capture, _vmi_calls
@@ -513,8 +514,7 @@ def test_lazy_scalar_offset_preserves_guard(mode):
     assert isinstance(choice, tvm.tirx.Call) and choice.op.name == "tirx.if_then_else"
     assert choice.args[0].dtype == "bool" and int(choice.args[2]) == 0
     if mode == "div":
-        assert isinstance(choice.args[1], tvm.tirx.Cast)
-        division = choice.args[1].value
+        division = choice.args[1]
         assert isinstance(division, tvm.tirx.FloorDiv) and division.dtype == "int32"
     else:
         assert int(choice.args[1]) == 1
@@ -531,19 +531,83 @@ def test_lazy_store_requires_both_arms_aligned():
         _lower_capture(lazy_offset_kernel("bad_write"))
 
 
-@pytest.mark.parametrize("mode", ["div", "nested", "gt0", "gt1", "stmt", "write", "guarded_write"])
-def test_lazy_offset_device_code(mode, tmp_path, monkeypatch):
+def test_vf_division_width_is_local_to_pto_indices():
+    @T.prim_func
+    def main(A: T.Tensor((1,), "int32"), n: T.int32, k: T.int32, m: T.int64):
+        with T.attr("simdvf", "tl.simdvf_scope", 1):
+            T.evaluate(A[n * 16 + n // k])
+            T.evaluate(A[n * 16 + m // T.cast(k, T.int64)])
+        T.evaluate(A[n * 16 + n // k])
+
+    for target, width in [(normalize_pto_target("pto"), "int32"), (tvm.target.Target("ascend"), "int64")]:
+        mod = tvm.IRModule.from_expr(main.with_attr("target", target))
+        mod = tilelang.transform.FlattenBuffer()(mod)
+        loads = _collect(mod, lambda node: isinstance(node, tvm.tirx.BufferLoad))
+        divisions = _collect(mod, lambda node: isinstance(node, tvm.tirx.FloorDiv))
+        assert [str(load.indices[0].dtype) for load in loads] == ["int64"] * 3
+        assert [str(div.dtype) for div in divisions] == [width, "int64", "int64"]
+
+
+def division_kernel(mode):
+    @T.prim_func
+    def main(X: T.Tensor((256,), "int32"), Y: T.Tensor((256,), "int32"), k: T.int32, n: T.int32):
+        with T.Kernel(1):
+            x = T.alloc_shared((256,), T.int32)
+            y = T.alloc_shared((256,), T.int32)
+            T.copy(X, x)
+            T.copy(Y, y)
+            with T.SimdVF(lanes=64):
+                if mode == "plain":
+                    for i in T.Parallel(64):
+                        y[i] = x[i + (n + 1) // (k + 1)]
+                if mode == "mixed":
+                    for i in T.Parallel(64):
+                        y[i] = x[i + (n + 1) // (k + 1)] + T.if_then_else(k > 0, 64 // k, 0)
+                if mode == "add":
+                    for i in T.Parallel(64):
+                        y[i] = x[i + T.if_then_else(k != 0, n // k + 1, 0)]
+                if mode == "ceil":
+                    for i in T.Parallel(64):
+                        y[i] = x[i + T.if_then_else(k > 0, (n + k - 1) // k, 0)]
+                if mode == "store":
+                    for i in T.Parallel(64):
+                        y[i + T.if_then_else(k > 0, ((n + 2) // (k + 3) + 1) * 8, 0)] = x[i]
+                if mode == "compound":
+                    for _j in T.serial(T.if_then_else(k > 0, 3 // k, 0)):
+                        for i in T.Parallel(64):
+                            y[i] = x[i] + 64 % k
+                if mode == "inner":
+                    for i in T.Parallel(64):
+                        for _j in T.serial(k):
+                            y[i] = x[i] + 64 // k
+                if mode in ("outer", "offset", "remainder"):
+                    for _j in T.serial(k):
+                        for i in T.Parallel(64):
+                            if mode == "outer":
+                                y[i] = x[i] + 64 // k
+                            elif mode == "offset":
+                                y[i] = x[i + 64 // k]
+                            else:
+                                y[i] = x[i] + 64 % k
+            T.copy(y, Y)
+
+    return main
+
+
+def _check_device_division(kernel, tmp_path, guarded, expect_branch):
     # A correct scf.if and matching output can still hide an unconditional
     # DIV by zero on the scalar core. Check the final A5 object as well.
-    monkeypatch.delenv("PTO_FLAGS", raising=False)
-    source = tilelang.lower(lazy_offset_kernel(mode), target="pto", enable_device_compile=False).kernel_source
+    source = tilelang.lower(kernel, target="pto", enable_device_compile=False).kernel_source
     arch, flags = resolve_pto_options(source)
-    assert ("-cce-vf-hoist-para-max-num=0" in flags) == (mode != "write")
+    assert ("-cce-vf-hoist-para-max-num=0" in flags) == guarded
     pto = tmp_path / "kernel.pto"
     obj = tmp_path / "kernel.o"
     compile_ptodsl_to_pto(source, parse_pto_kernel_names(source), tmp_path / "kernel.py", pto)
+    arithmetic = [line for line in pto.read_text().splitlines() if "pto.divi " in line or "pto.remi " in line]
+    if guarded:
+        assert arithmetic and all(line.endswith(": i32") for line in arithmetic), arithmetic
     run_ptoas(pto, obj, arch, flags)
-    if mode == "write":
+    if not guarded:
         return
     if not shutil.which("llvm-objcopy") or not shutil.which("llvm-objdump"):
         pytest.skip("A5 disassembly needs the CANN LLVM tools")
@@ -551,9 +615,50 @@ def test_lazy_offset_device_code(mode, tmp_path, monkeypatch):
     subprocess.run(["llvm-objcopy", f"--dump-section=__aicore_rel_binary={inner}", obj, tmp_path / "host.o"], check=True)
     asm = subprocess.check_output(["llvm-objdump", "-d", inner], text=True)
     scalar, _, vf = asm.partition(".vector.thread>:")
-    assert vf and "DIV." not in scalar, asm
-    if mode in ("div", "gt0", "gt1"):
+    assert vf and "DIV." not in scalar and "REM." not in scalar, asm
+    if expect_branch:
         assert "SCBZI" in vf, asm
+
+
+@pytest.mark.parametrize("mode", ["div", "nested", "gt0", "gt1", "stmt", "write", "guarded_write"])
+def test_lazy_offset_device_code(mode, tmp_path, monkeypatch):
+    monkeypatch.delenv("PTO_FLAGS", raising=False)
+    _check_device_division(lazy_offset_kernel(mode), tmp_path, mode != "write", mode in ("div", "gt0", "gt1"))
+
+
+@pytest.mark.parametrize("mode", ["plain", "mixed", "add", "ceil", "store", "outer", "inner", "offset", "remainder", "compound"])
+def test_division_device_code(mode, tmp_path, monkeypatch):
+    monkeypatch.delenv("PTO_FLAGS", raising=False)
+    _check_device_division(division_kernel(mode), tmp_path, mode != "plain", mode != "plain")
+    if mode == "remainder":
+        # PTOAS may lift remsi out of scf.for. Its new location must
+        # still be inside the nonempty-range check.
+        vpto = tmp_path / "kernel.vpto"
+        run_ptoas(tmp_path / "kernel.pto", vpto, "a5", ["--pto-backend=vpto", "--emit-vpto"])
+        ir = vpto.read_text()
+        body = ir.split("scf.if", 1)[1].split("}", 1)[0]
+        assert "arith.remsi" in body, ir
+    if mode == "compound":
+        assert (tmp_path / "kernel.py").read_text().count("pto.div(3, k)") == 1
+
+
+@pytest.mark.parametrize(
+    "body,guarded",
+    [
+        ("x = (lambda r: (lambda q: q - r)(pto.div(n, k)))(n % k)", False),
+        ("x = pto.select(k > 0, pto.div(n, k), 0)", False),
+        ("x = tl.if_then_else(n % k, lambda: 1, lambda: 0)", False),
+        ("x = tl.if_then_else(p, lambda: 0, lambda: (lambda q: q + 1)(pto.div(n, k)))", True),
+        ("for j in range(0, 4, 1): x = pto.div(n, k)", False),
+        ("for j in range(0, pto.div(n, k), 1): x = n", False),
+        ("for j in range(0, k, 1): x = n % k", True),
+        ("if p:\n        for j in range(0, pto.div(n, k), 1): x = n", True),
+    ],
+)
+def test_division_execution_context(body, guarded, monkeypatch):
+    monkeypatch.delenv("PTO_FLAGS", raising=False)
+    _, flags = resolve_pto_options(f"with pto.vecscope():\n    {body}")
+    assert ("-cce-vf-hoist-para-max-num=0" in flags) == guarded
 
 
 def test_guarded_division_options(monkeypatch):

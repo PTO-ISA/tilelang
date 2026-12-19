@@ -12,7 +12,7 @@ from testing.ascend.language.pto.test_pto_one_lane_region import (
     wrapped_units,
 )
 
-from testing.ascend.language.pto.test_pto_simdvf_scalar_consumers import lazy_offset_kernel
+from testing.ascend.language.pto.test_pto_simdvf_scalar_consumers import division_kernel, lazy_offset_kernel
 
 pytestmark = pytest.mark.pto
 
@@ -114,4 +114,30 @@ def test_lazy_destination_on_device(mode):
         else:
             dest = (64 if mode == "write" else (8 // k) * 8) if k > 0 else 0
             expected[dest : dest + 64] = x[:64]
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["plain", "mixed", "add", "ceil", "store", "outer", "inner", "offset", "remainder", "compound"])
+def test_division_on_device(mode):
+    kernel = tilelang.compile(division_kernel(mode), target="pto")
+    x = torch.arange(256, dtype=torch.int32) * 7 + 11
+    n = 63
+    for k in (0, 1, 3, 5):
+        expected = torch.full_like(x, -88)
+        out = expected.npu()
+        kernel(x.npu(), out, k, n)
+        if mode in ("plain", "mixed"):
+            start = (n + 1) // (k + 1)
+            expected[:64] = x[start : start + 64] + (64 // k if mode == "mixed" and k else 0)
+        elif mode in ("add", "ceil"):
+            start = (n // k + 1 if mode == "add" else (n + k - 1) // k) if k else 0
+            expected[:64] = x[start : start + 64]
+        elif mode == "store":
+            start = ((n + 2) // (k + 3) + 1) * 8 if k else 0
+            expected[start : start + 64] = x[:64]
+        elif mode == "offset" and k:
+            start = 64 // k
+            expected[:64] = x[start : start + 64]
+        elif k and (mode != "compound" or 3 // k):
+            expected[:64] = x[:64] + (64 % k if mode in ("remainder", "compound") else 64 // k)
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
