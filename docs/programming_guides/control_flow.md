@@ -5,6 +5,7 @@ efficient GPU code. You will use these to structure loops, handle boundaries,
 and express pipelined compute.
 
 ## Overview
+
 - Conditionals: `if` / `elif` / `else`, ternary (`x if c else y`)
 - Loops: `T.serial`, `T.unroll`, `T.Parallel`, `T.Pipelined`
 - While loops: `while` with a TIR condition
@@ -85,6 +86,48 @@ Optional hints:
 - `loop_layout=` accepts a `T.Fragment` to annotate the layout of the entire
   nested parallel loop. The annotation is attached to the outermost loop only
   and must have `InputDim == number of nested parallel extents`.
+
+#### Lane-private values on Ascend PTO
+
+With `import tilelang.ascend.language as T`, a local written by a
+`T.Parallel` loop inside `T.SimdVF` holds one value per lane. Each active
+lane keeps its most recent assignment across chunks and subsequent loops
+in the same VF. For example, the following code retains the last positive
+input for each lane. The UB input `a` needs 128 readable elements because
+the last vector load reads a full chunk. The UB output `b` needs 64 elements.
+
+```python
+with T.SimdVF(lanes=64):
+    x = T.alloc_var("float32", init=2.0)
+    for i in T.Parallel(100):
+        if a[i] > 0:
+            x = a[i]
+    for j in T.Parallel(64):
+        b[j] = x
+```
+
+Lane 0 sees `a[0]` and `a[64]`. If both are nonpositive, it keeps 2.
+Lane 40 sees only `a[40]`. Each loop uses its own lane layout, so a
+change of layout does not transpose the saved values.
+
+- A promoted `T.alloc_var` starts at zero once per VF. An explicit `init`
+  runs wherever the declaration executes. Use `init=0` inside the loop to
+  reset active lanes on each chunk.
+- A single-slot `T.alloc_local((1,), dtype)` has no default value. Assign
+  `tmp[0]` on every lane that will read it. Only index zero is supported.
+- Declare writable state inside the VF. A local allocated outside the VF
+  is read-only throughout the VF, including between loops. Read lane-private
+  values inside a parallel loop, including when computing a condition.
+- Use `old = tmp[0]` or `old = x` to save the value before an update. This
+  binding keeps its value even with `tl.force_let_inline=True`. A later
+  direct read sees the updated value.
+- A scalar initializer between loops may load a floating-point value from
+  UB. Compute runtime floating-point arithmetic and comparisons outside
+  the VF or use lane-varying operands inside `T.Parallel`.
+- For FP8, `T.Select` between two vectors preserves the selected bytes.
+  Runtime FP8 scalars cannot be broadcast to the lanes.
+- Exporting a value overwritten on every iteration of a runtime loop can
+  require backend support tracked in [PTOAS #1862](https://github.com/hw-native-sys/PTOAS/issues/1862).
 
 ### Pipelined (software pipelining)
 

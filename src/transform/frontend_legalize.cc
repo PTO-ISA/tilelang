@@ -23,11 +23,13 @@
  */
 
 #include "support/check.h"
+#include <tvm/tirx/analysis.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
 #include "arith/ir_mutator_with_analyzer.h"
+#include "ascend/target_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -39,6 +41,9 @@ public:
   static PrimFunc Substitute(PrimFunc f) {
     arith::Analyzer analyzer;
     LetInliner substituter(&analyzer);
+    auto target = f->GetAttr<Target>(tvm::attr::kTarget);
+    substituter.preserve_reads_ =
+        target.defined() && TargetIsPTO(target.value());
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = substituter.VisitStmt(f->body);
     return f;
@@ -67,6 +72,11 @@ private:
   }
 
   Stmt VisitStmt_(const BindNode *node) final {
+    // A PTO Bind captures the value at this statement. Replaying a load at
+    // its uses can observe a later store, even inside the same Parallel.
+    if (preserve_reads_ && SideEffect(node->value) > CallEffectKind::kPure) {
+      return arith::IRMutatorWithAnalyzer::VisitStmt_(node);
+    }
     let_bindings_[node->var.get()] = node->value;
     return Evaluate(Integer(0));
   }
@@ -76,6 +86,7 @@ private:
     return arith::IRMutatorWithAnalyzer::VisitExpr(node->body);
   }
 
+  bool preserve_reads_ = false;
   int parallel_for_scope_ = 0;
   std::unordered_map<const VarNode *, PrimExpr> let_bindings_;
 };

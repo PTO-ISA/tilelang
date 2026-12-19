@@ -25,6 +25,7 @@
  * annotation.
  */
 
+#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
@@ -37,6 +38,7 @@
 
 #include "../../transform/common/attr.h"
 #include "parallel_to_pto_utils.h"
+#include "vmi_alloc.h"
 
 namespace tvm {
 namespace tl {
@@ -60,12 +62,16 @@ public:
     for (const auto &kv : f->buffer_map) {
       defs_.insert(kv.second->data.get());
     }
+    storage_.Build(f->body);
+    storage_.ValidateUses(f->body);
     CollectVolatileAllocs(f->body);
     pto::CollectHandleBindTargets(f->body, &handle_bind_targets_);
     VisitStmt(f->body);
   }
 
 private:
+  pto::ParallelStorageQuery storage_;
+
   // Function-level pre-scan for AllocBuffer nodes carrying the
   // tirx.volatile annotation. Presence of the annotation marks the
   // allocation volatile (PTO codegen semantics:
@@ -96,6 +102,13 @@ private:
       oss << " [at " << unit_context_ << "]";
     }
     LOG(FATAL) << oss.str();
+  }
+
+  static void CheckBroadcastValue(const PrimExpr &value, const char *context) {
+    // Folded FP8 literals use an FP32 splat followed by a vector cast.
+    if (value.as<FloatImmNode>() && pto::IsSupportedFloat8(value.dtype()))
+      return;
+    pto::CheckBroadcastDType(value.dtype(), context);
   }
 
   // Region-level context — failures between/around units report
@@ -144,8 +157,25 @@ private:
   public:
     RegionVisitor(VerifyParallelToPTOImpl *parent) : parent_(parent) {}
 
+    void VisitStmt_(const BindNode *op) final {
+      if (!in_parallel_) {
+        CheckScalarComputation(op->value);
+        binds_.Set(op->var, op->value);
+      }
+      StmtExprVisitor::VisitStmt_(op);
+    }
     void VisitStmt_(const BufferStoreNode *op) final {
       CheckScope(op->buffer);
+      if (!in_parallel_ && parent_->storage_.IsOrdinary(op->buffer)) {
+        parent_->storage_.CheckSlot(op->buffer, op->indices,
+                                    &parent_->analyzer_, binds_);
+        if (op->predicate.defined() || !op->value.dtype().is_scalar())
+          parent_->Fail("memory access",
+                        "expected scalar initialization of a Parallel local");
+        CheckScalarComputation(op->value);
+        if (parent_->storage_.IsPrivate(op->buffer->data))
+          CheckBroadcastValue(op->value, "Parallel local initialization");
+      }
       // The base visitor skips the optional predicate; accesses inside it
       // must obey the same region rules.
       if (op->predicate.defined()) {
@@ -155,6 +185,14 @@ private:
     }
     void VisitExpr_(const BufferLoadNode *op) final {
       CheckScope(op->buffer);
+      if (!in_parallel_ && parent_->storage_.IsOrdinary(op->buffer)) {
+        if (parent_->storage_.IsPrivate(op->buffer->data))
+          parent_->Fail("expression",
+                        "lane-private value outside T.Parallel: " +
+                            op->buffer->name);
+        parent_->storage_.CheckSlot(op->buffer, op->indices,
+                                    &parent_->analyzer_, binds_);
+      }
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
       }
@@ -237,10 +275,49 @@ private:
         oss << ")";
         parent_->Fail("region", oss.str());
       }
+      bool saved = in_parallel_;
+      in_parallel_ |=
+          op->kind == ForKind::kParallel && !pto::UsesExplicitSIMD(op->body);
       StmtExprVisitor::VisitStmt_(op);
+      in_parallel_ = saved;
     }
 
   private:
+    bool in_parallel_ = false;
+    Map<Var, PrimExpr> binds_;
+
+    // Between units the RHS runs as written, before any broadcast. Check
+    // Bind definitions here too, since their consumers only see a Var.
+    void CheckScalarComputation(const PrimExpr &value) {
+      PostOrderVisit(value, [&](const ObjectRef &node) {
+        const auto *e = node.as<PrimExprNode>();
+        if (!e || !e->dtype.is_scalar())
+          return;
+        // Loads, conversions and selects can forward a scalar without a
+        // floating-point ALU. Their operands are checked independently.
+        if (node.as<VarNode>() || node.as<FloatImmNode>() ||
+            node.as<BufferLoadNode>() || node.as<CastNode>() ||
+            node.as<SelectNode>())
+          return;
+        if (const auto *call = node.as<CallNode>()) {
+          if (call->op.same_as(builtin::if_then_else()) ||
+              call->op.same_as(builtin::reinterpret()))
+            return;
+        }
+        // Comparisons return bool, so use the input type for those.
+        PrimExpr expr = GetRef<PrimExpr>(e);
+        PrimExpr lhs;
+        DataType dtype =
+            pto::MatchRelational(expr, &lhs, nullptr) ? lhs.dtype() : e->dtype;
+        if ((pto::IsFloatFamily(dtype) || pto::IsSupportedFloat8(dtype)) &&
+            pto::ContainsRuntimeValue(expr)) {
+          parent_->Fail("dtype", "runtime lane-uniform float computation "
+                                 "outside T.Parallel has no scalar float ALU "
+                                 "inside SIMD_VF");
+        }
+      });
+    }
+
     void CheckScope(const Buffer &buffer) {
       // A buffer declared over a pointer a handle Bind produced (Bind(q,
       // A.data); DeclBuffer(B, data=q)) is a view whose storage the lane
@@ -277,12 +354,11 @@ private:
             << buffer->name << "` has scope global); stage through UB first";
         parent_->Fail("memory access", oss.str());
       }
-      // The remaining scopes only support UB accesses. local /
-      // shared.l1 (L1) and other scopes are rejected.
-      if (scope != "shared" && scope != "shared.dyn") {
+      if (!parent_->storage_.IsOrdinary(buffer) && scope != "shared" &&
+          scope != "shared.dyn") {
         std::ostringstream oss;
         oss << "buffer `" << buffer->name << "` has scope `" << scope
-            << "`; only UB (shared/shared.dyn) accesses are supported";
+            << "`; expected UB or an ordinary Parallel local";
         parent_->Fail("memory access", oss.str());
       }
       if (!pto_analysis::IsSupportedElementDType(buffer->dtype)) {
@@ -516,7 +592,9 @@ private:
                     "nested blocks inside T.Parallel are not yet "
                     "supported");
     }
-    void VisitStmt_(const AllocBufferNode *) final {
+    void VisitStmt_(const AllocBufferNode *op) final {
+      if (parent_->storage_.IsPrivate(op->buffer->data))
+        return;
       parent_->Fail("loop structure",
                     "buffer allocation inside T.Parallel is not yet "
                     "supported");
@@ -561,7 +639,10 @@ private:
       // cast plans, operation types, lane classification). The access itself is
       // checked against the layout; a store does not become supported just
       // because the enclosing If/Serial is supported.
-      CheckComputeValue(op->value, "store value");
+      auto use = CheckComputeValue(op->value, "store value");
+      if (use == pto_analysis::LaneUse::kUniform) {
+        CheckBroadcastValue(op->value, "Parallel store");
+      }
       VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate);
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
@@ -582,6 +663,7 @@ private:
     // definition environment, classification cache and guards.
     pto_analysis::LaneUseContext MakeLaneUseContext() {
       pto_analysis::LaneUseContext ctx;
+      ctx.storage = &parent_->storage_;
       ctx.loop_var = loop_var_;
       ctx.serial_var = serial_var_;
       ctx.mapping = mapping_;
@@ -740,6 +822,18 @@ private:
           check(sel->condition);
           check(sel->true_value);
           check(sel->false_value);
+          // A varying Select broadcasts each uniform arm independently.
+          if (pto::IsSupportedFloat8(sel->dtype)) {
+            auto ctx = MakeLaneUseContext();
+            std::string why;
+            if (pto::AnalyzeLaneUse(e, &ctx, &why) == pto::LaneUse::kVarying) {
+              for (const auto &arm : {sel->true_value, sel->false_value}) {
+                if (pto::AnalyzeLaneUse(arm, &ctx, &why) ==
+                    pto::LaneUse::kUniform)
+                  CheckBroadcastValue(arm, "Parallel Select arm");
+              }
+            }
+          }
           return;
         }
         if (const auto *notn = e.as<NotNode>()) {
@@ -1074,6 +1168,13 @@ private:
                             "load/store is not yet supported");
         }
       }
+      if (parent_->storage_.IsOrdinary(buffer)) {
+        parent_->storage_.CheckSlot(buffer, indices, &analyzer_, bind_env_);
+        if (is_write && !parent_->storage_.IsPrivate(buffer->data))
+          parent_->Fail("memory access",
+                        "external ordinary storage write: " + buffer->name);
+        return;
+      }
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, &analyzer_,
@@ -1087,8 +1188,8 @@ private:
           parent_->Fail("memory access", oss.str());
         }
         if (access.pattern == pto_analysis::AccessPattern::kLaneUniform &&
-            is_write) {
-          // Lane-uniform is only a load pattern.
+            is_write && mapping_.logical_extent != 1) {
+          // A singleton executes exactly one writer.
           std::ostringstream oss;
           oss << "buffer `" << buffer->name
               << "`: lane-uniform stores are not yet supported";
@@ -1261,6 +1362,22 @@ private:
     int64_t lanes = ReadLanes(op);
     current_lanes_ = lanes;
     SetRegionContext(); // refresh the region context with the lane count
+
+    for (const Buffer &buffer : storage_.PrivateAllocations(op)) {
+      storage_.CheckSlot(buffer, {Integer(0)}, &analyzer_);
+      if (buffer.scope() == "local.var")
+        pto::CheckBroadcastDType(buffer->dtype,
+                                 "default zero initialization of " +
+                                     std::string(buffer->name));
+      Buffer promoted = buffer;
+      promoted.CopyOnWrite()->dtype = buffer->dtype.with_lanes(lanes);
+      if (buffer.scope() == "local.var")
+        vmi::ValidateDataSlot(promoted.get(),
+                              "PTO Parallel private allocation");
+      else
+        vmi::ValidateDataArray(promoted.get(),
+                               "PTO Parallel private allocation");
+    }
 
     // Region-level checks across the whole converting region.
     RegionVisitor region_visitor(this);

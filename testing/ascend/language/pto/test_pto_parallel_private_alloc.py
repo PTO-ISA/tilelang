@@ -1,0 +1,630 @@
+"""Ordinary Parallel locals: ownership, mutable snapshots and admission."""
+
+import pytest
+import tilelang.ascend.language as T
+from tilelang import tvm
+from tilelang.ascend import transform as ascend
+from pto_parallel_test_utils import lower_capture
+from tilelang.ascend.target import normalize_pto_target
+from tilelang.engine.lower import lower
+from testing.ascend._ir import nodes
+
+pytestmark = pytest.mark.pto
+
+
+def private_kernel(n=131, lanes=64, rows=1, column=False, dtype="int32"):
+    p = (n + lanes - 1) // lanes * lanes
+
+    @T.prim_func
+    def main(A: T.Tensor((rows * p,), dtype), Seed: T.Tensor((rows * p,), dtype), Out: T.Tensor((rows * p,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((rows * p,), dtype)
+            b = T.alloc_shared((rows * p,), dtype)
+            T.copy(A, a)
+            T.copy(Seed, b)
+            with T.SimdVF(lanes=lanes):
+                if rows == 1:
+                    for i in T.Parallel(n):
+                        acc = T.alloc_var(dtype, init=0)
+                        tmp = T.alloc_local((1,), dtype)
+                        other = T.alloc_local((1,), dtype)
+                        acc = acc + a[i]
+                        tmp[0] = acc
+                        old = tmp[0]
+                        tmp[0] = acc + T.Cast(dtype, 7)
+                        other[0] = old * T.Cast(dtype, 2)
+                        b[i] = other[0] + tmp[0]
+                else:
+                    for i, j in T.Parallel(n if column else rows, rows if column else n):
+                        acc = T.alloc_var(dtype, init=0)
+                        tmp = T.alloc_local((1,), dtype)
+                        other = T.alloc_local((1,), dtype)
+                        pos = j * p + i if column else i * p + j
+                        acc = acc + a[pos]
+                        tmp[0] = acc
+                        old = tmp[0]
+                        tmp[0] = acc + T.Cast(dtype, 7)
+                        other[0] = old * T.Cast(dtype, 2)
+                        b[pos] = other[0] + tmp[0]
+            T.copy(b, Out)
+
+    return main
+
+
+def external_kernel(dtype="float32", mode=0):
+    @T.prim_func
+    def main(A: T.Tensor((192,), dtype), Out: T.Tensor((192,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((192,), dtype)
+            b = T.alloc_shared((192,), dtype)
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                bias = T.alloc_local((1,), dtype)
+                if mode == 0:
+                    bias[0] = T.Cast(dtype, 3.1)
+                elif mode == 1:
+                    value = T.Cast(dtype, 3.1)
+                    bias[0] = value
+                else:
+                    bias[0] = a[0]
+                for i in T.Parallel(131):
+                    tmp = T.alloc_local((1,), dtype)
+                    tmp[0] = bias[0]
+                    b[i] = tmp[0]
+            T.copy(b, Out)
+
+    return main
+
+
+def _lower(f):
+    target = normalize_pto_target("pto")
+    with target:
+        return lower(f, target=target)
+
+
+def _assert_verify_rejects(kernel, reason):
+    stages, error = lower_capture(kernel, expect_error=True)
+    assert "verify_input" in stages and "verify_output" not in stages, error
+    assert reason in str(error)
+
+
+@pytest.mark.parametrize("column", [False, True])
+def test_private_2d_layout(column):
+    assert "pto.vmi.vstore" in _lower(private_kernel(rows=3, column=column)).kernel_source
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("mode", [0, 1, 2])
+def test_external_array_keeps_scalar_type(dtype, mode):
+    source = _lower(external_kernel(dtype, mode)).kernel_source
+    assert "bias[0] = pto." in source
+    assert {"float32": "pto.f32", "float16": "pto.f16", "bfloat16": "pto.bf16"}[dtype] in source
+    assert "pto.vmi.vbrc" in source
+
+
+def rejected_kernel(kind, dtype="float32", shape=(1,)):
+    @T.prim_func
+    def main(A: T.Tensor((64,), dtype), Out: T.Tensor((64,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), dtype)
+            b = T.alloc_shared((64,), dtype)
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                ext = T.alloc_local((1,), dtype)
+                ext[0] = a[0]
+                for i in T.Parallel(64):
+                    if kind == "var":
+                        acc = T.alloc_var(dtype)
+                        acc = a[i]
+                        b[i] = acc
+                    else:
+                        tmp = T.alloc_local(shape, dtype)
+                        if kind == "slot":
+                            tmp[1] = a[i]
+                        elif kind == "dynamic":
+                            tmp[i] = a[i]
+                        elif kind == "broadcast":
+                            tmp[0] = ext[0]
+                        elif len(shape) == 2:
+                            tmp[0, 0] = a[i]
+                        else:
+                            tmp[0] = a[i]
+                        if len(shape) == 2:
+                            b[i] = tmp[0, 0]
+                        else:
+                            b[i] = tmp[0]
+            T.copy(b, Out)
+
+    return main
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+def test_fp8_var_rejected_before_implicit_zero(dtype):
+    with pytest.raises(Exception, match="broadcast dtype.*default zero initialization"):
+        _lower(rejected_kernel("var", dtype))
+
+
+@pytest.mark.parametrize(
+    "kind,shape,reason",
+    [
+        ("local", (2,), "requires shape"),
+        ("local", (1, 1), "requires shape"),
+        ("slot", (1,), "slot must be constant"),
+        ("dynamic", (1,), "Local buffer.*indexed by T.Parallel"),
+    ],
+)
+def test_ordinary_storage_rejects_invalid_access(kind, shape, reason):
+    with pytest.raises(Exception, match=reason):
+        _lower(rejected_kernel(kind, shape=shape))
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+def test_fp8_array_copy_and_broadcast_admission(dtype):
+    assert "pto.vmi.vload" in _lower(rejected_kernel("local", dtype)).kernel_source
+    with pytest.raises(Exception, match="unsupported scalar-to-vector broadcast dtype"):
+        _lower(rejected_kernel("broadcast", dtype))
+
+
+def test_singleton_private_store_uses_one_lane_mask():
+    source = _lower(private_kernel(n=1)).kernel_source
+    assert "pto.vmi.vstore" in source
+    assert "pto.const(1, dtype=pto.si32)" in source
+    assert "pto.vmi.create_mask(remaining, size=64)" in source
+
+
+def test_direct_scalar_local_codegen_preserves_type():
+    # No Parallel or promotion: this is also a regression for ordinary local arrays.
+    tx = tvm.tirx
+    build = tvm.ffi.get_global_func("target.build.tilelang_pto_without_compile")
+    for dtype in ["float32", "float16", "bfloat16"]:
+        buf = tx.decl_buffer((1,), dtype, name="bias", scope="local")
+        value = tx.Var("value", dtype)
+        body = tx.SeqStmt([tx.AllocBuffer(buf), tx.BufferStore(buf, tx.FloatImm(dtype, 3.1), [0]), tx.BufferStore(buf, value, [0])])
+        target = normalize_pto_target("pto")
+        f = tx.PrimFunc([value], body).with_attr("global_symbol", "main").with_attr("target", target)
+        with target:
+            source = build(tvm.IRModule({"main": f}), target).inspect_source()
+        assert "bias[0] = pto.const(" in source
+        assert "bias[0] = pto.cast(value," in source
+
+
+def cross_kernel(kind, n, branch=False):
+    @T.prim_func
+    def main(A: T.Tensor((128,), "float32"), Out: T.Tensor((64,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            b = T.alloc_shared((64,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                if kind == "var":
+                    x = T.alloc_var("float32", init=2.0)
+                    for i in T.Parallel(n):
+                        if n == 36:
+                            x = 7.0
+                        elif branch:
+                            if a[i] > 0:
+                                x = a[i]
+                        else:
+                            x = a[i]
+                    for j in T.Parallel(64):
+                        b[j] = x
+                else:
+                    tmp = T.alloc_local((1,), "float32")
+                    tmp[0] = 2.0
+                    for i in T.Parallel(n):
+                        if n == 36:
+                            tmp[0] = 7.0
+                        elif branch:
+                            if a[i] > 0:
+                                tmp[0] = a[i]
+                        else:
+                            tmp[0] = a[i]
+                    for j in T.Parallel(64):
+                        b[j] = tmp[0]
+            T.copy(b, Out)
+
+    return main
+
+
+def init_kernel(explicit):
+    @T.prim_func
+    def main(A: T.Tensor((128,), "float32"), Out: T.Tensor((128,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            b = T.alloc_shared((128,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(128):
+                    x = T.alloc_var("float32", init=0.0 if explicit else None)
+                    x = x + a[i]
+                    b[i] = x
+            T.copy(b, Out)
+
+    return main
+
+
+@pytest.mark.parametrize("kind,marker", [("var", "data"), ("array", "data_array")])
+@pytest.mark.parametrize("branch", [False, True])
+def test_cross_unit_storage(kind, marker, branch):
+    stages, _ = lower_capture(cross_kernel(kind, 100, branch))
+    mod = stages["vectorize"]
+    tx = tvm.tirx
+    allocs = [a for a in nodes(mod, tx.AllocBuffer) if "tl.vmi.alloc_kind" in a.annotations]
+    assert len(allocs) == 1 and allocs[0].annotations["tl.vmi.alloc_kind"] == marker
+    slot = allocs[0].buffer
+    assert slot.dtype == "float32x64"
+    loops = [loop for loop in nodes(mod, tx.For) if loop.kind == tx.ForKind.SERIAL]
+    assert len(loops) == 2
+    writes = [s for s in nodes(loops[0], tx.BufferStore) if s.buffer.same_as(slot)]
+    assert len(writes) == 1
+    defs = {b.var: b.value for b in nodes(loops[0], tx.Bind)}
+    update = defs[writes[0].value]
+    assert update.op.name == "tl.vmi.vsel" and update.args[2].buffer.same_as(slot)
+    assert defs[update.args[0]].op.name == ("tl.vmi.vand" if branch else "tl.vmi.create_mask")
+    out = next(c for c in nodes(loops[1], tx.Call) if c.op.name == "tl.vmi.vstore")
+    read = out.args[0]
+    assert isinstance(read, tx.BufferLoad) and read.buffer.same_as(slot)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_init_position(explicit):
+    stages, _ = lower_capture(init_kernel(explicit))
+    tx = tvm.tirx
+    mod = stages["vectorize"]
+    loop = nodes(mod, tx.For)[0]
+
+    def writes(obj):
+        return [s for s in nodes(obj, tx.BufferStore) if s.buffer.dtype == "float32x64"]
+
+    assert len(writes(loop)) == 1 + int(explicit)
+    assert len(writes(mod)) == 2 + int(explicit)
+
+
+def lifecycle_kernel(case):
+    @T.prim_func
+    def main(A: T.Tensor((128,), "float32"), Out: T.Tensor((128,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            b = T.alloc_shared((128,), "float32")
+            T.copy(A, a)
+            T.copy(A, b)
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(100):
+                    if case == "snapshot":
+                        x = T.alloc_var("float32")
+                        x = a[i]
+                        old = x
+                        if x > 0:
+                            x = x - 100.0
+                            x = x + 7.0
+                        else:
+                            x = x - 3.0
+                        b[i] = old * 2.0 + x
+                    elif case == "first_write":
+                        tmp = T.alloc_local((1,), "float32")
+                        if a[i] > 0:
+                            tmp[0] = a[i] + 7.0
+                        else:
+                            tmp[0] = a[i] - 3.0
+                        b[i] = tmp[0]
+                    else:
+                        for _ in T.serial(2):
+                            x = T.alloc_var("float32", init=0.0 if case == "reset" else None)
+                            x = x + a[i]
+                            b[i] = x
+            T.copy(b, Out)
+
+    return main
+
+
+def fp8_tail_kernel(dtype, use_select=False):
+    @T.prim_func
+    def main(A: T.Tensor((128,), dtype), Out: T.Tensor((64,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), dtype)
+            b = T.alloc_shared((64,), dtype)
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                slot = T.alloc_local((1,), dtype)
+                if use_select:
+                    for i in T.Parallel(64):
+                        slot[0] = a[i]
+                        slot[0] = T.Select(i < 36, a[i + 64], slot[0])
+                else:
+                    for i in T.Parallel(100):
+                        slot[0] = a[i]
+                for i in T.Parallel(64):
+                    b[i] = slot[0]
+            T.copy(b, Out)
+
+    return main
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+@pytest.mark.parametrize("use_select", [False, True])
+def test_fp8_tail_selects_bytes(dtype, use_select):
+    stages, _ = lower_capture(fp8_tail_kernel(dtype, use_select))
+    tx = tvm.tirx
+    defs = {b.var: b.value for b in nodes(stages["vectorize"], tx.Bind)}
+    store = [s for s in nodes(stages["vectorize"], tx.BufferStore) if s.buffer.dtype == dtype + "x64"][-1]
+    cast = defs[store.value]
+    assert cast.op.name == "tl.vmi.vinterpret_cast"
+    merge = defs[cast.args[0]]
+    assert merge.op.name == "tl.vmi.vsel" and merge.dtype == "uint8x64"
+    assert defs[merge.args[2]].args[0].buffer.same_as(store.buffer)
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+def test_full_chunk_overwrite_needs_no_merge(kind):
+    # PTODSL still needs PTOAS #1862 to export the last iteration in this case.
+    stages, _ = lower_capture(cross_kernel(kind, 128))
+    tx = tvm.tirx
+    loops = nodes(stages["vectorize"], tx.For)
+    assert len(loops) == 2 and int(loops[0].extent) == 2
+    store = next(s for s in nodes(loops[0], tx.BufferStore) if s.buffer.dtype == "float32x64")
+    assert next(b.value for b in nodes(loops[0], tx.Bind) if b.var.same_as(store.value)).op.name == "tl.vmi.vload"
+    assert any(load.buffer.same_as(store.buffer) for load in nodes(loops[1], tx.BufferLoad))
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+@pytest.mark.parametrize("force_inline", [False, True])
+def test_only_explicitly_saved_local_is_bound(kind, force_inline):
+    # Both kernels save old, overwrite the slot, then use old and the current
+    # slot in different operands. Only the source-level save needs a Bind.
+    kernel = lifecycle_kernel("snapshot") if kind == "var" else private_kernel()
+    stages, _ = lower_capture(kernel, pass_configs={"tl.force_let_inline": force_inline})
+    tx = tvm.tirx
+    (loop,) = nodes(stages["vectorize"], tx.For)
+    seq = list(loop.body.seq)
+    saves = [
+        (i, s) for i, s in enumerate(seq) if isinstance(s, tx.Bind) and isinstance(s.value, tx.BufferLoad) and s.value.dtype.lanes == 64
+    ]
+    assert len(saves) == 1
+    position, saved = saves[0]
+    slot = saved.value.buffer
+    writes = [i for i, s in enumerate(seq) if isinstance(s, tx.BufferStore) and s.buffer.same_as(slot)]
+    assert len(writes) >= 2 and writes[0] < position < writes[1]
+    defs = {b.var: b.value for b in nodes(loop, tx.Bind)}
+    multiply = next(c for c in nodes(loop, tx.Call) if c.op.name == "tl.vmi.vmul")
+    assert multiply.args[0].same_as(saved.var)
+    store = next(c for c in nodes(loop, tx.Call) if c.op.name == "tl.vmi.vstore")
+    current = defs[store.args[0]].args[1]
+    assert isinstance(current, tx.BufferLoad) and current.buffer.same_as(slot)
+
+
+@pytest.mark.parametrize("case", ["snapshot", "first_write", "serial", "reset"])
+def test_local_lifetime(case, capfd):
+    stages, _ = lower_capture(lifecycle_kernel(case))
+    assert "Buffer read before initialization" not in capfd.readouterr().err
+    tx = tvm.tirx
+    mod = stages["vectorize"]
+    slots = [a.buffer for a in nodes(mod, tx.AllocBuffer) if "tl.vmi.alloc_kind" in a.annotations]
+    assert len(slots) == 1
+    writes = [s for s in nodes(mod, tx.BufferStore) if s.buffer.same_as(slots[0])]
+    assert len(writes) == {"snapshot": 5, "first_write": 2, "serial": 2, "reset": 3}[case]
+
+
+def test_uninitialized_local_array_still_warns(capfd):
+    @T.prim_func
+    def main(Out: T.Tensor((64,), "float32")):
+        with T.Kernel(1):
+            b = T.alloc_shared((64,), "float32")
+            with T.SimdVF(lanes=64):
+                tmp = T.alloc_local((1,), "float32")
+                for i in T.Parallel(64):
+                    tmp[0] = tmp[0] + 1.0
+                    b[i] = tmp[0]
+            T.copy(b, Out)
+
+    _lower(main)
+    assert "`tmp` is read before anything writes it" in capfd.readouterr().err
+
+
+def test_owner_survives_early_unroll():
+    @T.prim_func
+    def main(A: T.Tensor((64,), "float32"), B: T.Tensor((64,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), "float32")
+            b = T.alloc_shared((64,), "float32")
+            T.copy(A, a)
+            for u in T.unroll(2, explicit=True):
+                with T.SimdVF(lanes=64):
+                    for i in T.Parallel(64):
+                        tmp = T.alloc_local((1,), "float32")
+                        tmp[0] = a[i] + T.Cast("float32", u)
+                        b[i] = tmp[0]
+            T.copy(b, B)
+
+    stages, _ = lower_capture(main)
+    slots = [a.buffer for a in nodes(stages["vectorize"], tvm.tirx.AllocBuffer) if "tl.vmi.alloc_kind" in a.annotations]
+    assert len(slots) == 2
+    assert not slots[0].data.same_as(slots[1].data)
+
+
+@pytest.mark.parametrize("position", ["before", "inside", "between", "after", "read_only"])
+def test_external_ordinary_array_is_read_only_throughout_vf(position):
+    @T.prim_func
+    def main(Out: T.Tensor((128,), "float32")):
+        with T.Kernel(1):
+            b = T.alloc_shared((128,), "float32")
+            tmp = T.alloc_local((1,), "float32")
+            tmp[0] = 2.0
+            with T.SimdVF(lanes=64):
+                if position == "before":
+                    tmp[0] = 7.0
+                for i in T.Parallel(64):
+                    if position == "inside":
+                        tmp[0] = 7.0
+                    b[i] = tmp[0]
+                if position == "between":
+                    tmp[0] = 7.0
+                for i in T.Parallel(64):
+                    b[i + 64] = tmp[0]
+                if position == "after":
+                    tmp[0] = 7.0
+            T.copy(b, Out)
+
+    if position == "read_only":
+        _lower(main)
+    else:
+        _assert_verify_rejects(main, "external ordinary storage write")
+
+
+def test_external_default_var_is_initialized(capfd):
+    @T.prim_func
+    def main(Out: T.Tensor((64,), "int32")):
+        with T.Kernel(1):
+            b = T.alloc_shared((64,), "int32")
+            x = T.alloc_var("int32")
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(64):
+                    b[i] = x
+            T.copy(b, Out)
+
+    source = _lower(main).kernel_source
+    assert "Buffer read before initialization" not in capfd.readouterr().err
+    assert "x = pto.const(0, dtype=pto.si32)" in source
+
+
+@pytest.mark.parametrize("case", ["bad_store", "dynamic_store", "dynamic_load", "bind", "init", "zero"])
+def test_region_scalar_slot_checks(case):
+    size = 2 if case in ("bind", "init") else 1
+
+    @T.prim_func
+    def main(Out: T.Tensor((64,), "float32"), flag: T.int32):
+        with T.Kernel(1):
+            b = T.alloc_shared((64,), "float32")
+            if size == 2:
+                # Initialize outside the VF so only the read can fail.
+                tmp = T.alloc_local((2,), "float32")
+                tmp[1] = 2.0
+            with T.SimdVF(lanes=64):
+                if size == 1:
+                    tmp = T.alloc_local((1,), "float32")
+                    tmp[0] = 2.0
+                if case == "bad_store":
+                    tmp[1] = 7.0
+                elif case == "dynamic_store":
+                    tmp[flag] = 7.0
+                elif case == "zero":
+                    tmp[flag - flag] = 7.0
+                if case == "init":
+                    x = T.alloc_var("float32", init=tmp[1])
+                    for i in T.Parallel(64):
+                        x = x + 1.0
+                        b[i] = x
+                else:
+                    value = tmp[flag] if case == "dynamic_load" else tmp[size - 1]
+                    for i in T.Parallel(64):
+                        b[i] = value
+            T.copy(b, Out)
+
+    if case == "zero":
+        _lower(main)
+    else:
+        reason = "requires shape" if size == 2 else "slot must be constant zero"
+        _assert_verify_rejects(main, reason)
+
+
+@pytest.mark.parametrize("case", ["direct", "bind", "array", "comparison", "tanh", "load", "int_select"])
+def test_inter_unit_float_initializers(case):
+    @T.prim_func
+    def main(A: T.Tensor((64,), "float32"), Out: T.Tensor((64,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), "float32")
+            b = T.alloc_shared((64,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                if case == "array":
+                    tmp = T.alloc_local((1,), "float32")
+                    tmp[0] = a[0] + 1.0
+                    for i in T.Parallel(64):
+                        b[i] = tmp[0]
+                else:
+                    if case == "bind":
+                        saved = a[0] + 1.0
+                        x = T.alloc_var("float32", init=saved)
+                    elif case == "direct":
+                        x = T.alloc_var("float32", init=a[0] + 1.0)
+                    elif case == "comparison":
+                        x = T.alloc_var("float32", init=T.Select(a[0] > 0, a[0], 1.0))
+                    elif case == "tanh":
+                        x = T.alloc_var("float32", init=T.tanh(a[0]))
+                    elif case == "int_select":
+                        x = T.alloc_var("float32", init=T.Select(T.Cast("int32", a[0]) > 0, a[0], 1.0))
+                    else:
+                        x = T.alloc_var("float32", init=a[0])
+                    for i in T.Parallel(36):
+                        x = a[i]
+                    for i in T.Parallel(64):
+                        b[i] = x
+            T.copy(b, Out)
+
+    if case in ("load", "int_select"):
+        _lower(main)
+    else:
+        _assert_verify_rejects(main, "runtime lane-uniform float computation")
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+@pytest.mark.parametrize("consumer", ["store", "bind", "select"])
+def test_fp8_scalar_broadcast_rejected_at_consumer(dtype, consumer):
+    @T.prim_func
+    def main(A: T.Tensor((64,), dtype), Out: T.Tensor((64,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), dtype)
+            b = T.alloc_shared((64,), dtype)
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                x = T.alloc_var(dtype)
+                for i in T.Parallel(64):
+                    if consumer == "store":
+                        b[i] = x
+                    elif consumer == "bind":
+                        saved = x
+                        b[i] = saved
+                    else:
+                        b[i] = T.Select(i < 32, a[i], x)
+            T.copy(b, Out)
+
+    _assert_verify_rejects(main, "unsupported scalar-to-vector broadcast dtype")
+
+
+@pytest.mark.parametrize(
+    "case,diagnostic",
+    [
+        ("other_vf", "outside its SIMD_VF"),
+        ("bind", "lane-private value outside T.Parallel"),
+        ("condition", "lane-private value outside T.Parallel"),
+        ("pointer", "private address escape"),
+        ("view", "incompatible ordinary access view"),
+    ],
+)
+def test_private_use_boundaries(case, diagnostic):
+    # Insert uses at the Verify boundary so frontend simplification cannot
+    # remove an illegal load, dead Bind or escaping pointer.
+    tx = tvm.tirx
+    stages, _ = lower_capture(cross_kernel("array", 100))
+    func = stages["verify_input"]["main"]
+
+    def post(vf):
+        if vf.name_hint != "SIMD_VF":
+            return None
+        slot = next(b for b in vf.alloc_buffers if b.scope() == "local")
+        read = tx.BufferLoad(slot, [0])
+        if case == "other_vf":
+            return tx.SeqStmt([vf, tx.SBlock([], [], [], "SIMD_VF", tx.Evaluate(read))])
+        if case == "bind":
+            use = tx.Bind(tx.Var("alias", "float32"), read)
+        elif case == "condition":
+            use = tx.IfThenElse(read > 0, tx.Evaluate(1), None)
+        elif case == "pointer":
+            use = tx.Evaluate(tx.address_of(read))
+        else:
+            view = tx.decl_buffer((1,), "float32", scope="local", data=slot.data, elem_offset=1)
+            use = tx.BufferStore(view, tx.const(1.0, "float32"), [0])
+        return tx.SBlock([], [], [], "SIMD_VF", tx.SeqStmt([vf.body, use]), alloc_buffers=vf.alloc_buffers, annotations=vf.annotations)
+
+    body = tx.stmt_functor.ir_transform(func.body, None, post, ["tirx.SBlock"])
+    with pytest.raises(Exception, match=diagnostic):
+        ascend.VerifyParallelToPTO()(tvm.IRModule({"main": func.with_body(body)}))
