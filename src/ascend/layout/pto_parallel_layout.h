@@ -51,13 +51,16 @@ struct ReducerLayoutValues;
  *
  * The original loop extents, buffer shapes and access indices are not
  * modified; only the Fragment input extent of the vectorized dimension is
- * padded when the logical extent is not a multiple of L.
+ * padded when the logical extent is not a multiple of L. For fused 2D
+ * units, padding covers whole rows after the logical iteration space.
  */
-Fragment InferPtoParallelLayout(
-    const tirx::For &root, const Range &lane_bounds,
-    const std::vector<tirx::Buffer> &active_allocations,
-    const ffi::Map<tirx::Var, int> &buffer_versions, arith::Analyzer *analyzer,
-    const ParallelStorageQuery &storage, const ReducerLayoutValues &values);
+Fragment
+InferPtoParallelLayout(const tirx::For &root, const Range &lane_bounds,
+                       const std::vector<tirx::Buffer> &active_allocations,
+                       const ffi::Map<tirx::Var, int> &buffer_versions,
+                       arith::Analyzer *analyzer,
+                       const ParallelStorageQuery &storage,
+                       const ReducerLayoutValues &values);
 
 } // namespace pto
 } // namespace tl

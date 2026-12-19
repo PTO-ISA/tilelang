@@ -23,6 +23,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -48,13 +49,39 @@ bool CanGroupPtoReducer(DataType dtype, int64_t lanes, int64_t width,
   if (dtype != DataType::Float(32) || width <= 1 || lanes % width != 0)
     return false;
   int64_t batch = lanes / width;
+  if (width == 4 && outputs == 16)
+    return true; // Two masked eight-group collectives.
   return (batch == 2 || batch == 4 || batch == 8) && outputs % batch == 0;
+}
+
+bool IsPtoReducerProjection(const Buffer &buffer, const PrimExpr &output,
+                            const PtoInverseMapping &mapping,
+                            arith::Analyzer *analyzer) {
+  if (buffer->shape.size() != 1)
+    return false;
+  if (mapping.is_2d)
+    return analyzer->CanProveEqual(buffer->shape[0],
+                                   Integer(mapping.outer_extent)) &&
+           analyzer->CanProveEqual(output, mapping.outer_var);
+  // After row-major fusion each output occupies consecutive lanes.
+  const auto *outputs = as_const_int(buffer->shape[0]);
+  if (!outputs || *outputs < 1 || mapping.logical_extent % *outputs != 0)
+    return false;
+  int64_t width = mapping.logical_extent / *outputs;
+  if (!CanGroupPtoReducer(buffer->dtype, mapping.lanes, width, *outputs))
+    return false;
+  auto proof = analyzer->Clone();
+  mapping.BindDomain(proof.get());
+  return proof->CanProveEqual(mapping.MapCoordinates(output),
+                              floordiv(mapping.index_expr, Integer(width)));
 }
 
 PartialFragment ProjectPtoReducer(const Buffer &buffer,
                                   const PtoInverseMapping &mapping) {
   int64_t combine = mapping.fused ? mapping.inner_extent
                                   : (mapping.select_inner ? mapping.lanes : 1);
+  if (!mapping.is_2d)
+    combine = mapping.logical_extent / *as_const_int(buffer->shape[0]);
   int64_t batch = mapping.lanes / combine;
   auto output = InputPlaceholder(0);
   return PartialFragment(
@@ -214,7 +241,8 @@ int64_t LocalFillWidth(const Call &call, const ParallelStorageQuery &storage,
          analyzer->CanProveEqual(region->region[0]->extent, dst->shape[0]) &&
          call->args[1].dtype().is_scalar())
       << "local Fill requires a full region and scalar value";
-  int64_t width = accumulator ? states.lanes : 1;
+  int64_t width =
+      accumulator || states.shuffle_locals.count(dst->data) ? states.lanes : 1;
   if (source.IsVmi()) {
     ICHECK(source.logical_lanes == 1 && call->args[1].dtype() == dst->dtype)
         << "local Fill requires a one-lane result of the destination dtype";
@@ -223,7 +251,33 @@ int64_t LocalFillWidth(const Call &call, const ParallelStorageQuery &storage,
   return width;
 }
 
+Array<Var> CollectPtoShuffleLocals(const SBlockNode *vf,
+                                   const PtoRegionScan &scan,
+                                   const ParallelStorageQuery &storage) {
+  Array<Var> locals;
+  if (!scan.has_shuffle)
+    return locals;
+
+  // Captured scalars and per-Parallel private slots retain their own ABI.
+  std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> candidates;
+  for (const Buffer &b : vf->alloc_buffers) {
+    if ((b.scope() == "local" || b.scope() == "local.var") &&
+        IsSupportedElementDType(b->dtype) && !storage.IsPrivate(b->data) &&
+        storage.Classify(b) == StorageClass::kExternal)
+      candidates.insert(b->data);
+  }
+  for (const For &unit : scan.units) {
+    PostOrderVisit(unit->body, [&](const ObjectRef &node) {
+      if (const auto *store = node.as<BufferStoreNode>();
+          store && candidates.erase(store->buffer->data))
+        locals.push_back(store->buffer->data);
+    });
+  }
+  return locals;
+}
+
 PtoReducerStates CollectReducerStates(const SBlock &vf,
+                                      const PtoRegionScan &scan,
                                       const ParallelStorageQuery &storage,
                                       const Map<Var, int> &versions) {
   PtoReducerStates states;
@@ -287,6 +341,11 @@ PtoReducerStates CollectReducerStates(const SBlock &vf,
       }
     }
   });
+  for (const Var &data : CollectPtoShuffleLocals(vf.get(), scan, storage)) {
+    if (states.storage_values.emplace(data, ValueInfo::Vmi(states.lanes))
+            .second)
+      states.shuffle_locals.insert(data);
+  }
   return states;
 }
 
@@ -307,11 +366,9 @@ Optional<PrimExpr> AnalyzeReducerAccess(const PtoReducerStates &states,
   ICHECK(buffer.same_as(found.value()) ||
          ffi::StructuralEqual()(buffer, found.value()))
       << "PTO reducer access does not match its allocation";
-  ICHECK(
-      mapping.is_2d && indices.size() == 1 &&
-      analyzer->CanProveEqual(buffer->shape[0], Integer(mapping.outer_extent)));
+  ICHECK_EQ(indices.size(), 1);
   auto output = ResolveIndexAliases(indices[0], bind_env);
-  ICHECK(output && analyzer->CanProveEqual(output.value(), mapping.outer_var))
+  ICHECK(output && IsPtoReducerProjection(buffer, *output, mapping, analyzer))
       << "PTO multi-output reducer update must project onto the output "
          "coordinate";
   auto partial = states.contribution_layouts.at(buffer->data);
@@ -888,6 +945,10 @@ void PtoInverseMapping::BindDomain(arith::Analyzer *analyzer) const {
   }
 }
 
+int64_t CheckedPtoFusedRows(int64_t extent, int64_t columns, int64_t lanes) {
+  return CheckedPtoPadding(extent, std::lcm(columns, lanes)).second / columns;
+}
+
 PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
   auto anno = loop->annotations.Get(attr::kPtoParallelLoopLayout);
   if (!anno.has_value()) {
@@ -978,10 +1039,9 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
   }
   // Shape contract: the fragment input space is padded on the
   // vectorized dimension. 1D: the single input extent must be the padded
-  // extent P = ceil(E / L) * L. 2D: the kept dimension keeps its original
-  // loop extent and the selected dimension is padded to P — but which
-  // dimension is selected is only known jointly with the canonical mapping
-  // after the inversion, so the 2D shape check runs post-inversion. Here
+  // extent P = ceil(E / L) * L. 2D: padding applies to the selected axis or
+  // to the row count of a fused layout. The 2D shape check runs after
+  // identifying the canonical mapping from the inverse. Here
   // the 1D case is checked directly; an unpadded [E] (E % L != 0), an
   // over-padded extent, and (for divisible E) any extent != E are layout
   // diagnostics.
@@ -1199,22 +1259,29 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
   mapping.outer_extent = M;
   mapping.inner_extent = N;
   if (!inner_ok && !outer_ok && M > 0 && N > 0 &&
-      M <= std::numeric_limits<int32_t>::max() / N && (M * N) % lanes == 0 &&
-      *as_const_int(input_shape[0]) == M &&
+      M <= std::numeric_limits<int32_t>::max() / N &&
       *as_const_int(input_shape[1]) == N) {
-    arith::Analyzer proof;
-    bind_probe(&proof, M * N / lanes);
-    PrimExpr row = floordiv(t, IntImm(t.dtype(), N));
-    PrimExpr col = floormod(t, IntImm(t.dtype(), N));
-    if (proof.CanProveEqual(logical[0], row) &&
-        proof.CanProveEqual(logical[1], col)) {
-      mapping.fused = true;
-      mapping.logical_extent = mapping.padded_extent = M * N;
-      mapping.chunk_count = M * N / lanes;
-      mapping.index_expr = t;
-      mapping.coordinates.Set(mapping.outer_var, proof.Simplify(row));
-      mapping.coordinates.Set(mapping.inner_var, proof.Simplify(col));
-      return mapping;
+    const auto [pad, padded] = CheckedPtoPadding(M * N, lanes);
+    const int64_t fragment_rows = CheckedPtoFusedRows(M * N, N, lanes);
+    if (*as_const_int(input_shape[0]) == fragment_rows) {
+      arith::Analyzer proof;
+      bind_probe(&proof, fragment_rows * N / lanes);
+      PrimExpr row = floordiv(t, IntImm(t.dtype(), N));
+      PrimExpr col = floormod(t, IntImm(t.dtype(), N));
+      if (proof.CanProveEqual(logical[0], row) &&
+          proof.CanProveEqual(logical[1], col)) {
+        mapping.fused = true;
+        mapping.logical_extent = M * N;
+        mapping.padded_extent = padded;
+        mapping.chunk_count = padded / lanes;
+        mapping.tail_lanes = pad == 0 ? 0 : lanes - pad;
+        mapping.index_expr = t;
+        arith::Analyzer active;
+        mapping.BindDomain(&active);
+        mapping.coordinates.Set(mapping.outer_var, active.Simplify(row));
+        mapping.coordinates.Set(mapping.inner_var, active.Simplify(col));
+        return mapping;
+      }
     }
   }
   if (!inner_ok && !outer_ok) {
@@ -2737,6 +2804,85 @@ bool IsSupportedFloat8(DataType dtype) {
   return dtype.is_float8_e4m3fn() || dtype.is_float8_e5m2();
 }
 
+bool IsPtoShuffle(const Call &call) {
+  return call->op.same_as(tl::shfl_sync()) ||
+         call->op.same_as(tl::shfl_xor_sync()) ||
+         call->op.same_as(tl::shfl_down_sync()) ||
+         call->op.same_as(tl::shfl_up_sync());
+}
+
+bool ContainsPtoShuffle(const ObjectRef &root) {
+  bool found = false;
+  PostOrderVisit(root, [&](const ObjectRef &node) {
+    if (auto call = node.as<Call>())
+      found |= IsPtoShuffle(*call);
+  });
+  return found;
+}
+
+PtoShufflePlan PlanPtoShuffle(const Call &call,
+                              const PtoInverseMapping &mapping,
+                              const Map<Var, PrimExpr> &bind_env,
+                              arith::Analyzer *scope) {
+  const std::string name = Downcast<Op>(call->op)->name;
+  if (call->args.size() != 4 || !IsSupportedElementDType(call->dtype) ||
+      call->args[1].dtype() != call->dtype)
+    throw PtoAnalysisError(name + " requires matching scalar value and result "
+                                  "of a supported 8-, 16- or 32-bit dtype");
+  if (mapping.SerialExtent() > 1 &&
+      (!mapping.select_inner || mapping.inner_extent % mapping.lanes != 0))
+    throw PtoAnalysisError(name + " requires row-major Parallel lanes");
+
+  // Use the integer controls in signed VMI index arithmetic.
+  auto control = [&](const PrimExpr &value, const char *role) -> PrimExpr {
+    DataType dtype = value.dtype();
+    if (dtype.is_bool() || !(dtype.is_int() || dtype.is_uint()) ||
+        !IsSupportedElementDType(dtype))
+      throw PtoAnalysisError(name + " " + role +
+                             " must be a scalar 8-, 16- or 32-bit integer");
+    if (const auto *imm = value.as<IntImmNode>())
+      return Integer(static_cast<int32_t>(imm->value));
+    return cast(DataType::Int(32), value);
+  };
+  PrimExpr offset = control(
+      call->args[2], call->op.same_as(tl::shfl_sync()) ? "srcLane" : "delta");
+  PrimExpr width_arg = call->args[3];
+  if (const auto *w = as_const_int(width_arg);
+      w && (*w < 1 || *w > 32 || (*w & (*w - 1)) != 0))
+    throw PtoAnalysisError(name + " width must be one of {1, 2, 4, 8, 16, 32}");
+  PrimExpr width = control(width_arg, "width");
+  const auto *w = as_const_int(width);
+
+  // Only use proven ranges to elide normalization. An arbitrary runtime
+  // index is legal and must keep its original SSA snapshot.
+  bool lane_only = w && !mapping.tail_lanes;
+  const auto *constant_offset = as_const_int(offset);
+  bool within_width =
+      w && constant_offset && *constant_offset >= 0 && *constant_offset < *w;
+  if (lane_only) {
+    auto resolved = ResolveIndexAliases(offset, bind_env);
+    if (!resolved)
+      return {width, offset, false, within_width};
+    PrimExpr mapped = mapping.MapCoordinates(*resolved);
+    PostOrderVisit(mapped, [&](const ObjectRef &node) {
+      if (auto var = node.as<Var>())
+        lane_only &=
+            var->same_as(mapping.lane_var) ||
+            (mapping.chunk_count == 1 && var->same_as(mapping.chunk_var));
+      if (auto nested = node.as<Call>())
+        lane_only &= GetPtoBitOp(*nested) != PtoBitOp::kNone;
+      lane_only &= !node.as<BufferLoadNode>();
+    });
+    if (lane_only) {
+      auto proof = scope->Clone();
+      mapping.BindDomain(proof.get());
+      offset = proof->Simplify(mapped);
+      within_width = proof->CanProve(offset >= 0 && offset < width);
+    }
+  }
+  return {width, offset, lane_only, within_width};
+}
+
 PtoBitOp GetPtoBitOp(const Call &call) {
   if (!call->dtype.is_bool() && call->op.same_as(builtin::bitwise_and())) {
     return PtoBitOp::kAnd;
@@ -2908,6 +3054,12 @@ public:
       if (const char *mask_op = GetPtoMaskLogicOp(call)) {
         CheckPtoMaskCall(call, mask_op);
         ExprVisitor::VisitExpr_(op);
+        return;
+      }
+      if (IsPtoShuffle(call)) {
+        for (size_t i = 1; i < op->args.size(); ++i) {
+          VisitExpr(op->args[i]);
+        }
         return;
       }
       if (CheckPtoValueCall(call)) {
@@ -3215,6 +3367,7 @@ PtoRegionScan ScanPtoRegion(const Stmt &region) {
       --forbidden_depth_;
     }
     void VisitExpr_(const CallNode *op) final {
+      scan_->has_shuffle |= IsPtoShuffle(GetRef<Call>(op));
       bool reduce = IsPtoDirectReduce(GetRef<Call>(op));
       bool fill = IsPtoFill(GetRef<Call>(op));
       if (reduce || fill) {
@@ -3470,13 +3623,14 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
     PtoBitOp bit_op = GetPtoBitOp(ref);
     const char *mask_op = GetPtoMaskLogicOp(ref);
     const bool fdiv = call->op.same_as(tl::ascend_fdiv());
-    if (bit_op != PtoBitOp::kNone || mask_op || fdiv) {
+    const bool shuffle = IsPtoShuffle(ref);
+    if (bit_op != PtoBitOp::kNone || mask_op || fdiv || shuffle) {
       try {
         if (fdiv) {
           GetPtoFDivPrecision(ref);
         } else if (mask_op) {
           CheckPtoMaskCall(ref, mask_op);
-        } else {
+        } else if (!shuffle) {
           CheckPtoBitOp(ref, bit_op);
         }
       } catch (const PtoAnalysisError &err) {
@@ -3485,11 +3639,12 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
         }
         return LaneUse::kUnknown;
       }
-      // Explicit precision requires a masked VMI division even for two
-      // uniform inputs. Its consumers must see a vector value as well.
-      LaneUse use = fdiv ? LaneUse::kVarying : LaneUse::kUniform;
-      for (const PrimExpr &arg : call->args) {
-        LaneUse arg_use = AnalyzeLaneUseImpl(arg, ctx, reason, metadata_mode);
+      // Shuffles and explicit-precision divisions produce full VMI
+      // registers even when all operands are uniform.
+      LaneUse use = (fdiv || shuffle) ? LaneUse::kVarying : LaneUse::kUniform;
+      for (size_t i = shuffle ? 1 : 0; i < call->args.size(); ++i) {
+        LaneUse arg_use =
+            AnalyzeLaneUseImpl(call->args[i], ctx, reason, metadata_mode);
         if (arg_use == LaneUse::kUnknown) {
           return arg_use;
         }
