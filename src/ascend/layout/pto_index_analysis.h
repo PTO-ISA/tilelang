@@ -54,6 +54,10 @@ ffi::Array<PrimExpr> PtoAddressMetadata(const tirx::Buffer &buffer,
 // in the converting Parallel before it can be used as a uniform address.
 bool IsScalarSlot(const tirx::Buffer &buffer);
 
+// Locally admissible pure calls in scalar indices and loop bounds. Callers
+// still check every operand, its lane use and any underlying memory access.
+bool IsSupportedScalarCall(const tirx::CallNode *op);
+
 /*! Check whether an address/index expression only uses supported
  * nodes: coordinate arithmetic over loop/bound vars, constants,
  * casts, read-only local slots and pure intrinsics are allowed. Other loads

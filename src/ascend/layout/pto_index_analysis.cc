@@ -188,6 +188,24 @@ bool IsScalarSlot(const Buffer &buffer) {
          buffer->dtype.is_scalar();
 }
 
+bool IsSupportedScalarCall(const CallNode *op) {
+  if (op->op.same_as(builtin::if_then_else())) {
+    // Leave both arms in the original lazy expression, including a division
+    // guarded by a scalar parameter. Layout still proves the access pattern.
+    return op->args.size() == 3 && op->args[0].dtype() == DataType::Bool() &&
+           op->dtype.is_scalar() &&
+           (op->dtype.is_int() || op->dtype.is_uint()) &&
+           op->args[1].dtype() == op->dtype && op->args[2].dtype() == op->dtype;
+  }
+  return op->op.same_as(builtin::reinterpret()) ||
+         op->op.same_as(builtin::bitwise_and()) ||
+         op->op.same_as(builtin::bitwise_or()) ||
+         op->op.same_as(builtin::bitwise_xor()) ||
+         op->op.same_as(builtin::bitwise_not()) ||
+         op->op.same_as(builtin::shift_left()) ||
+         op->op.same_as(builtin::shift_right());
+}
+
 bool IsSupportedAddressExpr(const PrimExpr &expr) {
   // Addresses may contain coordinate arithmetic, constants, casts
   // and pure intrinsics — anything whose per-chunk evaluation is
@@ -209,13 +227,7 @@ bool IsSupportedAddressExpr(const PrimExpr &expr) {
       // call_extern/call_pure_extern/call_llvm_intrin etc. are rejected:
       // their effect is opaque to this pass.
       if (name == "tir.tvm_access_ptr" || name == "tl.access_ptr" ||
-          name == "tir.address_of" || op->op.same_as(builtin::reinterpret()) ||
-          op->op.same_as(builtin::bitwise_and()) ||
-          op->op.same_as(builtin::bitwise_or()) ||
-          op->op.same_as(builtin::bitwise_xor()) ||
-          op->op.same_as(builtin::bitwise_not()) ||
-          op->op.same_as(builtin::shift_left()) ||
-          op->op.same_as(builtin::shift_right())) {
+          name == "tir.address_of" || IsSupportedScalarCall(op)) {
         ExprVisitor::VisitExpr_(op);
         return;
       }

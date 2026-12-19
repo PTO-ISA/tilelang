@@ -12,6 +12,8 @@ from testing.ascend.language.pto.test_pto_one_lane_region import (
     wrapped_units,
 )
 
+from testing.ascend.language.pto.test_pto_simdvf_scalar_consumers import lazy_offset_kernel
+
 pytestmark = pytest.mark.pto
 
 
@@ -79,4 +81,17 @@ def test_lazy_load_and_division():
         out = expected.npu()
         kernel(x.npu(), out, k, 1.0)
         expected[:100] = k + torch.arange(100) // k if k else 0
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["inline", "bind", "div"])
+def test_lazy_address_on_device(mode):
+    kernel = tilelang.compile(lazy_offset_kernel(mode), target="pto")
+    x = torch.arange(256, dtype=torch.int32)
+    for k in (0, 1, 3, -1):
+        offset = (64 // k if mode == "div" else 1) if k > 0 else 0
+        expected = torch.full_like(x, -88)
+        out = expected.npu()
+        kernel(x.npu(), out, k)
+        expected[:64] = x[offset : offset + 64]
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)

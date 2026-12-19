@@ -358,3 +358,138 @@ def test_point_cast_bound_inside_parallel(rounding, mode):
     assert cast.op.name == "tl.vmi.vcvt" and str(cast.dtype) == "int32"
     assert cast.annotations["rounding"].value == mode
     assert defs[cast.args[0]].op.name == "tl.vmi.vmul"
+
+
+def _opaque_index(k):
+    return tvm.tirx.call_extern("int32", "opaque_test", k)
+
+
+@pytest.mark.parametrize("site", ["load", "store", "extent", "bind", "lazy"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_mask_cannot_guard_scalar_effects(site, nested):
+    @T.prim_func
+    def main(X: T.Tensor((128,), "float32"), Y: T.Tensor((128,), "float32"), a: T.float32, k: T.int32):
+        with T.Kernel(1):
+            x = T.alloc_shared((128,), T.float32)
+            y = T.alloc_shared((128,), T.float32)
+            T.copy(X, x)
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(64):
+                    y[i] = x[i]
+                if a > 0.0:  # noqa: SIM102 - test scalar control inside a mask
+                    if (k > 0) if nested else True:
+                        if site == "load":
+                            y[0] = x[_opaque_index(k)]
+                        elif site == "store":
+                            y[_opaque_index(k)] = a
+                        elif site == "extent":
+                            for j in T.serial(_opaque_index(k)):
+                                y[j] = a
+                        elif site == "bind":
+                            idx = T.bind(_opaque_index(k))
+                            y[idx] = a
+                        else:
+                            y[T.if_then_else(k > 0, _opaque_index(k), 0)] = a
+            T.copy(y, Y)
+
+    position = {"extent": "serial loop extent", "bind": "region expression"}.get(site, "buffer address")
+    with pytest.raises(tvm.error.InternalError, match=f"VerifyParallelToPTO.*{position}.*call_extern"):
+        _lower_capture(main)
+
+
+def _annotated_integer(kind, k):
+    if kind == "bool":
+        return T.cast(k > 0, T.int32, round="rp")
+    if kind == "identity":
+        return T.cast(k, T.int32, round="rp")
+    if kind == "sat":
+        return T.Cast("uint8", k, annotations={"sat": True})
+    return T.cast(k, T.uint8, round="rp")
+
+
+@pytest.mark.parametrize("site", ["value", "offset", "point", "extent", "inner_extent"])
+@pytest.mark.parametrize(
+    "kind,reason",
+    [
+        ("integer", "integer conversions do not accept a rounding mode"),
+        ("identity", "identity cast does not accept a rounding mode"),
+        ("bool", "bool-to-numeric Cast.*does not accept conversion options"),
+        ("sat", "integer narrowing accepts only sat=False"),
+    ],
+)
+def test_scalar_cast_options_are_checked_at_every_use(site, kind, reason):
+    @T.prim_func
+    def main(X: T.Tensor((256,), "int32"), Y: T.Tensor((256,), "int32"), k: T.int32):
+        with T.Kernel(1):
+            x = T.alloc_shared((256,), T.int32)
+            y = T.alloc_shared((256,), T.int32)
+            T.copy(X, x)
+            with T.SimdVF(lanes=64):
+                if site == "extent":
+                    for _r in T.serial(T.cast(_annotated_integer(kind, k), T.int32)):
+                        for i in T.Parallel(64):
+                            y[i] = x[i]
+                else:
+                    for i in T.Parallel(64):
+                        if site == "offset":
+                            y[i] = x[i + T.cast(_annotated_integer(kind, k), T.int32)]
+                        elif site == "value":
+                            y[i] = T.cast(_annotated_integer(kind, k), T.int32)
+                        elif site == "inner_extent":
+                            for _j in T.serial(T.cast(_annotated_integer(kind, k), T.int32)):
+                                y[i] = x[i]
+                        else:
+                            y[i] = x[i]
+                    if site == "point":
+                        y[_annotated_integer(kind, k)] = k
+            T.copy(y, Y)
+
+    with pytest.raises(tvm.error.InternalError, match=f"VerifyParallelToPTO.*{reason}"):
+        _lower_capture(main)
+
+
+def lazy_offset_kernel(mode):
+    @T.prim_func
+    def main(X: T.Tensor((256,), "int32"), Y: T.Tensor((256,), "int32"), k: T.int32):
+        with T.Kernel(1):
+            x = T.alloc_shared((256,), T.int32)
+            y = T.alloc_shared((256,), T.int32)
+            T.copy(X, x)
+            T.copy(Y, y)
+            with T.SimdVF(lanes=64):
+                if mode == "bind":
+                    offset = T.bind(T.if_then_else(k > 0, 1, 0))
+                    for i in T.Parallel(64):
+                        y[i] = x[i + offset]
+                else:
+                    for i in T.Parallel(64):
+                        if mode == "div":
+                            y[i] = x[i + T.if_then_else(k > 0, 64 // k, 0)]
+                        elif mode == "varying":
+                            y[i] = x[i + T.if_then_else(i > k, 1, 0)]
+                        elif mode == "load":
+                            y[i] = x[i + T.if_then_else(k > 0, x[k - 1], 0)]
+                        else:
+                            y[i] = x[i + T.if_then_else(k > 0, 1, 0)]
+            T.copy(y, Y)
+
+    return main
+
+
+@pytest.mark.parametrize("mode", ["inline", "bind", "div"])
+def test_lazy_scalar_offset_preserves_guard(mode):
+    mod, _ = _lower_capture(lazy_offset_kernel(mode))
+    (load,) = _vmi_calls(mod)["tl.vmi.vload"]
+    index = load.args[0].args[0].indices[0]
+    assert isinstance(index, tvm.tirx.Call) and index.op.name == "tirx.if_then_else"
+    assert index.args[0].dtype == "bool" and int(index.args[2]) == 0
+    if mode == "div":
+        assert isinstance(index.args[1], tvm.tirx.FloorDiv)
+    else:
+        assert int(index.args[1]) == 1
+
+
+@pytest.mark.parametrize("mode,reason", [("varying", "lane-uniform scalar"), ("load", "loaded value")])
+def test_lazy_offset_keeps_address_restrictions(mode, reason):
+    with pytest.raises(tvm.error.InternalError, match=f"VerifyParallelToPTO.*{reason}"):
+        _lower_capture(lazy_offset_kernel(mode))

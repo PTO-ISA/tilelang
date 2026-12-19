@@ -698,6 +698,19 @@ private:
       auto check = [&](const PrimExpr &expr, bool metadata) {
         parent_->RequireScalar(expr, what, classified_);
         PostOrderVisit(expr, [&](const ObjectRef &n) {
+          if (const auto *call = n.as<CallNode>();
+              call && call->op.same_as(builtin::if_then_else())) {
+            // Only the offset may be lazy. Its predicate and both arms
+            // must be scalar, even if the rest of the index uses a lane.
+            auto ctx = MakeLaneUseContext();
+            std::string why;
+            if (pto::AnalyzeLaneUseMeta(GetRef<PrimExpr>(call), &ctx, &why) !=
+                pto::LaneUse::kUniform)
+              parent_->Fail(
+                  "expression",
+                  what + " requires a lane-uniform scalar if_then_else offset" +
+                      (why.empty() ? "" : ": " + why));
+          }
           const auto *v = n.as<VarNode>();
           if (!v)
             return;
@@ -1032,34 +1045,8 @@ private:
             parent_->parent_->Fail("dtype", oss.str());
             return;
           }
-          if (op->dtype.is_bool() && !op->value.dtype().is_bool())
-            parent_->parent_->Fail("dtype",
-                                   "numeric-to-bool Cast requires an explicit "
-                                   "nonzero comparison (x != 0)");
-          if (op->value.dtype().is_bool() && !op->dtype.is_bool()) {
-            if (!op->annotations.empty())
-              parent_->parent_->Fail("dtype",
-                                     "bool-to-numeric Cast selects 1 or 0 and "
-                                     "does not accept conversion options");
-            if (!pto::IsSupportedElementDType(op->dtype) ||
-                pto::IsSupportedFloat8(op->dtype))
-              parent_->parent_->Fail(
-                  "dtype", "unsupported boolean to numeric conversion");
-            VisitExpr(op->value);
-            return;
-          }
-          auto context = pto::GetCastContext(op, use, parent_->mapping_.lanes);
-          std::string why;
-          auto plan = pto_analysis::PlanValueCast(op, context, &why);
-          if (!plan.has_value()) {
-            std::ostringstream oss;
-            oss << "Cast " << op->value.dtype() << " -> " << op->dtype
-                << " has no supported conversion";
-            if (!why.empty()) {
-              oss << ": " << why;
-            }
-            parent_->parent_->Fail("dtype", oss.str());
-          }
+          parent_->parent_->CheckCast(
+              op, pto::GetCastContext(op, use, parent_->mapping_.lanes));
           // Nested value casts each plan independently; annotations are not
           // computation values and are validated by the planner.
           VisitExpr(op->value);
@@ -1442,6 +1429,36 @@ private:
     unit_visitor(body_to_verify);
   }
 
+  // Use the same conversion contract in value expressions and at scalar
+  // use sites. In particular, no scalar instruction can silently drop an
+  // explicit rounding or saturation request.
+  void CheckCast(const CastNode *op, const pto::CastContext &context) {
+    if (op->dtype.is_bool() && !op->value.dtype().is_bool())
+      Fail("dtype", "numeric-to-bool Cast requires an explicit "
+                    "nonzero comparison (x != 0)");
+    if (op->value.dtype().is_bool() && !op->dtype.is_bool()) {
+      if (!op->annotations.empty())
+        Fail("dtype", "bool-to-numeric Cast selects 1 or 0 and "
+                      "does not accept conversion options");
+      if (!pto::IsSupportedElementDType(op->dtype) ||
+          pto::IsSupportedFloat8(op->dtype))
+        Fail("dtype", "unsupported boolean to numeric conversion");
+      return;
+    }
+
+    std::string why;
+    auto plan = pto_analysis::PlanValueCast(op, context, &why);
+    if (!plan.has_value()) {
+      std::ostringstream oss;
+      oss << "Cast " << op->value.dtype() << " -> " << op->dtype
+          << " has no supported conversion";
+      if (!why.empty()) {
+        oss << ": " << why;
+      }
+      Fail("dtype", oss.str());
+    }
+  }
+
   // A one-element register has a scalar TIR dtype, but cannot feed a scalar
   // instruction. Check the complete expression, including aliases and casts.
   void RequireScalar(const PrimExpr &expr, const std::string &what,
@@ -1468,12 +1485,15 @@ private:
         if (const auto *load = cast->value.as<BufferLoadNode>();
             load && load->predicate.defined())
           return; // Preserve the existing predicate diagnostic in codegen.
-        if (cast->dtype.is_bool() && !cast->value.dtype().is_bool())
-          Fail("dtype", "numeric-to-bool Cast requires an explicit nonzero "
-                        "comparison (x != 0)");
         if (!pto::IsPointCast(cast) &&
-            !pto::IsSupportedFloat8(cast->value.dtype()))
+            !pto::IsSupportedFloat8(cast->value.dtype())) {
+          // Plain address arithmetic may include compiler-generated int64
+          // casts outside the compute type matrix. Validate explicit options
+          // and Boolean semantics without restricting these conversions.
+          if (!cast->annotations.empty() || cast->dtype.is_bool())
+            CheckCast(cast, {pto::CastValueKind::kScalar, 1});
           return;
+        }
       } else if (const auto *e = node.as<PrimExprNode>()) {
         PrimExpr value = GetRef<PrimExpr>(e);
         PrimExpr lhs;
@@ -1481,6 +1501,18 @@ private:
             pto::MatchRelational(value, &lhs, nullptr) &&
             pto::IsFloatFamily(lhs.dtype()) && pto::ContainsRuntimeValue(value);
         const auto *call = value.as<CallNode>();
+        // A mask guards the eventual store, never evaluation of its address
+        // or loop bounds. A scalar result type proves nothing about effects.
+        if (call && !pto::IsSupportedScalarCall(call) &&
+            !pto::IsPointArithmetic(value)) {
+          const auto *op = call->op.as<OpNode>();
+          const std::string name = op ? std::string(op->name) : "indirect call";
+          if (name != "tl.infinity" && name != "tir.infinity")
+            Fail(shell ? "loop structure" : "expression",
+                 what +
+                     " requires a supported lane-uniform scalar call, got `" +
+                     name + "`");
+        }
         const bool float_result =
             pto::IsFloatFamily(value.dtype()) &&
             (value.as<MinNode>() || value.as<MaxNode>() ||
