@@ -115,9 +115,17 @@ change of layout does not transpose the saved values.
   reset active lanes on each chunk.
 - A single-slot `T.alloc_local((1,), dtype)` has no default value. Assign
   `tmp[0]` on every lane that will read it. Only index zero is supported.
-- Declare shared state inside the VF. A local allocated outside the VF
-  can only be read by the parallel loops. Read lane-private values inside
-  a parallel loop, including when computing a condition.
+- Declare writable state inside the VF. A local allocated outside the VF
+  is read-only throughout the VF, including between loops. Read lane-private
+  values inside a parallel loop, including when computing a condition.
+- Use `old = tmp[0]` or `old = x` to save the value before an update. This
+  binding keeps its value even with `tl.force_let_inline=True`. A later
+  direct read sees the updated value.
+- A scalar initializer between loops may load a floating-point value from
+  UB. Compute runtime floating-point arithmetic and comparisons outside
+  the VF or use lane-varying operands inside `T.Parallel`.
+- For FP8, `T.Select` between two vectors preserves the selected bytes.
+  Runtime FP8 scalars cannot be broadcast to the lanes.
 - Exporting a value overwritten on every iteration of a runtime loop can
   require backend support tracked in [PTOAS #1862](https://github.com/hw-native-sys/PTOAS/issues/1862).
 

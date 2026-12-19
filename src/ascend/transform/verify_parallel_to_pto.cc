@@ -25,6 +25,7 @@
  * annotation.
  */
 
+#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
@@ -103,6 +104,13 @@ private:
     LOG(FATAL) << oss.str();
   }
 
+  static void CheckBroadcastValue(const PrimExpr &value, const char *context) {
+    // Folded FP8 literals use an FP32 splat followed by a vector cast.
+    if (value.as<FloatImmNode>() && pto::IsSupportedFloat8(value.dtype()))
+      return;
+    pto::CheckBroadcastDType(value.dtype(), context);
+  }
+
   // Region-level context — failures between/around units report
   // at least the region (and the lane count once it is known).
   void SetRegionContext() {
@@ -149,16 +157,24 @@ private:
   public:
     RegionVisitor(VerifyParallelToPTOImpl *parent) : parent_(parent) {}
 
+    void VisitStmt_(const BindNode *op) final {
+      if (!in_parallel_) {
+        CheckScalarComputation(op->value);
+        binds_.Set(op->var, op->value);
+      }
+      StmtExprVisitor::VisitStmt_(op);
+    }
     void VisitStmt_(const BufferStoreNode *op) final {
       CheckScope(op->buffer);
-      if (!in_parallel_ && parent_->storage_.IsPrivate(op->buffer->data)) {
+      if (!in_parallel_ && parent_->storage_.IsOrdinary(op->buffer)) {
         parent_->storage_.CheckSlot(op->buffer, op->indices,
-                                    &parent_->analyzer_);
+                                    &parent_->analyzer_, binds_);
         if (op->predicate.defined() || !op->value.dtype().is_scalar())
           parent_->Fail("memory access",
                         "expected scalar initialization of a Parallel local");
-        pto::CheckBroadcastDType(op->buffer->dtype,
-                                 "Parallel local initialization");
+        CheckScalarComputation(op->value);
+        if (parent_->storage_.IsPrivate(op->buffer->data))
+          CheckBroadcastValue(op->value, "Parallel local initialization");
       }
       // The base visitor skips the optional predicate; accesses inside it
       // must obey the same region rules.
@@ -169,9 +185,14 @@ private:
     }
     void VisitExpr_(const BufferLoadNode *op) final {
       CheckScope(op->buffer);
-      if (!in_parallel_ && parent_->storage_.IsPrivate(op->buffer->data))
-        parent_->Fail("expression", "lane-private value outside T.Parallel: " +
-                                        op->buffer->name);
+      if (!in_parallel_ && parent_->storage_.IsOrdinary(op->buffer)) {
+        if (parent_->storage_.IsPrivate(op->buffer->data))
+          parent_->Fail("expression",
+                        "lane-private value outside T.Parallel: " +
+                            op->buffer->name);
+        parent_->storage_.CheckSlot(op->buffer, op->indices,
+                                    &parent_->analyzer_, binds_);
+      }
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
       }
@@ -263,6 +284,40 @@ private:
 
   private:
     bool in_parallel_ = false;
+    Map<Var, PrimExpr> binds_;
+
+    // Between units the RHS runs as written, before any broadcast. Check
+    // Bind definitions here too, since their consumers only see a Var.
+    void CheckScalarComputation(const PrimExpr &value) {
+      PostOrderVisit(value, [&](const ObjectRef &node) {
+        const auto *e = node.as<PrimExprNode>();
+        if (!e || !e->dtype.is_scalar())
+          return;
+        // Loads, conversions and selects can forward a scalar without a
+        // floating-point ALU. Their operands are checked independently.
+        if (node.as<VarNode>() || node.as<FloatImmNode>() ||
+            node.as<BufferLoadNode>() || node.as<CastNode>() ||
+            node.as<SelectNode>())
+          return;
+        if (const auto *call = node.as<CallNode>()) {
+          if (call->op.same_as(builtin::if_then_else()) ||
+              call->op.same_as(builtin::reinterpret()))
+            return;
+        }
+        // Comparisons return bool, so use the input type for those.
+        PrimExpr expr = GetRef<PrimExpr>(e);
+        PrimExpr lhs;
+        DataType dtype =
+            pto::MatchRelational(expr, &lhs, nullptr) ? lhs.dtype() : e->dtype;
+        if ((pto::IsFloatFamily(dtype) || pto::IsSupportedFloat8(dtype)) &&
+            pto::ContainsRuntimeValue(expr)) {
+          parent_->Fail("dtype", "runtime lane-uniform float computation "
+                                 "outside T.Parallel has no scalar float ALU "
+                                 "inside SIMD_VF");
+        }
+      });
+    }
+
     void CheckScope(const Buffer &buffer) {
       // A buffer declared over a pointer a handle Bind produced (Bind(q,
       // A.data); DeclBuffer(B, data=q)) is a view whose storage the lane
@@ -585,9 +640,8 @@ private:
       // checked against the layout; a store does not become supported just
       // because the enclosing If/Serial is supported.
       auto use = CheckComputeValue(op->value, "store value");
-      if (use == pto_analysis::LaneUse::kUniform &&
-          parent_->storage_.IsPrivate(op->buffer->data)) {
-        pto::CheckBroadcastDType(op->value.dtype(), "Parallel local write");
+      if (use == pto_analysis::LaneUse::kUniform) {
+        CheckBroadcastValue(op->value, "Parallel store");
       }
       VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate);
       if (op->predicate.defined()) {
@@ -768,6 +822,18 @@ private:
           check(sel->condition);
           check(sel->true_value);
           check(sel->false_value);
+          // A varying Select broadcasts each uniform arm independently.
+          if (pto::IsSupportedFloat8(sel->dtype)) {
+            auto ctx = MakeLaneUseContext();
+            std::string why;
+            if (pto::AnalyzeLaneUse(e, &ctx, &why) == pto::LaneUse::kVarying) {
+              for (const auto &arm : {sel->true_value, sel->false_value}) {
+                if (pto::AnalyzeLaneUse(arm, &ctx, &why) ==
+                    pto::LaneUse::kUniform)
+                  CheckBroadcastValue(arm, "Parallel Select arm");
+              }
+            }
+          }
           return;
         }
         if (const auto *notn = e.as<NotNode>()) {

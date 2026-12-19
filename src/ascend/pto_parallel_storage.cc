@@ -124,22 +124,29 @@ void ParallelStorageQuery::ValidateUses(const Stmt &body) const {
       StmtExprVisitor::VisitStmt_(op);
       vf = saved;
     }
-    void Check(const Buffer &b) {
+    void Check(const Buffer &b, bool write) {
       auto it = query->locals_.find(b->data.get());
-      if (it != query->locals_.end() && it->second.vf &&
-          (query->private_.count(it->second.vf) || query->private_.count(vf))) {
-        ICHECK(it->second.vf == vf)
+      if (it == query->locals_.end())
+        return;
+      const auto *owner = it->second.vf;
+      if (write && !owner && query->private_.count(vf)) {
+        LOG(FATAL) << "[VerifyParallelToPTO] memory access: "
+                   << "external ordinary storage write: " << b->name;
+      }
+      if (owner &&
+          (query->private_.count(owner) || query->private_.count(vf))) {
+        ICHECK(owner == vf)
             << "PTO Parallel local used outside its SIMD_VF: " << b->name;
       }
     }
     void VisitStmt_(const BufferStoreNode *op) final {
-      Check(op->buffer);
+      Check(op->buffer, /*write=*/true);
       StmtExprVisitor::VisitStmt_(op);
       if (op->predicate.defined())
         VisitExpr(op->predicate.value());
     }
     void VisitExpr_(const BufferLoadNode *op) final {
-      Check(op->buffer);
+      Check(op->buffer, /*write=*/false);
       StmtExprVisitor::VisitExpr_(op);
       if (op->predicate.defined())
         VisitExpr(op->predicate.value());

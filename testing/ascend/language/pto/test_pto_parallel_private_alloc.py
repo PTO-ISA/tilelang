@@ -82,6 +82,12 @@ def _lower(f):
         return lower(f, target=target)
 
 
+def _assert_verify_rejects(kernel, reason):
+    stages, error = lower_capture(kernel, expect_error=True)
+    assert "verify_input" in stages and "verify_output" not in stages, error
+    assert reason in str(error)
+
+
 @pytest.mark.parametrize("column", [False, True])
 def test_private_2d_layout(column):
     assert "pto.vmi.vstore" in _lower(private_kernel(rows=3, column=column)).kernel_source
@@ -311,7 +317,7 @@ def lifecycle_kernel(case):
     return main
 
 
-def fp8_tail_kernel(dtype):
+def fp8_tail_kernel(dtype, use_select=False):
     @T.prim_func
     def main(A: T.Tensor((128,), dtype), Out: T.Tensor((64,), dtype)):
         with T.Kernel(1):
@@ -320,8 +326,13 @@ def fp8_tail_kernel(dtype):
             T.copy(A, a)
             with T.SimdVF(lanes=64):
                 slot = T.alloc_local((1,), dtype)
-                for i in T.Parallel(100):
-                    slot[0] = a[i]
+                if use_select:
+                    for i in T.Parallel(64):
+                        slot[0] = a[i]
+                        slot[0] = T.Select(i < 36, a[i + 64], slot[0])
+                else:
+                    for i in T.Parallel(100):
+                        slot[0] = a[i]
                 for i in T.Parallel(64):
                     b[i] = slot[0]
             T.copy(b, Out)
@@ -330,11 +341,12 @@ def fp8_tail_kernel(dtype):
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
-def test_fp8_tail_selects_bytes(dtype):
-    stages, _ = lower_capture(fp8_tail_kernel(dtype))
+@pytest.mark.parametrize("use_select", [False, True])
+def test_fp8_tail_selects_bytes(dtype, use_select):
+    stages, _ = lower_capture(fp8_tail_kernel(dtype, use_select))
     tx = tvm.tirx
     defs = {b.var: b.value for b in nodes(stages["vectorize"], tx.Bind)}
-    store = next(s for s in nodes(stages["vectorize"], tx.BufferStore) if s.buffer.dtype == dtype + "x64")
+    store = [s for s in nodes(stages["vectorize"], tx.BufferStore) if s.buffer.dtype == dtype + "x64"][-1]
     cast = defs[store.value]
     assert cast.op.name == "tl.vmi.vinterpret_cast"
     merge = defs[cast.args[0]]
@@ -355,10 +367,12 @@ def test_full_chunk_overwrite_needs_no_merge(kind):
 
 
 @pytest.mark.parametrize("kind", ["var", "array"])
-def test_only_explicitly_saved_local_is_bound(kind):
+@pytest.mark.parametrize("force_inline", [False, True])
+def test_only_explicitly_saved_local_is_bound(kind, force_inline):
     # Both kernels save old, overwrite the slot, then use old and the current
     # slot in different operands. Only the source-level save needs a Bind.
-    stages, _ = lower_capture(lifecycle_kernel("snapshot") if kind == "var" else private_kernel())
+    kernel = lifecycle_kernel("snapshot") if kind == "var" else private_kernel()
+    stages, _ = lower_capture(kernel, pass_configs={"tl.force_let_inline": force_inline})
     tx = tvm.tirx
     (loop,) = nodes(stages["vectorize"], tx.For)
     seq = list(loop.body.seq)
@@ -427,22 +441,153 @@ def test_owner_survives_early_unroll():
     assert not slots[0].data.same_as(slots[1].data)
 
 
-def test_external_ordinary_write_is_rejected():
+@pytest.mark.parametrize("position", ["before", "inside", "between", "after", "read_only"])
+def test_external_ordinary_array_is_read_only_throughout_vf(position):
+    @T.prim_func
+    def main(Out: T.Tensor((128,), "float32")):
+        with T.Kernel(1):
+            b = T.alloc_shared((128,), "float32")
+            tmp = T.alloc_local((1,), "float32")
+            tmp[0] = 2.0
+            with T.SimdVF(lanes=64):
+                if position == "before":
+                    tmp[0] = 7.0
+                for i in T.Parallel(64):
+                    if position == "inside":
+                        tmp[0] = 7.0
+                    b[i] = tmp[0]
+                if position == "between":
+                    tmp[0] = 7.0
+                for i in T.Parallel(64):
+                    b[i + 64] = tmp[0]
+                if position == "after":
+                    tmp[0] = 7.0
+            T.copy(b, Out)
+
+    if position == "read_only":
+        _lower(main)
+    else:
+        _assert_verify_rejects(main, "external ordinary storage write")
+
+
+def test_external_default_var_is_initialized(capfd):
+    @T.prim_func
+    def main(Out: T.Tensor((64,), "int32")):
+        with T.Kernel(1):
+            b = T.alloc_shared((64,), "int32")
+            x = T.alloc_var("int32")
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(64):
+                    b[i] = x
+            T.copy(b, Out)
+
+    source = _lower(main).kernel_source
+    assert "Buffer read before initialization" not in capfd.readouterr().err
+    assert "x = pto.const(0, dtype=pto.si32)" in source
+
+
+@pytest.mark.parametrize("case", ["bad_store", "dynamic_store", "dynamic_load", "bind", "init", "zero"])
+def test_region_scalar_slot_checks(case):
+    size = 2 if case in ("bind", "init") else 1
+
+    @T.prim_func
+    def main(Out: T.Tensor((64,), "float32"), flag: T.int32):
+        with T.Kernel(1):
+            b = T.alloc_shared((64,), "float32")
+            if size == 2:
+                # Initialize outside the VF so only the read can fail.
+                tmp = T.alloc_local((2,), "float32")
+                tmp[1] = 2.0
+            with T.SimdVF(lanes=64):
+                if size == 1:
+                    tmp = T.alloc_local((1,), "float32")
+                    tmp[0] = 2.0
+                if case == "bad_store":
+                    tmp[1] = 7.0
+                elif case == "dynamic_store":
+                    tmp[flag] = 7.0
+                elif case == "zero":
+                    tmp[flag - flag] = 7.0
+                if case == "init":
+                    x = T.alloc_var("float32", init=tmp[1])
+                    for i in T.Parallel(64):
+                        x = x + 1.0
+                        b[i] = x
+                else:
+                    value = tmp[flag] if case == "dynamic_load" else tmp[size - 1]
+                    for i in T.Parallel(64):
+                        b[i] = value
+            T.copy(b, Out)
+
+    if case == "zero":
+        _lower(main)
+    else:
+        reason = "requires shape" if size == 2 else "slot must be constant zero"
+        _assert_verify_rejects(main, reason)
+
+
+@pytest.mark.parametrize("case", ["direct", "bind", "array", "comparison", "tanh", "load", "int_select"])
+def test_inter_unit_float_initializers(case):
     @T.prim_func
     def main(A: T.Tensor((64,), "float32"), Out: T.Tensor((64,), "float32")):
         with T.Kernel(1):
             a = T.alloc_shared((64,), "float32")
             b = T.alloc_shared((64,), "float32")
-            tmp = T.alloc_local((1,), "float32")
             T.copy(A, a)
             with T.SimdVF(lanes=64):
-                for i in T.Parallel(64):
-                    tmp[0] = a[i]
-                    b[i] = tmp[0]
+                if case == "array":
+                    tmp = T.alloc_local((1,), "float32")
+                    tmp[0] = a[0] + 1.0
+                    for i in T.Parallel(64):
+                        b[i] = tmp[0]
+                else:
+                    if case == "bind":
+                        saved = a[0] + 1.0
+                        x = T.alloc_var("float32", init=saved)
+                    elif case == "direct":
+                        x = T.alloc_var("float32", init=a[0] + 1.0)
+                    elif case == "comparison":
+                        x = T.alloc_var("float32", init=T.Select(a[0] > 0, a[0], 1.0))
+                    elif case == "tanh":
+                        x = T.alloc_var("float32", init=T.tanh(a[0]))
+                    elif case == "int_select":
+                        x = T.alloc_var("float32", init=T.Select(T.Cast("int32", a[0]) > 0, a[0], 1.0))
+                    else:
+                        x = T.alloc_var("float32", init=a[0])
+                    for i in T.Parallel(36):
+                        x = a[i]
+                    for i in T.Parallel(64):
+                        b[i] = x
             T.copy(b, Out)
 
-    with pytest.raises(Exception, match="external ordinary storage write"):
+    if case in ("load", "int_select"):
         _lower(main)
+    else:
+        _assert_verify_rejects(main, "runtime lane-uniform float computation")
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+@pytest.mark.parametrize("consumer", ["store", "bind", "select"])
+def test_fp8_scalar_broadcast_rejected_at_consumer(dtype, consumer):
+    @T.prim_func
+    def main(A: T.Tensor((64,), dtype), Out: T.Tensor((64,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), dtype)
+            b = T.alloc_shared((64,), dtype)
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                x = T.alloc_var(dtype)
+                for i in T.Parallel(64):
+                    if consumer == "store":
+                        b[i] = x
+                    elif consumer == "bind":
+                        saved = x
+                        b[i] = saved
+                    else:
+                        b[i] = T.Select(i < 32, a[i], x)
+            T.copy(b, Out)
+
+    _assert_verify_rejects(main, "unsupported scalar-to-vector broadcast dtype")
 
 
 @pytest.mark.parametrize(

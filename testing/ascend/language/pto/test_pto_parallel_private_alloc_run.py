@@ -37,12 +37,15 @@ def test_fp8_private_array_vector_copy_compiles(dtype):
         (131, 64, 1, False, "float32"),
     ],
 )
-def test_private_state_snapshot_and_tail(n, lanes, rows, column, dtype):
+@pytest.mark.parametrize("force_inline", [False, True])
+def test_private_state_snapshot_and_tail(n, lanes, rows, column, dtype, force_inline):
     # This suite is a device gate: an unavailable runtime is a failure, not a skip.
     assert hasattr(torch, "npu"), "NPU runtime is required for this gate"
     p = (n + lanes - 1) // lanes * lanes
     tdtype = getattr(torch, dtype)
-    kernel = tilelang.compile(private_kernel(n, lanes, rows, column, dtype), target="pto", out_idx=-1)
+    kernel = tilelang.compile(
+        private_kernel(n, lanes, rows, column, dtype), target="pto", out_idx=-1, pass_configs={"tl.force_let_inline": force_inline}
+    )
     for shift in [0, 11]:
         cpu = ((torch.arange(rows * p, dtype=torch.int32) % 37) - 18 + shift).to(tdtype)
         seed = torch.full((rows * p,), -12345, dtype=tdtype)
@@ -155,8 +158,9 @@ def test_initialization(explicit):
 
 
 @pytest.mark.parametrize("case", ["snapshot", "first_write", "serial", "reset"])
-def test_local_lifetime_values(case):
-    kernel = tilelang.compile(lifecycle_kernel(case), target="pto", out_idx=-1)
+@pytest.mark.parametrize("force_inline", [False, True])
+def test_local_lifetime_values(case, force_inline):
+    kernel = tilelang.compile(lifecycle_kernel(case), target="pto", out_idx=-1, pass_configs={"tl.force_let_inline": force_inline})
     a = torch.arange(128, dtype=torch.float32) % 37 - 18
     expected = a.clone()
     x = a[:100]
@@ -171,10 +175,96 @@ def test_local_lifetime_values(case):
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
-def test_fp8_tail_preserves_payloads(dtype):
-    kernel = tilelang.compile(fp8_tail_kernel(dtype), target="pto", out_idx=-1)
+@pytest.mark.parametrize("use_select", [False, True])
+def test_fp8_tail_preserves_payloads(dtype, use_select):
+    kernel = tilelang.compile(fp8_tail_kernel(dtype, use_select), target="pto", out_idx=-1)
     # Both sources contain negative zero and NaNs. Compare their exact bits.
     raw = torch.tensor([0, 128, 127, 255, 1, 2, 3, 4], dtype=torch.uint8).repeat(16)
     raw[64:] = raw[64:].roll(3)
     actual = kernel(raw.view(getattr(torch, dtype)).npu()).cpu().view(torch.uint8)
     torch.testing.assert_close(actual, torch.cat([raw[64:100], raw[36:64]]), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+def test_folded_fp8_constant_broadcast(dtype):
+    fp8 = getattr(T, dtype)
+
+    @T.prim_func
+    def main(Out: T.Tensor((64,), dtype)):
+        with T.Kernel(1):
+            b = T.alloc_shared((64,), dtype)
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(64):
+                    b[i] = T.max(fp8(1.0), fp8(2.0))
+            T.copy(b, Out)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=-1)
+    torch.testing.assert_close(kernel().cpu().float(), torch.full((64,), 2.0), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("case", ["serial_outer", "branch_var"])
+def test_per_lane_accumulation(case):
+    @T.prim_func
+    def main(A: T.Tensor((128,), "float32"), Out: T.Tensor((128,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            b = T.alloc_shared((128,), "float32")
+            T.copy(A, a)
+            T.copy(A, b)
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(100):
+                    if case == "serial_outer":
+                        x = T.alloc_var("float32")
+                        for _ in T.serial(2):
+                            x = x + a[i]
+                        b[i] = x
+                    elif a[i] > 0:
+                        x = T.alloc_var("float32")
+                        x = x + a[i]
+                        b[i] = x
+            T.copy(b, Out)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=-1)
+    a = torch.arange(128, dtype=torch.float32) % 37 - 18
+    expected = a.clone()
+    state = torch.zeros(64)
+    for i in range(100):
+        if case == "serial_outer" or a[i] > 0:
+            state[i % 64] += a[i] * (2 if case == "serial_outer" else 1)
+            expected[i] = state[i % 64]
+    torch.testing.assert_close(kernel(a.npu()).cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+def test_cross_layout_and_zero_trip_serial(kind):
+    @T.prim_func
+    def main(A: T.Tensor((128,), "int32"), Out: T.Tensor((128,), "int32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "int32")
+            b = T.alloc_shared((128,), "int32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                count = a[0]
+                if kind == "var":
+                    x = T.alloc_var("int32", init=2)
+                    for _ in T.serial(count):
+                        for i, j in T.Parallel(64, 2):
+                            x = x + a[j * 64 + i]
+                    for i, j in T.Parallel(2, 64):
+                        b[i * 64 + j] = x
+                else:
+                    tmp = T.alloc_local((1,), "int32")
+                    tmp[0] = 2
+                    for _ in T.serial(count):
+                        for i, j in T.Parallel(64, 2):
+                            tmp[0] = tmp[0] + a[j * 64 + i]
+                    for i, j in T.Parallel(2, 64):
+                        b[i * 64 + j] = tmp[0]
+            T.copy(b, Out)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=-1)
+    for count in (0, 1, 4):
+        a = torch.arange(128, dtype=torch.int32) % 37 - 18
+        a[0] = count
+        expected = 2 + count * (a[:64] + a[64:])
+        torch.testing.assert_close(kernel(a.npu()).cpu(), expected.repeat(2), rtol=0, atol=0)

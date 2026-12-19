@@ -240,10 +240,9 @@ struct BufferInitVerifier : public StmtExprVisitor {
   // slots that VectorizeParallelToPTO will promote after this check. Explicit
   // VMI registers and local arrays have unspecified initial contents.
   const vmi::AllocMarkers *pto_markers_ = nullptr;
-  bool in_simd_vf_ = false;
 
   void SeedPTOScalar(const Buffer &buffer) {
-    if (in_simd_vf_ && buffer.scope() == "local.var" &&
+    if (pto_markers_ && buffer.scope() == "local.var" &&
         buffer->dtype.is_scalar() && vmi::IsDataElementType(buffer->dtype) &&
         buffer->shape.size() == 1 && is_one(buffer->shape[0]) &&
         !pto_markers_->kinds.count(buffer->data)) {
@@ -252,15 +251,10 @@ struct BufferInitVerifier : public StmtExprVisitor {
   }
 
   void VisitStmt_(const SBlockNode *op) final {
-    bool saved = in_simd_vf_;
-    if (pto_markers_ && op->name_hint == "SIMD_VF") {
-      in_simd_vf_ = true;
-    }
     for (const auto &buffer : op->alloc_buffers) {
       SeedPTOScalar(buffer);
     }
     StmtExprVisitor::VisitStmt_(op);
-    in_simd_vf_ = saved;
   }
 
   void VisitStmt_(const AllocBufferNode *op) final {
