@@ -1107,7 +1107,9 @@ private:
         Buffer slot = promoted_.count(load->buffer->data)
                           ? promoted_[load->buffer->data]
                           : load->buffer;
-        return EmitBind("local_snapshot", BufferLoad(slot, {Integer(0)}), pre);
+        // ConvertIf fixes both masks before either arm writes. A source
+        // binding such as old = x already captures its value in ConvertBody.
+        return BufferLoad(slot, {Integer(0)});
       }
       auto access = pto_analysis::AnalyzeBufferAccess(
           load->buffer, load->indices, /*is_write=*/false, loop_var_,

@@ -256,8 +256,8 @@ def test_cross_unit_storage(kind, marker, branch):
     assert update.op.name == "tl.vmi.vsel" and update.args[2].buffer.same_as(slot)
     assert defs[update.args[0]].op.name == ("tl.vmi.vand" if branch else "tl.vmi.create_mask")
     out = next(c for c in nodes(loops[1], tx.Call) if c.op.name == "tl.vmi.vstore")
-    read = next(b.value for b in nodes(loops[1], tx.Bind) if b.var.same_as(out.args[0]))
-    assert read.buffer.same_as(slot)
+    read = out.args[0]
+    assert isinstance(read, tx.BufferLoad) and read.buffer.same_as(slot)
 
 
 @pytest.mark.parametrize("explicit", [False, True])
@@ -352,6 +352,30 @@ def test_full_chunk_overwrite_needs_no_merge(kind):
     store = next(s for s in nodes(loops[0], tx.BufferStore) if s.buffer.dtype == "float32x64")
     assert next(b.value for b in nodes(loops[0], tx.Bind) if b.var.same_as(store.value)).op.name == "tl.vmi.vload"
     assert any(load.buffer.same_as(store.buffer) for load in nodes(loops[1], tx.BufferLoad))
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+def test_only_explicitly_saved_local_is_bound(kind):
+    # Both kernels save old, overwrite the slot, then use old and the current
+    # slot in different operands. Only the source-level save needs a Bind.
+    stages, _ = lower_capture(lifecycle_kernel("snapshot") if kind == "var" else private_kernel())
+    tx = tvm.tirx
+    (loop,) = nodes(stages["vectorize"], tx.For)
+    seq = list(loop.body.seq)
+    saves = [
+        (i, s) for i, s in enumerate(seq) if isinstance(s, tx.Bind) and isinstance(s.value, tx.BufferLoad) and s.value.dtype.lanes == 64
+    ]
+    assert len(saves) == 1
+    position, saved = saves[0]
+    slot = saved.value.buffer
+    writes = [i for i, s in enumerate(seq) if isinstance(s, tx.BufferStore) and s.buffer.same_as(slot)]
+    assert len(writes) >= 2 and writes[0] < position < writes[1]
+    defs = {b.var: b.value for b in nodes(loop, tx.Bind)}
+    multiply = next(c for c in nodes(loop, tx.Call) if c.op.name == "tl.vmi.vmul")
+    assert multiply.args[0].same_as(saved.var)
+    store = next(c for c in nodes(loop, tx.Call) if c.op.name == "tl.vmi.vstore")
+    current = defs[store.args[0]].args[1]
+    assert isinstance(current, tx.BufferLoad) and current.buffer.same_as(slot)
 
 
 @pytest.mark.parametrize("case", ["snapshot", "first_write", "serial", "reset"])
