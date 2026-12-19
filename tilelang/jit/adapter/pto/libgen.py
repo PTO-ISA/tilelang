@@ -69,7 +69,7 @@ class PTOLibraryGenerator(LibraryGenerator):
         with open(launch_cpp, "w", encoding="utf-8") as file:
             file.write(self.lib_code)
 
-        pto_arch, pto_flags = resolve_pto_options()
+        pto_arch, pto_flags = resolve_pto_options(self.pto_kernel_source)
         run_ptoas(pto_path, fatobj_path, pto_arch, pto_flags, self.verbose)
 
         from tilelang.contrib.bisheng import find_bisheng_path

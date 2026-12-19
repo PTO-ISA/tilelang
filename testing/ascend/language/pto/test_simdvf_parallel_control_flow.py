@@ -810,7 +810,7 @@ def _unsupported_control_flow(kind):
         ("pipelined", "Pipelined loop cannot be nested inside a parallel loop"),
         ("break", "unsupported Call `tirx.break_loop`"),
         ("continue", "unsupported Call `tirx.continue_loop`"),
-        ("lazy_call", "unsupported Call `tirx.if_then_else`"),
+        ("lazy_call", "lazy tirx.if_then_else requires Scalar Bool, got MaskVL"),
     ],
 )
 def test_unsupported_control_flow_is_rejected(kind, diagnostic):
@@ -838,7 +838,7 @@ def test_per_lane_scalar_inside_a_unit_is_rejected():
 
     _, error = _lower_capture(main, expect_error=True)
     assert error is not None, "a per-lane scalar must be rejected"
-    assert "only UB (shared/shared.dyn) accesses are supported" in str(error), f"expected the scope diagnostic, got: {error}"
+    assert "read-only inside T.Parallel" in str(error), f"expected an ordinary storage diagnostic, got: {error}"
 
 
 def _view_over_bound_pointer(func, tag="alias"):

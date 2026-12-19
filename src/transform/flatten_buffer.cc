@@ -37,6 +37,7 @@
 #include <utility>
 
 #include "../op/builtin.h"
+#include "backend/common/target_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -53,6 +54,8 @@ public:
   static PrimFunc Flatten(PrimFunc func) {
     arith::Analyzer ana;
     auto pass = BufferFlattener(&ana);
+    auto target = func->GetAttr<Target>(tvm::attr::kTarget);
+    pass.is_pto_ = target.defined() && TargetIsPTO(target.value());
     if (auto init_map =
             func->attrs.GetAttr<Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
       pass.local_var_init_map_ = init_map.value();
@@ -74,6 +77,40 @@ private:
   using IRMutatorWithAnalyzer::VisitStmt_;
 
   explicit BufferFlattener(arith::Analyzer *ana) : IRMutatorWithAnalyzer(ana) {}
+
+  bool is_pto_ = false;
+  bool in_pto_vf_ = false;
+
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    if (!is_pto_ || op->attr_key != "tl.simdvf_scope")
+      return IRMutatorWithAnalyzer::VisitStmt_(op);
+    bool saved = in_pto_vf_;
+    in_pto_vf_ = true;
+    Stmt result = IRMutatorWithAnalyzer::VisitStmt_(op);
+    in_pto_vf_ = saved;
+    return result;
+  }
+
+  // A PTO VF cannot divide at 64 bits. Promote the result of each INT32
+  // division or remainder, wherever it occurs in an index. Surrounding
+  // address arithmetic still widens, including strides and base offsets.
+  // BiSheng's hoisting policy applies to the whole module, so even plain
+  // indices sharing a module with a guarded division need this rule.
+  class VFIndexPromoter : public Int64Promoter {
+    PrimExpr VisitExpr(const PrimExpr &e) final {
+      if (e.dtype() == DataType::Int(32) &&
+          (e.as<FloorDivNode>() || e.as<FloorModNode>() || e.as<DivNode>() ||
+           e.as<ModNode>()))
+        return tvm::cast(DataType::Int(64), e);
+      return Int64Promoter::VisitExpr(e);
+    }
+  };
+
+  PrimExpr PromoteIndex(const PrimExpr &index) {
+    if (in_pto_vf_)
+      return VFIndexPromoter()(index);
+    return Int64Promoter()(index);
+  }
 
   Stmt VisitStmt_(const SBlockNode *op) final {
     ICHECK_EQ(op->match_buffers.size(), 0)
@@ -222,8 +259,7 @@ private:
           << "tvm_access_ptr must have at least 3 arguments";
       PrimExpr offset = call->args[2];
       if (NeedsInt64Promotion(offset)) {
-        Int64Promoter promoter;
-        call.CopyOnWrite()->args.Set(2, promoter(offset));
+        call.CopyOnWrite()->args.Set(2, PromoteIndex(offset));
       }
     }
     return std::move(call);
@@ -247,10 +283,9 @@ private:
                                           const Array<PrimExpr> &indices) {
     auto flattened_indices = buffer->ElemOffset(indices);
     Array<PrimExpr> safe_indices;
-    Int64Promoter promoter;
     for (const auto &index : flattened_indices) {
       if (NeedsInt64Promotion(index)) {
-        safe_indices.push_back(promoter(index));
+        safe_indices.push_back(PromoteIndex(index));
       } else {
         safe_indices.push_back(index);
       }

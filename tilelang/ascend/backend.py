@@ -53,7 +53,7 @@ def tilelang_callback_pto_compile(code, target, pass_config=None):
     """Compile PTODSL source into a cached, executable CCE ELF."""
     from tilelang.cache.ascend_binary_cache import PTOBinaryCache
 
-    pto_arch, pto_flags = pto_toolchain.resolve_pto_options()
+    pto_arch, pto_flags = pto_toolchain.resolve_pto_options(code)
 
     compile_format = PTOBinaryCache.binary_format
     cache_key = PTOBinaryCache.make_key(

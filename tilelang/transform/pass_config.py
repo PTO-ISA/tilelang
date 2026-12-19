@@ -22,14 +22,13 @@ class PassConfigKey(StrEnum):
 
     TL_PTO_RELAXED_MINMAX = "tl.pto.relaxed_minmax"
     """Select how VectorizeParallelToPTO lowers float16, bfloat16 and float32
-    Min/Max in automatic T.Parallel loops inside T.SimdVF.
+    Min/Max inside an automatically vectorized T.SimdVF.
 
     True (default) uses direct vector Min/Max instructions and allows assuming
     no NaNs and ignoring signed zero. False uses an ordered comparison and
     vsel on the same operands, selecting the original right operand on ties
-    or unordered comparisons. Both modes reject runtime floating-point Min/Max
-    with two lane-uniform operands. The option does not affect integer Min/Max
-    or scalar code outside automatic vectorization.
+    or unordered comparisons. Two lane-uniform operands use a one-element
+    register in either mode. The option does not affect integer Min/Max.
     """
 
     # TileLang specific configs: TL_XX

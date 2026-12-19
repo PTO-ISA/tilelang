@@ -45,9 +45,22 @@ PrimExpr SubstituteVar(const PrimExpr &expr, const VarNode *from, PrimExpr to);
 Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
                                        const Map<Var, PrimExpr> &bind_env);
 
+// Only the view fields used to compute this address. For example, [0, j]
+// does not use stride[0] or the trailing shape of a compact 2D view.
+ffi::Array<PrimExpr> PtoAddressMetadata(const tirx::Buffer &buffer,
+                                        const ffi::Array<PrimExpr> &indices);
+
+// One ordinary local scalar slot. Verify checks ownership and rejects writes
+// in the converting Parallel before it can be used as a uniform address.
+bool IsScalarSlot(const tirx::Buffer &buffer);
+
+// Locally admissible pure calls in scalar indices and loop bounds. Callers
+// still check every operand, its lane use and any underlying memory access.
+bool IsSupportedScalarCall(const tirx::CallNode *op);
+
 /*! Check whether an address/index expression only uses supported
  * nodes: coordinate arithmetic over loop/bound vars, constants,
- * casts and pure intrinsics are allowed; loads inside the index
+ * casts, read-only local slots and pure intrinsics are allowed. Other loads
  * (data-dependent addresses) and opaque or side-effecting calls
  * (call_extern etc.) are rejected because collapsing them to one
  * evaluation per chunk changes the program's evaluation behavior. */

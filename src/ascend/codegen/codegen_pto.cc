@@ -5263,6 +5263,13 @@ CodeGenTileLangPTO::PtoValueInfo CodeGenTileLangPTO::AnalyzePtoValueUncached_(
       if (IsVmiOpName(name)) {
         return {ClassifyVmiCallResult_(call, context), false};
       }
+      if (call->op.same_as(tirx::builtin::if_then_else())) {
+        auto yes = ClassifyPtoValue_(call->args[1], context);
+        auto no = ClassifyPtoValue_(call->args[2], context);
+        if (yes == PtoValueKind::kVmiData || no == PtoValueKind::kVmiData ||
+            yes == PtoValueKind::kVmiMask || no == PtoValueKind::kVmiMask)
+          return {yes == no ? yes : PtoValueKind::kUnknown, false};
+      }
       if (call->op.same_as(tirx::builtin::reinterpret())) {
         ICHECK_EQ(call->args.size(), 1U)
             << "tirx.reinterpret expects 1 argument (value)";
@@ -5346,6 +5353,12 @@ CodeGenTileLangPTO::PtoValueKind CodeGenTileLangPTO::ClassifyVmiCallResult_(
   auto opt_call_op = op->op.as<Op>();
   ICHECK(opt_call_op.has_value()) << "tl.vmi call has a non-Op callee";
   const std::string name = opt_call_op.value()->name;
+  // Mask logic and integer bitwise operations share the VMI names.
+  if ((name == "tl.vmi.vand" || name == "tl.vmi.vor" ||
+       name == "tl.vmi.vnot") &&
+      !op->args.empty() &&
+      ClassifyPtoValue_(op->args[0], context) == PtoValueKind::kVmiMask)
+    return PtoValueKind::kVmiMask;
   if (name == "tl.vmi.create_mask" || name == "tl.vmi.vcmp" ||
       name == "tl.vmi.vcmps") {
     return PtoValueKind::kVmiMask;
@@ -5767,7 +5780,12 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
     const bool requires_statement_control_flow =
         RequiresStatementControlFlow(op->args[1]) ||
         RequiresStatementControlFlow(op->args[2]);
+    auto result_kind = ClassifyPtoValue_(GetRef<PrimExpr>(op));
+    const bool register_result = result_kind == PtoValueKind::kVmiData ||
+                                 result_kind == PtoValueKind::kVmiMask;
     auto branch_value = [&](const PrimExpr &expr) {
+      if (register_result)
+        return PrintExpr_(expr);
       const bool scalar_adapted_branch =
           expr.as<IntImmNode>() == nullptr &&
           expr.as<FloatImmNode>() == nullptr &&
@@ -8230,6 +8248,39 @@ void CodeGenTileLangPTO::VisitStmt_(const ForNode *op) {
   const bool has_unroll_factor =
       current_unroll_factor_loop_var_.defined() &&
       current_unroll_factor_loop_var_.value().same_as(op->loop_var);
+  // PTOAS LICM can move a scalar remainder (including the sign
+  // correction for floor division) before a zero-trip loop. A BiSheng
+  // option cannot undo that move. Keep the loop preheader guarded too.
+  bool guard_range = false;
+  if (simdvf_nesting_depth_ && !emit_static_range &&
+      !analyzer.CanProve(extent > 0)) {
+    tirx::PostOrderVisit(op->body, [&](const ObjectRef &node) {
+      auto dynamic = [](const auto *expr) {
+        return expr && expr->dtype.is_scalar() &&
+               !expr->b.template as<IntImmNode>();
+      };
+      guard_range |= dynamic(node.as<ModNode>()) ||
+                     dynamic(node.as<FloorModNode>()) ||
+                     dynamic(node.as<FloorDivNode>());
+    });
+  }
+  int guard_scope = -1;
+  if (guard_range) {
+    // Evaluate each bound once, as in the original range.
+    auto bind_bound = [&](const PrimExpr &expr, std::string &text) {
+      if (expr.as<IntImmNode>() || expr.as<VarNode>())
+        return;
+      auto name = name_supply_->FreshName("_tl_bound", false);
+      PrintIndent();
+      stream << name << " = " << text << "\n";
+      text = name;
+    };
+    bind_bound(start, begin);
+    bind_bound(stop, end);
+    PrintIndent();
+    stream << "if tl.as_logical_bool(" << begin << " < " << end << "):\n";
+    guard_scope = BeginScope();
+  }
   PrintIndent();
   if (emit_static_range) {
     // Preserve explicit TIR unrolling as trace-time Python expansion.
@@ -8267,6 +8318,8 @@ void CodeGenTileLangPTO::VisitStmt_(const ForNode *op) {
     stream << "pass\n";
   }
   EndScope(for_scope);
+  if (guard_range)
+    EndScope(guard_scope);
   current_copy_pad_value_id_ = entry_pad_value_id;
   current_copy_pad_value_dtype_ = entry_pad_value_dtype;
 }
@@ -8298,6 +8351,15 @@ void CodeGenTileLangPTO::VisitStmt_(const WhileNode *op) {
     }
   });
 
+  // PTODSL requires an SSA iter_arg even when only UB memory changes.
+  // Carry a constant through UB-only SimdVF loops. The condition still
+  // reloads memory on every iteration, including the final test.
+  if (simdvf_nesting_depth_ && carried_locals.empty()) {
+    std::string token = name_supply_->FreshName("tl_while_token", false);
+    PrintIndent();
+    stream << token << " = pto.const(0, dtype=pto.si32)\n";
+    carried_locals.insert(token);
+  }
   PrintIndent();
   stream << "while " << PrintCondition(op->condition) << ":\n";
   int while_scope = BeginScope();
