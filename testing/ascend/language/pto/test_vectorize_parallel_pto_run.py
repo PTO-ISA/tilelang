@@ -279,6 +279,63 @@ def _run_and_check(func, inputs, expected, source_checks=None, atol=None):
 
 
 @pytest.mark.pto
+@pytest.mark.parametrize("dtype", ["int16", "int32"])
+@pytest.mark.parametrize("constant_first", [False, True])
+def test_signed_integer_negation(npu, dtype, constant_first):
+    @T.prim_func
+    def main(A: T.Tensor((128,), dtype), C: T.Tensor((128,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), dtype)
+            c = T.alloc_shared((128,), dtype)
+            T.copy(A, a)
+            with T.SimdVF(lanes=128):
+                for i in T.Parallel(128):
+                    if constant_first:
+                        c[i] = T.cast(-1, dtype) * a[i]
+                    else:
+                        c[i] = -a[i]
+            T.copy(c, C)
+
+    td = getattr(torch, dtype)
+    limits = torch.iinfo(td)
+    values = torch.arange(-64, 64, dtype=torch.int64)
+    values[:4] = torch.tensor([limits.min, limits.min + 1, limits.max - 1, limits.max])
+    expected = (-values).to(td)
+
+    def check_source(source):
+        assert source.count("pto.vmi.vneg(") == 1
+        assert "pto.vmi.vmul(" not in source
+
+    _run_and_check(main, (values.to(td).to(npu),), expected, source_checks=check_source)
+
+
+@pytest.mark.pto
+def test_varying_boolean_xor(npu):
+    @T.prim_func
+    def main(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32"), C: T.Tensor((128,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            b = T.alloc_shared((128,), "float32")
+            c = T.alloc_shared((128,), "float32")
+            T.copy(A, a)
+            T.copy(B, b)
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(128):
+                    c[i] = T.Select((a[i] > 0) ^ (b[i] > 0), T.float32(1), T.float32(0))
+            T.copy(c, C)
+
+    a = torch.tensor([-1.0, -1.0, 1.0, 1.0]).repeat(32)
+    b = torch.tensor([-1.0, 1.0, -1.0, 1.0]).repeat(32)
+    expected = torch.tensor([0.0, 1.0, 1.0, 0.0]).repeat(32)
+
+    def check_source(source):
+        assert source.count("pto.vmi.vxor(") == 1
+        assert "pto.vmi.vsel(" in source
+
+    _run_and_check(main, (a.to(npu), b.to(npu)), expected, source_checks=check_source)
+
+
+@pytest.mark.pto
 @pytest.mark.parametrize("lanes", [64, 128, 256])
 def test_vecadd_1d_multichunk(npu, lanes):
     """1D float32, n=512: multi-chunk (q loop) across all three lane widths."""

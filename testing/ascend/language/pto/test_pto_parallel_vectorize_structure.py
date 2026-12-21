@@ -1013,6 +1013,32 @@ def test_single_element_float_arithmetic(parallel, offset, dtype):
     assert sqrt.args[-1].same_as(mul.args[-1]) and mul.dtype.lanes == sqrt.dtype.lanes == 1
 
 
+@pytest.mark.pto
+@pytest.mark.parametrize("parallel", [False, True], ids=["vf", "parallel"])
+@pytest.mark.parametrize("dtype,op", [("float16", "vneg"), ("float32", "vneg"), ("bfloat16", "vmul")])
+def test_float_negation(parallel, dtype, op):
+    @T.prim_func
+    def main(A: T.Tensor((128,), dtype), O: T.Tensor((128,), dtype)):
+        with T.Kernel(1):
+            src = T.alloc_shared((128,), dtype)
+            dst = T.alloc_shared((128,), dtype)
+            T.copy(A, src)
+            T.copy(O, dst)
+            with T.SimdVF(lanes=128):
+                if parallel:
+                    for i in T.Parallel(128):
+                        dst[i] = -src[i]
+                else:
+                    dst[1] = -src[1]
+            T.copy(dst, O)
+
+    mod, _ = _lower_capture(main)
+    calls = _vmi_calls(mod)
+    (negate,) = calls[f"tl.vmi.{op}"]
+    assert negate.dtype.lanes == (128 if parallel else 1)
+    assert f"tl.vmi.{'vmul' if op == 'vneg' else 'vneg'}" not in calls
+
+
 def _single_element_float_cast_kernel(offset):
     @T.prim_func
     def main(A: T.Tensor((128,), "float32"), O: T.Tensor((128,), "float16")):
