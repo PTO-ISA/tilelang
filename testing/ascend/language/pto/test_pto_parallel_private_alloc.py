@@ -560,10 +560,144 @@ def test_inter_unit_float_initializers(case):
                         b[i] = x
             T.copy(b, Out)
 
-    if case in ("load", "int_select"):
+    if case == "load":
         _lower(main)
+    elif case == "int_select":
+        _assert_verify_rejects(main, "unsupported runtime scalar cast from float32 to int32")
     else:
         _assert_verify_rejects(main, "runtime lane-uniform float computation")
+
+
+def inter_unit_init_kernel(kind, src, dst):
+    @T.prim_func
+    def main(A: T.Tensor((64,), src), Out: T.Tensor((64,), dst)):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), src)
+            b = T.alloc_shared((64,), dst)
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                if kind in ("array", "read_only"):
+                    tmp = T.alloc_local((1,), dst)
+                    tmp[0] = a[0] if src == dst else T.Cast(dst, a[0])
+                    if kind == "array":
+                        for i in T.Parallel(36):
+                            tmp[0] = T.Cast(dst, a[i])
+                    for i in T.Parallel(64):
+                        b[i] = tmp[0]
+                else:
+                    if kind == "bind":
+                        saved = T.Cast(dst, a[0])
+                        x = T.alloc_var(dst, init=saved)
+                    else:
+                        x = T.alloc_var(dst, init=a[0] if src == dst else T.Cast(dst, a[0]))
+                    for i in T.Parallel(36):
+                        x = T.Cast(dst, a[i])
+                    for i in T.Parallel(64):
+                        b[i] = x
+            T.copy(b, Out)
+
+    return main
+
+
+@pytest.mark.parametrize("kind", ["var", "array", "bind", "read_only"])
+@pytest.mark.parametrize("other", ["float16", "bfloat16", "int32"])
+@pytest.mark.parametrize("from_fp32", [False, True])
+def test_inter_unit_scalar_cast_rejected(kind, other, from_fp32):
+    src, dst = ("float32", other) if from_fp32 else (other, "float32")
+    _assert_verify_rejects(inter_unit_init_kernel(kind, src, dst), f"unsupported runtime scalar cast from {src} to {dst}")
+
+
+def inter_unit_select_kernel(lazy):
+    select = T.if_then_else if lazy else T.Select
+
+    @T.prim_func
+    def main(A: T.Tensor((64,), "float32"), Flag: T.Tensor((64,), "int32"), Out: T.Tensor((64,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), "float32")
+            flag = T.alloc_shared((64,), "int32")
+            b = T.alloc_shared((64,), "float32")
+            T.copy(A, a)
+            T.copy(Flag, flag)
+            with T.SimdVF(lanes=64):
+                x = T.alloc_var("float32", init=select(flag[0] > 0, a[0], 1.0))
+                for i in T.Parallel(36):
+                    x = a[i]
+                for i in T.Parallel(64):
+                    b[i] = x
+            T.copy(b, Out)
+
+    return main
+
+
+def test_inter_unit_float_select_rejected():
+    _assert_verify_rejects(inter_unit_select_kernel(lazy=False), "runtime scalar floating-point Select")
+
+
+@pytest.mark.parametrize("case", ["reassign", "bound", "predicate", "bind_predicate"])
+def test_inter_unit_scalar_control(case):
+    @T.prim_func
+    def main(A: T.Tensor((64,), "float32"), Out: T.Tensor((64,), "int32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), "float32")
+            b = T.alloc_shared((64,), "int32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                x = T.alloc_var("int32", init=2)
+                for i in T.Parallel(36):
+                    x = T.Cast("int32", a[i])
+                if case == "reassign":
+                    x = T.cast(a[0], "int32", round="rn")
+                elif case == "bound":
+                    for k in T.serial(T.Cast("int32", a[0])):
+                        x = k
+                elif case == "predicate":
+                    if a[0] + a[1] > a[2]:
+                        x = 7
+                else:
+                    positive = a[0] > 0
+                    if positive:
+                        x = 7
+                for i in T.Parallel(64):
+                    b[i] = x
+            T.copy(b, Out)
+
+    reason = "unsupported runtime scalar cast" if case in ("reassign", "bound") else "runtime lane-uniform float computation"
+    _assert_verify_rejects(main, reason)
+
+
+def inter_unit_condition_kernel(kind, dtype):
+    @T.prim_func
+    def main(A: T.Tensor((128,), dtype), Out: T.Tensor((128,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), dtype)
+            b = T.alloc_shared((128,), dtype)
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                if kind == "var":
+                    x = T.alloc_var(dtype, init=2)
+                    for i in T.Parallel(36):
+                        x = a[i]
+                    if a[0] > 0:
+                        x = 7
+                    for j in T.Parallel(128):
+                        b[j] = x
+                else:
+                    tmp = T.alloc_local((1,), dtype)
+                    tmp[0] = 2
+                    for i in T.Parallel(36):
+                        tmp[0] = a[i]
+                    if a[0] > 0:
+                        tmp[0] = 7
+                    for j in T.Parallel(128):
+                        b[j] = tmp[0]
+            T.copy(b, Out)
+
+    return main
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+def test_direct_inter_unit_float_condition_rejected(kind):
+    _assert_verify_rejects(inter_unit_condition_kernel(kind, "float32"), "runtime lane-uniform float computation")
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])

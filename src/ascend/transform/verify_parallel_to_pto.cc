@@ -157,11 +157,18 @@ private:
   public:
     RegionVisitor(VerifyParallelToPTOImpl *parent) : parent_(parent) {}
 
+    // Check scalar expressions outside automatic units, including conditions
+    // and loop bounds. Visit operands first so a Select, Cast or Bind cannot
+    // hide an unsupported operation in its input.
+    void VisitExpr(const PrimExpr &expr) final {
+      StmtExprVisitor::VisitExpr(expr);
+      if (!in_parallel_ && expr.dtype().is_scalar())
+        CheckScalarComputation(expr);
+    }
+
     void VisitStmt_(const BindNode *op) final {
-      if (!in_parallel_) {
-        CheckScalarComputation(op->value);
+      if (!in_parallel_)
         binds_.Set(op->var, op->value);
-      }
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitStmt_(const BufferStoreNode *op) final {
@@ -172,7 +179,6 @@ private:
         if (op->predicate.defined() || !op->value.dtype().is_scalar())
           parent_->Fail("memory access",
                         "expected scalar initialization of a Parallel local");
-        CheckScalarComputation(op->value);
         if (parent_->storage_.IsPrivate(op->buffer->data))
           CheckBroadcastValue(op->value, "Parallel local initialization");
       }
@@ -286,36 +292,48 @@ private:
     bool in_parallel_ = false;
     Map<Var, PrimExpr> binds_;
 
-    // Between units the RHS runs as written, before any broadcast. Check
-    // Bind definitions here too, since their consumers only see a Var.
-    void CheckScalarComputation(const PrimExpr &value) {
-      PostOrderVisit(value, [&](const ObjectRef &node) {
-        const auto *e = node.as<PrimExprNode>();
-        if (!e || !e->dtype.is_scalar())
+    void CheckScalarComputation(const PrimExpr &expr) {
+      if (expr.as<VarNode>() || expr.as<FloatImmNode>() ||
+          expr.as<BufferLoadNode>())
+        return;
+      if (const auto *call = expr.as<CallNode>()) {
+        if (call->op.same_as(builtin::if_then_else()) ||
+            call->op.same_as(builtin::reinterpret()))
           return;
-        // Loads, conversions and selects can forward a scalar without a
-        // floating-point ALU. Their operands are checked independently.
-        if (node.as<VarNode>() || node.as<FloatImmNode>() ||
-            node.as<BufferLoadNode>() || node.as<CastNode>() ||
-            node.as<SelectNode>())
-          return;
-        if (const auto *call = node.as<CallNode>()) {
-          if (call->op.same_as(builtin::if_then_else()) ||
-              call->op.same_as(builtin::reinterpret()))
-            return;
+      }
+      auto is_float = [](DataType dtype) {
+        return pto::IsFloatFamily(dtype) || pto::IsSupportedFloat8(dtype);
+      };
+      if (const auto *cast = expr.as<CastNode>()) {
+        // A5 may compile a scalar conversion of a UB load but read the
+        // wrong address. Neither direction can rely on vector vcvt here.
+        DataType from = cast->value.dtype();
+        if (from != cast->dtype && (is_float(from) || is_float(cast->dtype)) &&
+            pto::ContainsRuntimeValue(cast->value)) {
+          std::ostringstream oss;
+          oss << "unsupported runtime scalar cast from " << from << " to "
+              << cast->dtype
+              << " outside T.Parallel in SIMD_VF. Convert "
+                 "outside the VF or use a lane-varying input in T.Parallel";
+          parent_->Fail("dtype", oss.str());
         }
-        // Comparisons return bool, so use the input type for those.
-        PrimExpr expr = GetRef<PrimExpr>(e);
-        PrimExpr lhs;
-        DataType dtype =
-            pto::MatchRelational(expr, &lhs, nullptr) ? lhs.dtype() : e->dtype;
-        if ((pto::IsFloatFamily(dtype) || pto::IsSupportedFloat8(dtype)) &&
-            pto::ContainsRuntimeValue(expr)) {
-          parent_->Fail("dtype", "runtime lane-uniform float computation "
-                                 "outside T.Parallel has no scalar float ALU "
-                                 "inside SIMD_VF");
+        return;
+      }
+      // Comparisons return bool, so use the input type for those.
+      PrimExpr lhs;
+      DataType dtype = pto::MatchRelational(expr, &lhs, nullptr) ? lhs.dtype()
+                                                                 : expr.dtype();
+      if (is_float(dtype) && pto::ContainsRuntimeValue(expr)) {
+        // Even with an integer condition, a floating-point pto.select
+        // needs a scalar instruction. Lazy if_then_else uses control flow.
+        if (expr.as<SelectNode>()) {
+          parent_->Fail("dtype", "runtime scalar floating-point Select outside "
+                                 "T.Parallel is unsupported in SIMD_VF");
         }
-      });
+        parent_->Fail("dtype", "runtime lane-uniform float computation "
+                               "outside T.Parallel has no scalar float ALU "
+                               "inside SIMD_VF");
+      }
     }
 
     void CheckScope(const Buffer &buffer) {

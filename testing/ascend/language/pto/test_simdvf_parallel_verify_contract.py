@@ -617,17 +617,17 @@ def _k_fp8_compare_after_f16_cast(dtype):
 # ---------------------------------------------------------------------------
 
 
-def _k_branch_with_flag(E=_E, lanes=_LANES):
+def _k_branch_with_flag(E=_E, lanes=_LANES, dtype=T.float32):
     @T.prim_func
-    def main(A: T.Tensor((E,), "float32"), flag: T.bool, Out: T.Tensor((E,), "float32")):
+    def main(A: T.Tensor((E,), dtype), flag: T.bool, Out: T.Tensor((E,), dtype)):
         with T.Kernel(1):
-            a = T.alloc_shared((E,), "float32")
-            out = T.alloc_shared((E,), "float32")
+            a = T.alloc_shared((E,), dtype)
+            out = T.alloc_shared((E,), dtype)
             T.copy(A, a)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(E):
-                    if a[i] > T.float32(0.0):
-                        out[i] = T.float32(1.0)
+                    if a[i] > dtype(0):
+                        out[i] = dtype(1)
             T.copy(out, Out)
 
     return main
@@ -1056,7 +1056,9 @@ def test_unit_predicate_does_not_expand_bind_definitions():
 
 @pytest.mark.parametrize("position", ["block_init", "loop_header", "metadata"])
 def test_region_access_predicate_is_preserved_in_other_expression_positions(position):
-    stages, _ = _lower_capture(_k_branch_with_flag())
+    # Use an integer trip count so this probes predicate preservation
+    # independently of the ban on scalar float-to-int conversions.
+    stages, _ = _lower_capture(_k_branch_with_flag(dtype=T.int32 if position == "loop_header" else T.float32))
     mod = stages["verify_input"].clone()
     for global_var, func in list(mod.functions_items()):
         source = _shared_buffers(func)[0]
@@ -1068,9 +1070,7 @@ def test_region_access_predicate_is_preserved_in_other_expression_positions(posi
                 tvm.tirx.SBlock([], [], [], "predicate_init", tvm.tirx.Evaluate(0), init=tvm.tirx.Evaluate(access)),
             )
         elif position == "loop_header":
-            extra = tvm.tirx.For(
-                tvm.tirx.Var("k", "int32"), 0, tvm.tirx.Cast("int32", access), tvm.tirx.ForKind.SERIAL, tvm.tirx.Evaluate(0)
-            )
+            extra = tvm.tirx.For(tvm.tirx.Var("k", "int32"), 0, access, tvm.tirx.ForKind.SERIAL, tvm.tirx.Evaluate(0))
         else:
             extra = tvm.tirx.AttrStmt(access, "test_metadata", tvm.tirx.const(0), tvm.tirx.Evaluate(0))
 

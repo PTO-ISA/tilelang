@@ -121,11 +121,20 @@ change of layout does not transpose the saved values.
 - Use `old = tmp[0]` or `old = x` to save the value before an update. This
   binding keeps its value even with `tl.force_let_inline=True`. A later
   direct read sees the updated value.
-- A scalar initializer between loops may load a floating-point value from
-  UB. Compute runtime floating-point arithmetic and comparisons outside
-  the VF or use lane-varying operands inside `T.Parallel`.
+- Outside the parallel loops, a VF can initialize a local from a UB value
+  of the same type and branch on an integer condition. Runtime scalar
+  floating-point arithmetic, comparisons and conversions to or from
+  floating-point types are unsupported there. This includes casts inside
+  `T.Select` and loop bounds. Perform those operations outside the VF or
+  use lane-varying inputs inside `T.Parallel`.
+- To choose a floating-point initializer with an integer condition, use
+  `T.if_then_else(flag[0] > 0, a[0], 1.0)`. It evaluates only the selected
+  branch. A runtime `T.Select` with a scalar floating-point result is
+  unsupported between loops.
 - For FP8, `T.Select` between two vectors preserves the selected bytes.
-  Runtime FP8 scalars cannot be broadcast to the lanes.
+  Folded FP8 literals use an FP32 broadcast followed by a vector cast.
+  Runtime FP8 scalar broadcasts and implicit zero initialization of a
+  lane-private FP8 `T.alloc_var` remain unsupported.
 - Exporting a value overwritten on every iteration of a runtime loop can
   require backend support tracked in [PTOAS #1862](https://github.com/hw-native-sys/PTOAS/issues/1862).
 

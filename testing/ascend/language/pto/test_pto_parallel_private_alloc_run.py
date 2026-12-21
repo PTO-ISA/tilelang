@@ -11,6 +11,9 @@ from testing.ascend.language.pto.test_pto_parallel_private_alloc import (
     rejected_kernel,
     cross_kernel,
     init_kernel,
+    inter_unit_condition_kernel,
+    inter_unit_init_kernel,
+    inter_unit_select_kernel,
     lifecycle_kernel,
     fp8_tail_kernel,
 )
@@ -155,6 +158,40 @@ def test_initialization(explicit):
     if not explicit:
         expected[64:] = 2
     torch.testing.assert_close(kernel(a.npu()).cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+def test_inter_unit_integer_condition(kind):
+    kernel = tilelang.compile(inter_unit_condition_kernel(kind, "int32"), target="pto", out_idx=-1)
+    for value in (-3, 0, 3):
+        a = torch.full((128,), value, dtype=torch.int32)
+        expected = torch.full((64,), 2, dtype=torch.int32)
+        expected[:36] = value
+        if value > 0:
+            expected.fill_(7)
+        torch.testing.assert_close(kernel(a.npu()).cpu(), expected.repeat(2), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+def test_inter_unit_same_dtype_load(kind, dtype):
+    kernel = tilelang.compile(inter_unit_init_kernel(kind, dtype, dtype), target="pto", out_idx=-1)
+    for value in (-3.0, 0.0, 0.5, 3.0):
+        a = torch.arange(64, dtype=getattr(torch, dtype))
+        a[0] = value
+        expected = a.clone()
+        expected[36:] = value
+        torch.testing.assert_close(kernel(a.npu()).cpu(), expected, rtol=0, atol=0)
+
+
+def test_inter_unit_lazy_float_initialization():
+    kernel = tilelang.compile(inter_unit_select_kernel(lazy=True), target="pto", out_idx=-1)
+    a = torch.arange(64, dtype=torch.float32) + 0.75
+    for value in (-3, 0, 3):
+        flag = torch.full((64,), value, dtype=torch.int32)
+        expected = a.clone()
+        expected[36:] = a[0] if value > 0 else 1.0
+        torch.testing.assert_close(kernel(a.npu(), flag.npu()).cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("case", ["snapshot", "first_write", "serial", "reset"])
