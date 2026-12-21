@@ -15,6 +15,7 @@ from testing.ascend.language.pto.test_pto_parallel_private_alloc import (
     inter_unit_init_kernel,
     inter_unit_select_kernel,
     lifecycle_kernel,
+    private_bits_kernel,
     private_lazy_init_kernel,
     fp8_tail_kernel,
 )
@@ -211,6 +212,49 @@ def test_private_lazy_initialization(kind, dtype, case):
         else:
             expected[36:] = a[1] if value > 0 else a[2] if value < 0 else a[3]
         torch.testing.assert_close(kernel(a.npu(), flag.npu()).cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+@pytest.mark.parametrize("dtype,case", [("bfloat16", "zero"), ("bfloat16", "sum"), ("float16", "sum"), ("float32", "sum")])
+def test_private_float_initialization_bits(kind, dtype, case):
+    kernel = tilelang.compile(private_bits_kernel(kind, dtype, case), target="pto", out_idx=-1)
+    bits = torch.int32 if dtype == "float32" else torch.int16
+    one = torch.tensor([1.0], dtype=getattr(torch, dtype)).view(bits).item()
+    # Use a noncanonical NaN payload to catch numerical conversions.
+    payload = {"float32": 0x7FC00013, "float16": 0x7E13, "bfloat16": 0x7FD3}[dtype]
+    for flag in (1, -1):
+        a = torch.arange(64, dtype=bits)
+        a[0], a[1], a[2] = flag, payload - 1, 1
+        expected = a.clone()
+        if case == "zero":
+            expected[36:] = -32768 if flag > 0 else 0
+        else:
+            expected[36:] = payload if flag > 0 else one
+        assert torch.equal(kernel(a.npu()).cpu(), expected)
+
+
+@pytest.mark.parametrize("case", ["default", "slots"])
+def test_private_bf16_signed_zero(case):
+    kernel = tilelang.compile(private_bits_kernel("var", "bfloat16", case), target="pto", out_idx=-1)
+    for flag in (1, -1):
+        a = torch.arange(64, dtype=torch.int16)
+        a[0] = flag
+        expected = a.clone()
+        expected[36:] = -32768 if flag > 0 else 0
+        assert torch.equal(kernel(a.npu()).cpu(), expected)
+
+
+@pytest.mark.parametrize("force_inline", [False, True])
+def test_private_saved_bits_before_ub_update(force_inline):
+    kernel = tilelang.compile(
+        private_bits_kernel("array", "float32", "saved"), target="pto", out_idx=-1, pass_configs={"tl.force_let_inline": force_inline}
+    )
+    for flag in (1, -2):
+        a = torch.arange(64, dtype=torch.int32)
+        a[0] = flag
+        expected = a + 1
+        expected[36:] = 3 if flag > 0 else 5
+        assert torch.equal(kernel(a.npu()).cpu(), expected)
 
 
 @pytest.mark.parametrize("case", ["snapshot", "first_write", "serial", "reset"])

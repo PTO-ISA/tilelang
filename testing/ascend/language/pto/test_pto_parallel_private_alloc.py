@@ -698,7 +698,107 @@ def test_private_lazy_init_broadcasts_inside_branches(kind, case):
     assert all(slot.same_as(writes[0]) for slot in writes)
 
 
-@pytest.mark.parametrize("case", ["bind", "uniform"])
+def private_bits_kernel(kind, dtype, case):
+    bits = "int32" if dtype == "float32" else "int16"
+
+    def initial(a):
+        if case == "zero":
+            return T.if_then_else(a[0] > 0, T.Cast(dtype, -0.0), T.Cast(dtype, 0.0))
+        return T.if_then_else(a[0] > 0, T.reinterpret(dtype, a[1] + a[2]), T.Cast(dtype, 1.0))
+
+    @T.prim_func
+    def main(A: T.Tensor((64,), bits), Out: T.Tensor((64,), bits)):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), bits)
+            b = T.alloc_shared((64,), bits)
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                if kind == "var":
+                    if case == "default":
+                        x = T.alloc_var(dtype)
+                        if a[0] > 0:
+                            x = T.Cast(dtype, -0.0)
+                    elif case == "slots":
+                        neg = T.alloc_local((1,), dtype)
+                        pos = T.alloc_local((1,), dtype)
+                        neg[0] = T.Cast(dtype, -0.0)
+                        pos[0] = T.Cast(dtype, 0.0)
+                        x = T.alloc_var(dtype, init=T.if_then_else(a[0] > 0, neg[0], pos[0]))
+                    else:
+                        x = T.alloc_var(dtype, init=initial(a))
+                    for i in T.Parallel(36):
+                        x = T.reinterpret(dtype, a[i])
+                    for j in T.Parallel(64):
+                        b[j] = T.reinterpret(bits, x)
+                else:
+                    tmp = T.alloc_local((1,), dtype)
+                    if case == "saved":
+                        saved = T.reinterpret(dtype, a[1] + a[2])
+                        for k in T.Parallel(64):
+                            a[k] = a[k] + T.Cast(bits, 1)
+                        tmp[0] = T.if_then_else(a[0] > 0, saved, T.reinterpret(dtype, a[1] + a[2]))
+                    else:
+                        tmp[0] = initial(a)
+                    for i in T.Parallel(36):
+                        tmp[0] = T.reinterpret(dtype, a[i])
+                    for j in T.Parallel(64):
+                        b[j] = T.reinterpret(bits, tmp[0])
+            T.copy(b, Out)
+
+    return main
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+@pytest.mark.parametrize("dtype,case", [("bfloat16", "zero"), ("bfloat16", "sum"), ("float16", "sum"), ("float32", "sum")])
+def test_private_float_initialization_broadcasts_bits(kind, dtype, case):
+    tx = tvm.tirx
+    stages, _ = lower_capture(private_bits_kernel(kind, dtype, case))
+    (branch,) = nodes(stages["vectorize"], tx.IfThenElse)
+
+    def broadcast_input(arm):
+        (store,) = nodes(arm, tx.BufferStore)
+        defs = {b.var: b.value for b in nodes(arm, tx.Bind)}
+        cast = defs[store.value]
+        assert cast.op.name == "tl.vmi.vinterpret_cast" and cast.dtype == dtype + "x64"
+        broadcast = defs[cast.args[0]]
+        assert broadcast.op.name == "tl.vmi.vbrc"
+        assert broadcast.dtype == ("int32x64" if dtype == "float32" else "int16x64")
+        return broadcast.args[0]
+
+    value = broadcast_input(branch.then_case)
+    if case == "zero":
+        assert int(value) == -32768
+        assert int(broadcast_input(branch.else_case)) == 0
+    else:
+        assert isinstance(value, tx.Add)
+        assert [int(load.indices[0]) for load in nodes(value, tx.BufferLoad)] == [1, 2]
+        assert not nodes(branch.else_case, tx.BufferLoad)
+
+
+def test_scalar_float_branch_local_use_and_reset():
+    @T.prim_func
+    def main(A: T.Tensor((64,), "int32"), Out: T.Tensor((64,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), "int32")
+            b = T.alloc_shared((64,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                s = T.alloc_var("float32", init=2.0)
+                x = T.alloc_var("float32", init=1.0)
+                if a[0] > 0:
+                    s = 3.0
+                    x = s
+                s = 4.0
+                for _i in T.Parallel(36):
+                    x = s
+                for j in T.Parallel(64):
+                    b[j] = x
+            T.copy(b, Out)
+
+    lower_capture(main)
+
+
+@pytest.mark.parametrize("case", ["bind", "uniform", "statement"])
 def test_scalar_float_join_rejected(case):
     @T.prim_func
     def main(A: T.Tensor((64,), "int32"), Out: T.Tensor((64,), "float32")):
@@ -712,13 +812,17 @@ def test_scalar_float_join_rejected(case):
                     x = T.alloc_var("float32", init=saved)
                     for _i in T.Parallel(36):
                         x = 7.0
+                elif case == "statement":
+                    x = T.alloc_var("float32", init=2.0)
+                    if a[0] > 0:
+                        x = 3.0
                 else:
                     x = T.alloc_var("float32", init=T.if_then_else(a[0] > 0, 2.0, 3.0))
                 for j in T.Parallel(64):
                     b[j] = x
             T.copy(b, Out)
 
-    _assert_verify_rejects(main, "floating-point if_then_else")
+    _assert_verify_rejects(main, "conditional floating-point assignment" if case == "statement" else "floating-point if_then_else")
 
 
 @pytest.mark.parametrize("predicate", ["isnan", "isfinite"])

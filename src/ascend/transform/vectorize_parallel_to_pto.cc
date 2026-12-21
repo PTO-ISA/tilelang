@@ -77,6 +77,7 @@
 #include <tvm/tirx/transform.h>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <map>
@@ -390,6 +391,8 @@ private:
     }
     unit_mappings_.clear();
     promoted_.clear();
+    saved_bits_.clear();
+    bit_slots_.clear();
     SBlock block = GetRef<SBlock>(op);
     block.CopyOnWrite()->body = std::move(new_body);
     return RemovePromotedAllocations(block);
@@ -414,10 +417,29 @@ private:
     return GetRef<Stmt>(op);
   }
 
+  Stmt VisitStmt_(const BindNode *op) final {
+    if (!unit_mappings_.empty()) {
+      if (auto bits = BroadcastBits(op->value)) {
+        // Evaluate just once, before any later writes to the input UB.
+        // Keep the typed binding for any remaining scalar consumers.
+        Var raw(op->var->name_hint + "_bits", bits.value().dtype());
+        saved_bits_.Set(op->var, raw);
+        return SeqStmt::Flatten(
+            Bind(raw, bits.value()),
+            Bind(op->var, reinterpret(op->var.dtype(), raw)));
+      }
+    }
+    return StmtExprMutator::VisitStmt_(op);
+  }
+
   // Explicit initializers and resets between units execute in source order.
   Stmt VisitStmt_(const BufferStoreNode *op) final {
-    if (!promoted_.count(op->buffer->data))
+    if (!promoted_.count(op->buffer->data)) {
+      if (!unit_mappings_.empty() && storage_.IsOrdinary(op->buffer) &&
+          BroadcastBits(op->value).defined())
+        bit_slots_.insert(op->buffer->data.get());
       return StmtExprMutator::VisitStmt_(op);
+    }
     return InitializePrivateSlot(promoted_[op->buffer->data], op->value);
   }
 
@@ -1578,20 +1600,13 @@ private:
     // FP8 expression arms and for masked writes to a local register.
     const DataType elem = tval.dtype().element_of();
     const bool fp8 = pto::IsSupportedFloat8(elem);
-    auto bits = [&](PrimExpr input, DataType to) {
-      return EmitBind("bits",
-                      Call(VectorDType(to, lanes_), VmiOp("vinterpret_cast"),
-                           {input},
-                           {{"to_dtype", StringImm(TvmDtypeName(to))}}),
-                      pre);
-    };
     if (fp8) {
-      tval = bits(tval, DataType::UInt(8));
-      fval = bits(fval, DataType::UInt(8));
+      tval = ReinterpretVector(tval, DataType::UInt(8), pre);
+      fval = ReinterpretVector(fval, DataType::UInt(8), pre);
     }
     auto selected = EmitBind(
         "vsel", Call(tval.dtype(), VmiOp("vsel"), {cond, tval, fval}), pre);
-    return fp8 ? bits(selected, elem) : selected;
+    return fp8 ? ReinterpretVector(selected, elem, pre) : selected;
   }
 
   // Strict floating-point Min/Max compares and selects the same operands.
@@ -1636,6 +1651,15 @@ private:
            e.as<FloatImmNode>() != nullptr;
   }
 
+  PrimExpr ReinterpretVector(const PrimExpr &value, DataType dtype,
+                             Array<Stmt> *pre) {
+    return EmitBind("reinterpret",
+                    Call(VectorDType(dtype, lanes_), VmiOp("vinterpret_cast"),
+                         {value},
+                         {{"to_dtype", StringImm(TvmDtypeName(dtype))}}),
+                    pre);
+  }
+
   PrimExpr ConvertBitOp(const Call &call, pto_analysis::PtoBitOp op,
                         Array<Stmt> *pre) {
     using pto_analysis::PtoBitOp;
@@ -1649,11 +1673,7 @@ private:
       if (!vector) {
         return Call(dtype, call->op, {value}, call->span);
       }
-      return EmitBind("reinterpret",
-                      Call(VectorDType(dtype, lanes_), VmiOp("vinterpret_cast"),
-                           {value},
-                           {{"to_dtype", StringImm(TvmDtypeName(dtype))}}),
-                      pre);
+      return ReinterpretVector(value, dtype, pre);
     }
     if (op == PtoBitOp::kNot) {
       if (!vector) {
@@ -1789,9 +1809,44 @@ private:
     return os.str();
   }
 
+  // A5 can lose the sign of BF16 zero when folding two floating broadcasts.
+  // It also cannot broadcast a scalar bitcast of a computed integer. In
+  // both cases keep the integer bits until after the broadcast.
+  Optional<PrimExpr> BroadcastBits(const PrimExpr &value) const {
+    DataType dtype = value.dtype();
+    if (!dtype.is_scalar() || !pto::IsFloatFamily(dtype))
+      return std::nullopt;
+    if (const auto *imm = value.as<FloatImmNode>()) {
+      if (dtype.is_bfloat16() && imm->value == 0.0)
+        return IntImm(DataType::Int(16), std::signbit(imm->value) ? -32768 : 0);
+    }
+    if (const auto *call = value.as<CallNode>()) {
+      if (call->op.same_as(builtin::reinterpret()) && call->args.size() == 1 &&
+          call->annotations.empty()) {
+        DataType from = call->args[0].dtype();
+        if (from.is_scalar() && (from.is_int() || from.is_uint()) &&
+            from.bits() == dtype.bits())
+          return call->args[0];
+      }
+    }
+    if (const auto *var = value.as<VarNode>())
+      return saved_bits_.Get(GetRef<Var>(var));
+    if (const auto *load = value.as<BufferLoadNode>()) {
+      // A scalar slot can be reassigned. Read its current bits at the use
+      // instead of replaying a previous store's right-hand side.
+      if (bit_slots_.count(load->buffer->data.get()))
+        return reinterpret(DataType::Int(dtype.bits()), value);
+    }
+    return std::nullopt;
+  }
+
   // Broadcast a lane-uniform scalar to the current lane count (vbrc).
   PrimExpr BroadcastToLanes(const char *tag, const PrimExpr &scalar,
                             Array<Stmt> *pre) {
+    if (auto bits = BroadcastBits(scalar)) {
+      PrimExpr raw = BroadcastToLanes(tag, bits.value(), pre);
+      return ReinterpretVector(raw, scalar.dtype(), pre);
+    }
     if (pto::IsSupportedFloat8(scalar.dtype())) {
       // PTODSL has no scalar FP8 constructor or FP8 vbrc. A folded
       // literal can use the regular FP32 broadcast and vector cast plan.
@@ -1817,6 +1872,8 @@ private:
 
   pto::ParallelStorageQuery storage_;
   Map<Var, Buffer> promoted_;
+  Map<Var, PrimExpr> saved_bits_;
+  std::set<const VarNode *> bit_slots_;
   arith::Analyzer analyzer_;
   std::unordered_map<For, pto_analysis::PtoInverseMapping, ObjectPtrHash,
                      ObjectPtrEqual>

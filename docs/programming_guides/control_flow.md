@@ -136,6 +136,14 @@ change of layout does not transpose the saved values.
   Saving the entire result in a scalar binding or a local that stays
   scalar requires an unsupported floating-point scalar selection. The
   same restriction applies to a runtime scalar floating-point `T.Select`.
+  A statement `if` also needs a lane-private destination when the
+  floating-point value is read after the branches merge.
+- A bit reinterpretation keeps the original encoding. For example,
+  `T.reinterpret("float32", a[1] + a[2])` with an int32 input broadcasts
+  the integer sum before reinterpreting the vector. The same approach
+  preserves the sign of BF16 zero in either arm of a conditional initializer.
+  To check signed zeros or NaN payloads, compare the output as integers
+  of the same width.
 - For FP8, `T.Select` between two vectors preserves the selected bytes.
   Folded FP8 literals use an FP32 broadcast followed by a vector cast.
   Runtime FP8 scalar broadcasts and implicit zero initialization of a

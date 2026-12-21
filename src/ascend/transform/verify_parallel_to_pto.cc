@@ -171,6 +171,26 @@ private:
         binds_.Set(op->var, op->value);
       StmtExprVisitor::VisitStmt_(op);
     }
+    void VisitStmt_(const IfThenElseNode *op) final {
+      if (in_parallel_ || !pto::ContainsRuntimeValue(op->condition))
+        return StmtExprVisitor::VisitStmt_(op);
+      VisitExpr(op->condition);
+      auto before = scalar_writes_;
+      VisitStmt(op->then_case);
+      auto then_writes = std::move(scalar_writes_);
+      scalar_writes_ = std::move(before);
+      if (op->else_case.defined())
+        VisitStmt(op->else_case.value());
+      // A read after different scalar float writes can lower to an
+      // unsupported select. Branch-local uses and later resets are safe.
+      for (auto &[data, store] : scalar_writes_) {
+        auto it = then_writes.find(data);
+        if (it == then_writes.end() || it->second != store)
+          store = nullptr;
+      }
+      for (const auto &entry : then_writes)
+        scalar_writes_.try_emplace(entry.first, nullptr);
+    }
     void VisitStmt_(const BufferStoreNode *op) final {
       CheckScope(op->buffer);
       if (!in_parallel_ && parent_->storage_.IsOrdinary(op->buffer)) {
@@ -186,6 +206,11 @@ private:
             VisitExpr(index);
           return;
         }
+        if (pto::IsFloatFamily(op->buffer->dtype)) {
+          StmtExprVisitor::VisitStmt_(op);
+          scalar_writes_[op->buffer->data.get()] = op;
+          return;
+        }
       }
       // The base visitor skips the optional predicate; accesses inside it
       // must obey the same region rules.
@@ -196,6 +221,11 @@ private:
     }
     void VisitExpr_(const BufferLoadNode *op) final {
       CheckScope(op->buffer);
+      auto it = scalar_writes_.find(op->buffer->data.get());
+      if (it != scalar_writes_.end() && !it->second)
+        parent_->Fail("dtype", "conditional floating-point assignment "
+                               "outside T.Parallel requires a lane-private "
+                               "local in SIMD_VF");
       if (!in_parallel_ && parent_->storage_.IsOrdinary(op->buffer)) {
         if (parent_->storage_.IsPrivate(op->buffer->data))
           parent_->Fail("expression",
@@ -295,6 +325,8 @@ private:
 
   private:
     bool in_parallel_ = false;
+    // A null entry denotes a float value merged by scalar control flow.
+    std::map<const VarNode *, const BufferStoreNode *> scalar_writes_;
     Map<Var, PrimExpr> binds_;
 
     // Mirror InitializePrivateSlot. Only the arms of a direct private
