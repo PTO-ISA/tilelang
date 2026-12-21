@@ -746,8 +746,17 @@ std::optional<PtoArithmeticOp> MatchPtoFloatOp(const PrimExpr &expr) {
     return PtoArithmeticOp{"vadd", {op->a, op->b}};
   if (const auto *op = expr.as<SubNode>())
     return PtoArithmeticOp{"vsub", {op->a, op->b}};
-  if (const auto *op = expr.as<MulNode>())
+  if (const auto *op = expr.as<MulNode>()) {
+    if (IsSupportedVectorBinaryOp("vneg", expr.dtype())) {
+      const auto *lhs = op->a.as<FloatImmNode>();
+      const auto *rhs = op->b.as<FloatImmNode>();
+      if (lhs && lhs->value == -1.0)
+        return PtoArithmeticOp{"vneg", {op->b}};
+      if (rhs && rhs->value == -1.0)
+        return PtoArithmeticOp{"vneg", {op->a}};
+    }
     return PtoArithmeticOp{"vmul", {op->a, op->b}};
+  }
   if (const auto *op = expr.as<DivNode>())
     return PtoArithmeticOp{"vdiv", {op->a, op->b}};
   if (const auto *call = expr.as<CallNode>()) {
@@ -828,7 +837,7 @@ const char *GetPtoMaskLogicOp(const Call &call) {
   if (!op || !call->dtype.is_bool()) {
     return nullptr;
   }
-  // TileLang `a & b` / `a | b` / `~a` on bool predicates arrive as
+  // TileLang `a & b` / `a | b` / `a ^ b` / `~a` on bool predicates arrive as
   // tirx.bitwise_* calls (plus the tir.bitwise_* and tir.And/Or/Not
   // spellings); Vectorize rewrites them to the PTODSL bitwise vector ops,
   // whose mask register overload implements the boolean combine.
@@ -836,6 +845,7 @@ const char *GetPtoMaskLogicOp(const Call &call) {
       {"tirx.bitwise_and", "vand"}, {"tir.bitwise_and", "vand"},
       {"tir.And", "vand"},          {"tirx.bitwise_or", "vor"},
       {"tir.bitwise_or", "vor"},    {"tir.Or", "vor"},
+      {"tirx.bitwise_xor", "vxor"}, {"tir.bitwise_xor", "vxor"},
       {"tirx.bitwise_not", "vnot"}, {"tir.bitwise_not", "vnot"},
       {"tir.Not", "vnot"},
   };
@@ -3866,6 +3876,10 @@ bool IsSupportedVectorBinaryOp(const std::string &vmi_op, DataType dtype) {
   }
   if (vmi_op == "vtruncmod" || vmi_op == "vfloordiv" || vmi_op == "vfloormod") {
     return IsPtoIndexDType(dtype);
+  }
+  if (vmi_op == "vneg") {
+    return (dtype.is_int() && (bits == 8 || bits == 16 || bits == 32)) ||
+           (dtype.is_float() && (bits == 16 || bits == 32));
   }
   return false;
 }

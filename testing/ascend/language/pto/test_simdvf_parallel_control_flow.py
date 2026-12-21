@@ -1509,6 +1509,7 @@ def test_multi_writes_with_unchanged_condition_input_add_no_snapshot():
 _BOOL_COMBINE = {
     "and": lambda p, q: (p > 0) & (q > 0),
     "or": lambda p, q: (p > 0) | (q > 0),
+    "xor": lambda p, q: (p > 0) ^ (q > 0),
     "eq": lambda p, q: (p > 0) == (q > 0),
     "not": lambda p, q: ~(p > 0),
 }
@@ -1542,7 +1543,7 @@ def _k_uniform_bool_select(op, E=256, lanes=64):
 
 
 @pytest.mark.pto
-@pytest.mark.parametrize("op", ["and", "or", "eq", "not"])
+@pytest.mark.parametrize("op", ["and", "or", "xor", "eq", "not"])
 def test_uniform_boolean_combination_stays_scalar_in_the_unit(op):
     """`(P>0) <op> (Q>0)` over runtime scalars must not build a lane mask.
 
@@ -1557,7 +1558,7 @@ def test_uniform_boolean_combination_stays_scalar_in_the_unit(op):
     assert names.get("tl.vmi.vcmp", 0) == 0 and names.get("tl.vmi.vcmps", 0) == 0, (
         f"the uniform condition must stay a scalar compare: {names}"
     )
-    for mask_op in ("tl.vmi.vand", "tl.vmi.vor", "tl.vmi.vnot"):
+    for mask_op in ("tl.vmi.vand", "tl.vmi.vor", "tl.vmi.vxor", "tl.vmi.vnot"):
         assert names.get(mask_op, 0) == 0, f"a fully lane-uniform combination must not lift to {mask_op}: {names}"
     assert names.get("tl.vmi.vmul", 0) == 0, f"the int8 scalar multiply must not become a vmul: {names}"
     assert _selects(stages["vectorize"]), "the scalar Select must survive"

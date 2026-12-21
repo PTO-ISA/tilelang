@@ -2668,11 +2668,17 @@ private:
                     << vmi_name;
     }
     int64_t width = std::max(lhs_info.logical_lanes, rhs_info.logical_lanes);
+    PrimExpr mask = width == 1 ? GetFullMask(1) : ActiveMask();
+    if (vmi_name == "vmul") {
+      if (is_const_int(a, -1))
+        return EmitBind("vneg", Call(b.dtype(), VmiOp("vneg"), {b, mask}), pre);
+      if (is_const_int(b, -1))
+        return EmitBind("vneg", Call(a.dtype(), VmiOp("vneg"), {a, mask}), pre);
+    }
     a = ToVmiWidth(a, width, pre);
     b = ToVmiWidth(b, width, pre);
     return EmitBind(result_name,
-                    Call(a.dtype(), VmiOp(vmi_name),
-                         {a, b, width == 1 ? GetFullMask(1) : ActiveMask()}),
+                    Call(a.dtype(), VmiOp(vmi_name), {a, b, mask}),
                     pre);
   }
 
