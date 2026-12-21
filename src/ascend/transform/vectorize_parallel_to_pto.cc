@@ -418,10 +418,20 @@ private:
   Stmt VisitStmt_(const BufferStoreNode *op) final {
     if (!promoted_.count(op->buffer->data))
       return StmtExprMutator::VisitStmt_(op);
+    return InitializePrivateSlot(promoted_[op->buffer->data], op->value);
+  }
+
+  Stmt InitializePrivateSlot(const Buffer &slot, const PrimExpr &value) {
+    // A scalar float join can become an unsupported A5 select even for
+    // two constants. Keep loads lazy and join the two vector writes.
+    if (const auto *choice = pto::MatchPrivateFloatChoice(value)) {
+      Stmt then_case = InitializePrivateSlot(slot, choice->args[1]);
+      Stmt else_case = InitializePrivateSlot(slot, choice->args[2]);
+      return IfThenElse(choice->args[0], then_case, else_case);
+    }
     Array<Stmt> seq;
-    PrimExpr value = BroadcastToLanes("init", op->value, &seq);
-    seq.push_back(
-        BufferStore(promoted_[op->buffer->data], value, {Integer(0)}));
+    PrimExpr vec = BroadcastToLanes("init", value, &seq);
+    seq.push_back(BufferStore(slot, vec, {Integer(0)}));
     return SeqStmt::Flatten(seq);
   }
 

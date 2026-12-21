@@ -1389,6 +1389,14 @@ bool IsFloatFamily(DataType dtype) {
   return dtype.is_float() || dtype.is_bfloat16();
 }
 
+const CallNode *MatchPrivateFloatChoice(const PrimExpr &value) {
+  const auto *call = value.as<CallNode>();
+  if (call && call->op.same_as(builtin::if_then_else()) &&
+      IsFloatFamily(call->dtype) && call->args.size() == 3)
+    return call;
+  return nullptr;
+}
+
 bool IsSupportedVectorBinaryOp(const std::string &vmi_op, DataType dtype) {
   // Operation-level matrix (per the VMI ISA documentation):
   //   vmul requires i16/i32/f16/bf16/f32; vadd/vsub additionally allow i8;

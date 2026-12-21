@@ -179,8 +179,13 @@ private:
         if (op->predicate.defined() || !op->value.dtype().is_scalar())
           parent_->Fail("memory access",
                         "expected scalar initialization of a Parallel local");
-        if (parent_->storage_.IsPrivate(op->buffer->data))
+        if (parent_->storage_.IsPrivate(op->buffer->data)) {
           CheckBroadcastValue(op->value, "Parallel local initialization");
+          VisitPrivateValue(op->value);
+          for (const PrimExpr &index : op->indices)
+            VisitExpr(index);
+          return;
+        }
       }
       // The base visitor skips the optional predicate; accesses inside it
       // must obey the same region rules.
@@ -292,18 +297,43 @@ private:
     bool in_parallel_ = false;
     Map<Var, PrimExpr> binds_;
 
+    // Mirror InitializePrivateSlot. Only the arms of a direct private
+    // assignment can be broadcast before the control-flow join.
+    void VisitPrivateValue(const PrimExpr &value) {
+      if (const auto *choice = pto::MatchPrivateFloatChoice(value)) {
+        VisitExpr(choice->args[0]);
+        VisitPrivateValue(choice->args[1]);
+        VisitPrivateValue(choice->args[2]);
+      } else {
+        VisitExpr(value);
+      }
+    }
+
     void CheckScalarComputation(const PrimExpr &expr) {
       if (expr.as<VarNode>() || expr.as<FloatImmNode>() ||
           expr.as<BufferLoadNode>())
         return;
-      if (const auto *call = expr.as<CallNode>()) {
-        if (call->op.same_as(builtin::if_then_else()) ||
-            call->op.same_as(builtin::reinterpret()))
-          return;
-      }
       auto is_float = [](DataType dtype) {
         return pto::IsFloatFamily(dtype) || pto::IsSupportedFloat8(dtype);
       };
+      if (const auto *call = expr.as<CallNode>()) {
+        if (call->op.same_as(builtin::reinterpret()))
+          return;
+        // Classification calls such as isnan and isfinite return bool.
+        // Inspect the operands just as for relational expressions below.
+        if (expr.dtype().is_bool()) {
+          for (const PrimExpr &arg : call->args) {
+            if (!is_float(arg.dtype()) || !pto::ContainsRuntimeValue(arg))
+              continue;
+            std::ostringstream oss;
+            oss << "runtime scalar floating-point predicate";
+            if (const auto *op = call->op.as<OpNode>())
+              oss << " " << op->name;
+            oss << " outside T.Parallel is unsupported in SIMD_VF";
+            parent_->Fail("dtype", oss.str());
+          }
+        }
+      }
       if (const auto *cast = expr.as<CastNode>()) {
         // A5 may compile a scalar conversion of a UB load but read the
         // wrong address. Neither direction can rely on vector vcvt here.
@@ -324,8 +354,12 @@ private:
       DataType dtype = pto::MatchRelational(expr, &lhs, nullptr) ? lhs.dtype()
                                                                  : expr.dtype();
       if (is_float(dtype) && pto::ContainsRuntimeValue(expr)) {
+        if (pto::MatchPrivateFloatChoice(expr))
+          parent_->Fail("dtype", "floating-point if_then_else outside "
+                                 "T.Parallel must directly initialize or "
+                                 "update a lane-private local");
         // Even with an integer condition, a floating-point pto.select
-        // needs a scalar instruction. Lazy if_then_else uses control flow.
+        // needs a scalar instruction.
         if (expr.as<SelectNode>()) {
           parent_->Fail("dtype", "runtime scalar floating-point Select outside "
                                  "T.Parallel is unsupported in SIMD_VF");

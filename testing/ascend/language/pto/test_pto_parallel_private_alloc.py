@@ -82,8 +82,8 @@ def _lower(f):
         return lower(f, target=target)
 
 
-def _assert_verify_rejects(kernel, reason):
-    stages, error = lower_capture(kernel, expect_error=True)
+def _assert_verify_rejects(kernel, reason, *, pass_configs=None):
+    stages, error = lower_capture(kernel, expect_error=True, pass_configs=pass_configs)
     assert "verify_input" in stages and "verify_output" not in stages, error
     assert reason in str(error)
 
@@ -631,6 +631,126 @@ def inter_unit_select_kernel(lazy):
 
 def test_inter_unit_float_select_rejected():
     _assert_verify_rejects(inter_unit_select_kernel(lazy=False), "runtime scalar floating-point Select")
+
+
+def private_lazy_init_kernel(kind, dtype, case):
+    @T.prim_func
+    def main(A: T.Tensor((64,), dtype), Flag: T.Tensor((64,), "int32"), Out: T.Tensor((64,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), dtype)
+            flag = T.alloc_shared((64,), "int32")
+            b = T.alloc_shared((64,), dtype)
+            T.copy(A, a)
+            T.copy(Flag, flag)
+            with T.SimdVF(lanes=64):
+                if kind == "var":
+                    if case == "constants":
+                        x = T.alloc_var(dtype, init=T.if_then_else(flag[0] > 0, T.Cast(dtype, 2.0), T.Cast(dtype, 3.0)))
+                    elif case == "saved":
+                        saved = a[0]
+                        x = T.alloc_var(dtype, init=T.if_then_else(flag[0] > 0, saved, T.Cast(dtype, 1.0)))
+                    else:
+                        x = T.alloc_var(dtype, init=T.if_then_else(flag[0] > 0, a[1], T.if_then_else(flag[0] < 0, a[2], a[3])))
+                    for i in T.Parallel(36):
+                        x = a[i]
+                    for j in T.Parallel(64):
+                        b[j] = x
+                else:
+                    tmp = T.alloc_local((1,), dtype)
+                    if case == "constants":
+                        tmp[0] = T.if_then_else(flag[0] > 0, T.Cast(dtype, 2.0), T.Cast(dtype, 3.0))
+                    elif case == "saved":
+                        saved = a[0]
+                        tmp[0] = T.if_then_else(flag[0] > 0, saved, T.Cast(dtype, 1.0))
+                    else:
+                        tmp[0] = T.if_then_else(flag[0] > 0, a[1], T.if_then_else(flag[0] < 0, a[2], a[3]))
+                    for i in T.Parallel(36):
+                        tmp[0] = a[i]
+                    for j in T.Parallel(64):
+                        b[j] = tmp[0]
+            T.copy(b, Out)
+
+    return main
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+@pytest.mark.parametrize("case", ["constants", "saved", "nested"])
+def test_private_lazy_init_broadcasts_inside_branches(kind, case):
+    tx = tvm.tirx
+    stages, _ = lower_capture(private_lazy_init_kernel(kind, "float32", case))
+    mod = stages["vectorize"]
+    assert not any(c.op.name == "tirx.if_then_else" for c in nodes(mod, tx.Call))
+    branches = nodes(mod, tx.IfThenElse)
+    assert len(branches) == (2 if case == "nested" else 1)
+    if case == "nested":
+        inner, outer = branches
+        # Each UB load stays in the arm that guards it.
+        for index, arm in enumerate((outer.then_case, inner.then_case, inner.else_case), start=1):
+            (load,) = nodes(arm, tx.BufferLoad)
+            assert int(load.indices[0]) == index
+    writes = []
+    for arm in (branches[-1].then_case, branches[-1].else_case):
+        for store in nodes(arm, tx.BufferStore):
+            value = next(b.value for b in nodes(arm, tx.Bind) if b.var.same_as(store.value))
+            assert value.op.name == "tl.vmi.vbrc"
+            writes.append(store.buffer)
+    assert len(writes) == len(branches) + 1
+    assert all(slot.same_as(writes[0]) for slot in writes)
+
+
+@pytest.mark.parametrize("case", ["bind", "uniform"])
+def test_scalar_float_join_rejected(case):
+    @T.prim_func
+    def main(A: T.Tensor((64,), "int32"), Out: T.Tensor((64,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), "int32")
+            b = T.alloc_shared((64,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                if case == "bind":
+                    saved = T.if_then_else(a[0] > 0, 2.0, 3.0)
+                    x = T.alloc_var("float32", init=saved)
+                    for _i in T.Parallel(36):
+                        x = 7.0
+                else:
+                    x = T.alloc_var("float32", init=T.if_then_else(a[0] > 0, 2.0, 3.0))
+                for j in T.Parallel(64):
+                    b[j] = x
+            T.copy(b, Out)
+
+    _assert_verify_rejects(main, "floating-point if_then_else")
+
+
+@pytest.mark.parametrize("predicate", ["isnan", "isfinite"])
+@pytest.mark.parametrize("position", ["direct", "bind", "nested"])
+@pytest.mark.parametrize("force_inline", [False, True])
+def test_inter_unit_float_predicate_rejected(predicate, position, force_inline):
+    check = getattr(T, predicate)
+
+    @T.prim_func
+    def main(A: T.Tensor((64,), "float32"), Out: T.Tensor((64,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), "float32")
+            b = T.alloc_shared((64,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                x = T.alloc_var("float32", init=2.0)
+                for i in T.Parallel(36):
+                    x = a[i]
+                if position == "direct":
+                    if check(a[63]):
+                        x = 7.0
+                elif position == "bind":
+                    bad = check(a[63])
+                    if bad:
+                        x = 7.0
+                else:
+                    x = T.if_then_else(check(a[63]), a[1], a[2])
+                for j in T.Parallel(64):
+                    b[j] = x
+            T.copy(b, Out)
+
+    _assert_verify_rejects(main, f"floating-point predicate tirx.{predicate}", pass_configs={"tl.force_let_inline": force_inline})
 
 
 @pytest.mark.parametrize("case", ["reassign", "bound", "predicate", "bind_predicate"])

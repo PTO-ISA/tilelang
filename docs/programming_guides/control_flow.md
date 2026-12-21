@@ -123,14 +123,19 @@ change of layout does not transpose the saved values.
   direct read sees the updated value.
 - Outside the parallel loops, a VF can initialize a local from a UB value
   of the same type and branch on an integer condition. Runtime scalar
-  floating-point arithmetic, comparisons and conversions to or from
-  floating-point types are unsupported there. This includes casts inside
-  `T.Select` and loop bounds. Perform those operations outside the VF or
-  use lane-varying inputs inside `T.Parallel`.
-- To choose a floating-point initializer with an integer condition, use
-  `T.if_then_else(flag[0] > 0, a[0], 1.0)`. It evaluates only the selected
-  branch. A runtime `T.Select` with a scalar floating-point result is
-  unsupported between loops.
+  floating-point arithmetic, comparisons, classification predicates such
+  as `T.isnan` and `T.isfinite`, and conversions involving floating-point
+  types are unsupported there. This includes conditions and loop bounds.
+  Compute such predicates outside the VF and pass in an integer flag.
+- To initialize or update a lane-private local, assign a floating-point
+  `T.if_then_else` directly to it. For example, use
+  `x = T.alloc_var("float32", init=T.if_then_else(flag[0] > 0, a[0], 1.0))`
+  when a subsequent `T.Parallel` writes `x`. Each branch broadcasts only
+  its selected value. The arms may contain constants, saved values, UB
+  loads or nested choices. Saving an arm before the call is supported.
+  Saving the entire result in a scalar binding or a local that stays
+  scalar requires an unsupported floating-point scalar selection. The
+  same restriction applies to a runtime scalar floating-point `T.Select`.
 - For FP8, `T.Select` between two vectors preserves the selected bytes.
   Folded FP8 literals use an FP32 broadcast followed by a vector cast.
   Runtime FP8 scalar broadcasts and implicit zero initialization of a

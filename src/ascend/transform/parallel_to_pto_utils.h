@@ -286,6 +286,10 @@ bool IsSupportedVectorBinaryOp(const std::string &vmi_op, DataType dtype);
 bool ContainsRuntimeValue(const PrimExpr &expr);
 bool IsFloatFamily(DataType dtype);
 
+// A lazy floating-point choice can branch before broadcasting each arm
+// when it feeds a lane-private store directly.
+const CallNode *MatchPrivateFloatChoice(const PrimExpr &value);
+
 /*! TIR calls with PTO Parallel bitwise or bit-preserving lowering. */
 enum class PtoBitOp {
   kNone,

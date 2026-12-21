@@ -15,6 +15,7 @@ from testing.ascend.language.pto.test_pto_parallel_private_alloc import (
     inter_unit_init_kernel,
     inter_unit_select_kernel,
     lifecycle_kernel,
+    private_lazy_init_kernel,
     fp8_tail_kernel,
 )
 
@@ -191,6 +192,24 @@ def test_inter_unit_lazy_float_initialization():
         flag = torch.full((64,), value, dtype=torch.int32)
         expected = a.clone()
         expected[36:] = a[0] if value > 0 else 1.0
+        torch.testing.assert_close(kernel(a.npu(), flag.npu()).cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+@pytest.mark.parametrize("dtype", ["float32", "float16", "bfloat16"])
+@pytest.mark.parametrize("case", ["constants", "saved", "nested"])
+def test_private_lazy_initialization(kind, dtype, case):
+    kernel = tilelang.compile(private_lazy_init_kernel(kind, dtype, case), target="pto", out_idx=-1)
+    a = torch.arange(64, dtype=getattr(torch, dtype)) - 11
+    for value in (-3, 0, 3):
+        flag = torch.full((64,), value, dtype=torch.int32)
+        expected = a.clone()
+        if case == "constants":
+            expected[36:] = 2 if value > 0 else 3
+        elif case == "saved":
+            expected[36:] = a[0] if value > 0 else 1
+        else:
+            expected[36:] = a[1] if value > 0 else a[2] if value < 0 else a[3]
         torch.testing.assert_close(kernel(a.npu(), flag.npu()).cpu(), expected, rtol=0, atol=0)
 
 
