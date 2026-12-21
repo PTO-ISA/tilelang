@@ -113,7 +113,7 @@ private:
   // Unified unit discovery — same rules as the vectorize pass:
   // sequential units are allowed; each unit is a 1D Parallel or a
   // two-layer adjacent Parallel nest (2D). A third parallel
-  // layer, a Parallel under IfThenElse/While, and other unsupported
+  // layer, a Parallel under While, and other unsupported
   // structures are rejected explicitly.
   // ------------------------------------------------------------------
   int64_t ReadLanes(const SBlockNode *block) {
@@ -306,7 +306,7 @@ private:
                 const pto_analysis::PtoInverseMapping &mapping,
                 const std::set<const VarNode *> &external_defs)
         : parent_(parent), loop_var_(loop_var), mapping_(mapping),
-          external_defs_(external_defs) {
+          classified_(parent->region_values_), external_defs_(external_defs) {
       // In a 2D unit `loop_var` is the vectorized coordinate; the
       // other one is kept as a serial loop and classifies as uniform.
       if (mapping.is_2d) {
@@ -322,6 +322,7 @@ private:
       // produce a diagnostic instead of a crash. Containers are still
       // rejected.
       auto check_meta_expr = [&](const PrimExpr &meta) {
+        parent_->RequireScalar(meta, "AttrStmt metadata", classified_);
         // Metadata-mode classification (Sub/FloorMod/compare/StringImm
         // propagate instead of being value-whitelist rejects). A direct
         // loop-variable reference, or a bind whose value converts to a vector,
@@ -331,7 +332,7 @@ private:
         std::string why;
         pto_analysis::LaneUse use =
             pto_analysis::AnalyzeLaneUseMeta(meta, &ctx, &why);
-        if (use == pto_analysis::LaneUse::kVarying) {
+        if (use == pto::LaneUse::kVarying || use == pto::LaneUse::kOneLane) {
           parent_->Fail("expression",
                         "AttrStmt metadata depends on lane-varying values; "
                         "metadata cannot yet be given lane semantics");
@@ -386,6 +387,14 @@ private:
                       "at this stage (pipelined and while loops are "
                       "rejected)");
       }
+      const auto check_bound = [&](const PrimExpr &bound, const char *name) {
+        parent_->RequireScalar(bound, std::string("T.serial shell ") + name,
+                               classified_, true);
+      };
+      check_bound(op->min, "lower bound");
+      check_bound(op->extent, "extent");
+      if (op->step)
+        check_bound(op->step.value(), "step");
       // A zero trip count is a legal empty shell, the same semantics a plain
       // `for` has; only a negative constant is rejected.
       const auto *extent_imm = op->extent.as<IntImmNode>();
@@ -546,8 +555,7 @@ private:
       pto_analysis::LaneUse use = CheckComputeValue(
           op->value, "bind `" + op->var->name_hint + "` value");
       bind_env_.Set(op->var, op->value);
-      classified_.Set(op->var,
-                      Integer(use == pto_analysis::LaneUse::kUniform ? 0 : 1));
+      classified_.Set(op->var, Integer(static_cast<int>(use)));
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitStmt_(const EvaluateNode *op) final {
@@ -561,6 +569,7 @@ private:
       // cast plans, operation types, lane classification). The access itself is
       // checked against the layout; a store does not become supported just
       // because the enclosing If/Serial is supported.
+      CheckAddress(op->buffer, op->indices, "store address");
       CheckComputeValue(op->value, "store value");
       VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate);
       if (op->predicate.defined()) {
@@ -611,6 +620,47 @@ private:
       classified_ = std::move(saved_classified);
     }
 
+    void CheckAddress(const Buffer &buffer, const Array<PrimExpr> &indices,
+                      const std::string &what) {
+      auto check = [&](const PrimExpr &expr, bool metadata) {
+        parent_->RequireScalar(expr, what, classified_);
+        PostOrderVisit(expr, [&](const ObjectRef &n) {
+          if (const auto *call = n.as<CallNode>();
+              call && call->op.same_as(builtin::if_then_else())) {
+            // Only the offset may be lazy. Its predicate and both arms
+            // must be scalar, even if the rest of the index uses a lane.
+            auto ctx = MakeLaneUseContext();
+            std::string why;
+            if (pto::AnalyzeLaneUseMeta(GetRef<PrimExpr>(call), &ctx, &why) !=
+                pto::LaneUse::kUniform)
+              parent_->Fail(
+                  "expression",
+                  what + " requires a lane-uniform scalar if_then_else offset" +
+                      (why.empty() ? "" : ": " + why));
+          }
+          const auto *v = n.as<VarNode>();
+          if (!v)
+            return;
+          auto rhs = bind_env_.Get(GetRef<Var>(v));
+          if (rhs)
+            parent_->RequireScalar(rhs.value(), what, classified_);
+          // Vectorize remaps indices, but retains the original Buffer.
+          // A loop-local definition would dangle in its shape or strides.
+          if (metadata && (v == loop_var_.get() || rhs))
+            parent_->Fail(
+                "expression",
+                what +
+                    " uses a Parallel-local value "
+                    "in view metadata; define the scalar outside T.Parallel");
+        });
+      };
+      for (const auto &index : indices)
+        check(index, false);
+      for (const auto &field : pto::PtoAddressMetadata(buffer, indices))
+        check(field, true);
+    }
+
+  public:
     // One admission entry for every compute-value position (Bind RHS,
     // Evaluate, store value, If condition): whitelist, cast plans, operation
     // types and lane classification. The classification also routes every
@@ -622,6 +672,13 @@ private:
       if (auto reason = pto_analysis::FindUnsupportedExprNode(value)) {
         parent_->Fail("expression", what + ": " + reason.value());
       }
+      PostOrderVisit(value, [&](const ObjectRef &node) {
+        if (const auto *load = node.as<BufferLoadNode>())
+          CheckAddress(load->buffer, load->indices,
+                       mapping_.logical_extent == 0
+                           ? "region-level buffer address"
+                           : "load address");
+      });
       CheckValueCasts(value);
       CheckBinaryOpTypes(value);
       pto_analysis::LaneUseContext ctx = MakeLaneUseContext();
@@ -678,10 +735,9 @@ private:
       return std::nullopt;
     }
 
-    // Per-operation type rules driven by the operands'
-    // lane classification. Uniform+Uniform stays scalar (only the base
-    // dtype and PTO scalar-support are required); any Varying operand
-    // makes the node a vector operation and the VMI op matrix applies.
+  private:
+    // Runtime floating-point operations use the VMI matrix even if both
+    // operands are uniform. Uniform integer calculations can remain scalar.
     // Inner sub-expressions are classified individually, so an int8
     // scalar Mul inside a Varying Add is legal while an int8 vector Mul
     // stays rejected.
@@ -708,7 +764,7 @@ private:
             CheckOneOp(bin->vmi_op, bin->dtype, bin->a, bin->b);
           } else if (const auto *rel =
                          pto::MatchRelational(e, nullptr, nullptr)) {
-            CheckComparison(rel->cmp, bin->a, bin->b);
+            CheckComparison(rel->cmp, bin->a.dtype());
           }
           return;
         }
@@ -772,6 +828,11 @@ private:
           return;
         }
         if (const auto *call = e.as<CallNode>()) {
+          if (call->op.same_as(builtin::if_then_else())) {
+            for (const auto &arg : call->args)
+              check(arg);
+            return;
+          }
           if (pto_analysis::GetPtoBitOp(GetRef<Call>(call)) !=
               pto_analysis::PtoBitOp::kNone) {
             for (const PrimExpr &arg : call->args) {
@@ -821,34 +882,13 @@ private:
       check(expr);
     }
 
-    void CheckComparison(const char *op, const PrimExpr &lhs,
-                         const PrimExpr &rhs) {
-      DataType dtype = lhs.dtype();
-      const bool is_fp8 = pto_analysis::IsSupportedFloat8(dtype);
-      if (!is_fp8 && !pto_analysis::IsFloatFamily(dtype)) {
-        return;
-      }
-      auto ctx = MakeLaneUseContext();
-      std::string why;
-      auto a = pto_analysis::AnalyzeLaneUse(lhs, &ctx, &why);
-      auto b = pto_analysis::AnalyzeLaneUse(rhs, &ctx, &why);
-      if (is_fp8 && (a == pto_analysis::LaneUse::kVarying ||
-                     b == pto_analysis::LaneUse::kVarying)) {
+    void CheckComparison(const char *op, DataType dtype) {
+      if (pto::IsSupportedFloat8(dtype) ||
+          (pto::IsFloatFamily(dtype) && !pto::IsPointFloat(dtype))) {
         std::ostringstream oss;
         oss << op << " comparison on " << dtype
             << " is not supported by vcmp/vcmps; convert to a supported type "
                "explicitly";
-        parent_->Fail("dtype", oss.str());
-      }
-      if (a == pto_analysis::LaneUse::kUniform &&
-          b == pto_analysis::LaneUse::kUniform &&
-          (pto_analysis::ContainsRuntimeValue(lhs) ||
-           pto_analysis::ContainsRuntimeValue(rhs))) {
-        std::ostringstream oss;
-        oss << op << " comparison on " << dtype
-            << " has two lane-uniform operands with a runtime value; "
-               "scalar floating-point comparison inside T.Parallel is not "
-               "supported";
         parent_->Fail("dtype", oss.str());
       }
     }
@@ -872,22 +912,6 @@ private:
                "type explicitly";
         parent_->Fail("dtype", oss.str());
       }
-      if (!pto_analysis::IsFloatFamily(dtype)) {
-        return;
-      }
-      auto ctx = MakeLaneUseContext();
-      std::string why;
-      auto a = pto_analysis::AnalyzeLaneUse(lhs, &ctx, &why);
-      auto b = pto_analysis::AnalyzeLaneUse(rhs, &ctx, &why);
-      if (a == pto_analysis::LaneUse::kUniform &&
-          b == pto_analysis::LaneUse::kUniform) {
-        std::ostringstream oss;
-        oss << op << " on " << dtype
-            << " has two lane-uniform operands with a runtime value; "
-               "runtime floating-point scalar Min/Max inside T.Parallel is not "
-               "supported";
-        parent_->Fail("dtype", oss.str());
-      }
     }
 
     void CheckOneUnaryOp(const char *op_name, DataType dtype,
@@ -907,7 +931,8 @@ private:
                "to float32 explicitly first)";
         parent_->Fail("dtype", oss.str());
       }
-      if (vector_op) {
+      if (vector_op || a == pto::LaneUse::kOneLane ||
+          pto::IsFloatFamily(dtype)) {
         if (!pto_analysis::IsSupportedVectorUnaryOp(op_name, dtype)) {
           std::ostringstream oss;
           oss << op_name << " on " << dtype
@@ -915,16 +940,6 @@ private:
           parent_->Fail("dtype", oss.str());
         }
         return;
-      }
-      if (pto_analysis::IsFloatFamily(dtype) &&
-          pto_analysis::ContainsRuntimeValue(arg)) {
-        std::ostringstream oss;
-        oss << op_name << " on " << dtype
-            << " is a runtime lane-uniform float computation; it stays "
-               "scalar inside SIMD_VF (no scalar float ALU by design). "
-               "Compute it outside the SimdVF region, or wait for the "
-               "gather/scatter milestone for vector write-back";
-        parent_->Fail("dtype", oss.str());
       }
     }
 
@@ -956,7 +971,8 @@ private:
                "to float32 explicitly first)";
         parent_->Fail("dtype", oss.str());
       }
-      if (vector_op) {
+      if (vector_op || pto::IsFloatFamily(dtype) ||
+          a == pto::LaneUse::kOneLane || b == pto::LaneUse::kOneLane) {
         // The node emits a VMI op: apply the operation matrix.
         if (!pto_analysis::IsSupportedVectorBinaryOp(op_name, dtype)) {
           std::ostringstream oss;
@@ -966,23 +982,6 @@ private:
         }
         return;
       }
-      // Lane-uniform stays scalar by design, so a runtime-valued float
-      // computation here runs on the scalar float ALU inside SIMD_VF.
-      // Compile-time constants fold and integer scalars have no such
-      // premise, so only float-family runtime values are rejected.
-      if (pto_analysis::IsFloatFamily(dtype) &&
-          (pto_analysis::ContainsRuntimeValue(lhs) ||
-           pto_analysis::ContainsRuntimeValue(rhs))) {
-        std::ostringstream oss;
-        oss << op_name << " on " << dtype
-            << " is a runtime lane-uniform float computation; it stays "
-               "scalar inside SIMD_VF (no scalar float ALU by design). "
-               "Compute it outside the SimdVF region, or wait for the "
-               "gather/scatter milestone for vector write-back";
-        parent_->Fail("dtype", oss.str());
-      }
-      // Pure scalar op: base dtype legality only (int8 scalar mul is
-      // fine; int24/FP64 still rejected by the base dtype rule).
       if (!pto_analysis::IsSupportedElementDType(dtype)) {
         std::ostringstream oss;
         oss << "scalar " << op_name << " on " << dtype
@@ -1015,25 +1014,8 @@ private:
             parent_->parent_->Fail("dtype", oss.str());
             return;
           }
-          pto_analysis::CastContext context;
-          if (use == pto_analysis::LaneUse::kUniform) {
-            context.value_kind = pto_analysis::CastValueKind::kScalar;
-            context.logical_lanes = 1;
-          } else {
-            context.value_kind = pto_analysis::CastValueKind::kVectorVmi;
-            context.logical_lanes = parent_->mapping_.lanes;
-          }
-          std::string why;
-          auto plan = pto_analysis::PlanValueCast(op, context, &why);
-          if (!plan.has_value()) {
-            std::ostringstream oss;
-            oss << "Cast " << op->value.dtype() << " -> " << op->dtype
-                << " has no supported conversion";
-            if (!why.empty()) {
-              oss << ": " << why;
-            }
-            parent_->parent_->Fail("dtype", oss.str());
-          }
+          parent_->parent_->CheckCast(
+              op, pto::GetCastContext(op, use, parent_->mapping_.lanes));
           // Nested value casts each plan independently; annotations are not
           // computation values and are validated by the planner.
           VisitExpr(op->value);
@@ -1074,10 +1056,27 @@ private:
                             "load/store is not yet supported");
         }
       }
+      // A point write can use an already computed scalar index. Keep
+      // that SSA snapshot instead of expanding the Bind into another load.
+      auto bindings = bind_env_;
+      if (is_write && !mapping_.is_2d && mapping_.logical_extent == 1) {
+        for (const auto &index : indices) {
+          PostOrderVisit(index, [&](const ObjectRef &node) {
+            if (auto var = node.as<Var>();
+                var && bindings.count(var.value()) &&
+                classified_[var.value()]->value ==
+                    static_cast<int>(pto::LaneUse::kUniform))
+              bindings.erase(var.value());
+          });
+        }
+      }
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
             buffer, indices, is_write, loop_var_, mapping_, &analyzer_,
-            bind_env_);
+            bindings);
+        if (buffer->dtype.is_bool() &&
+            (is_write || access.pattern != pto::AccessPattern::kLaneUniform))
+          parent_->RejectBoolAccess(buffer, is_write);
         if (access.pattern != pto_analysis::AccessPattern::kContinuous &&
             access.pattern != pto_analysis::AccessPattern::kLaneUniform) {
           std::ostringstream oss;
@@ -1087,8 +1086,8 @@ private:
           parent_->Fail("memory access", oss.str());
         }
         if (access.pattern == pto_analysis::AccessPattern::kLaneUniform &&
-            is_write) {
-          // Lane-uniform is only a load pattern.
+            is_write && mapping_.logical_extent != 1) {
+          // A single logical iteration has a unique writer.
           std::ostringstream oss;
           oss << "buffer `" << buffer->name
               << "`: lane-uniform stores are not yet supported";
@@ -1106,8 +1105,7 @@ private:
     const pto_analysis::PtoInverseMapping &mapping_;
     arith::Analyzer analyzer_;
     Map<Var, PrimExpr> bind_env_;
-    // Classification recorded at each Bind definition
-    // (0 = uniform, 1 = varying) for this unit.
+    // LaneUse recorded at each Bind definition.
     Map<Var, Integer> classified_;
     // The lexical definition snapshot at the unit's position —
     // params, buffer data pointers, and every definition (outer loop
@@ -1240,7 +1238,7 @@ private:
     // Shared region scan: same implementation as Vectorize.
     const Stmt &region = op->body;
     pto_analysis::PtoRegionScan scan = pto_analysis::ScanPtoRegion(region);
-    if (!scan.has_any_parallel) {
+    if (!scan.NeedsConversion()) {
       // Pure hand-written VMI region (possibly with control flow): skipped
       // entirely; no lanes annotation required.
       defs_ = std::move(saved);
@@ -1268,6 +1266,8 @@ private:
 
     // Per-unit checks in order (multiple sequential units OK) against the
     // lexical definition snapshot at each unit's position.
+    region_values_.clear();
+    masked_ = false;
     size_t next_unit = 0;
     WalkRegion(region, units, lanes, &next_unit);
     ICHECK(next_unit == units.size())
@@ -1398,21 +1398,166 @@ private:
     unit_visitor(body_to_verify);
   }
 
-  // Walk the converting region in statement order, mirroring the wrapper
-  // kinds DiscoverUnits descends (For/SeqStmt/AttrStmt/SBlock/
-  // SBlockRealize). Definitions before a unit (flat binds, serial loop
-  // vars, allocations) are registered as encountered so each unit is
-  // verified against the environment at its position. Parallel Fors are
-  // the discovered units themselves; IfThenElse/While cannot contain
-  // units (the scan rejected that), and unit bodies belong to the
-  // UnitVisitor. General expression legality is not re-checked here: the
-  // frontend/TIR checks own it, and the unit visitor classifies every
-  // expression it converts.
+  // Use the same conversion contract in value expressions and at scalar
+  // use sites. In particular, no scalar instruction can silently drop an
+  // explicit rounding or saturation request.
+  void CheckCast(const CastNode *op, const pto::CastContext &context) {
+    if (op->dtype.is_bool() && !op->value.dtype().is_bool())
+      Fail("dtype", "numeric-to-bool Cast requires an explicit "
+                    "nonzero comparison (x != 0)");
+    if (op->value.dtype().is_bool() && !op->dtype.is_bool()) {
+      if (!op->annotations.empty())
+        Fail("dtype", "bool-to-numeric Cast selects 1 or 0 and "
+                      "does not accept conversion options");
+      if (!pto::IsSupportedElementDType(op->dtype) ||
+          pto::IsSupportedFloat8(op->dtype))
+        Fail("dtype", "unsupported boolean to numeric conversion");
+      return;
+    }
+
+    std::string why;
+    auto plan = pto_analysis::PlanValueCast(op, context, &why);
+    if (!plan.has_value()) {
+      std::ostringstream oss;
+      oss << "Cast " << op->value.dtype() << " -> " << op->dtype
+          << " has no supported conversion";
+      if (!why.empty()) {
+        oss << ": " << why;
+      }
+      Fail("dtype", oss.str());
+    }
+  }
+
+  // A one-element register has a scalar TIR dtype, but cannot feed a scalar
+  // instruction. Check the complete expression, including aliases and casts.
+  void RequireScalar(const PrimExpr &expr, const std::string &what,
+                     const Map<Var, Integer> &values, bool shell = false) {
+    PostOrderVisit(expr, [&](const ObjectRef &node) {
+      // PostOrderVisit already checks the subscript expressions. A load
+      // in a condition, loop bound or another view can hide further casts
+      // in its own address metadata.
+      if (const auto *load = node.as<BufferLoadNode>()) {
+        if (pto::IsSupportedFloat8(load->dtype))
+          Fail("expression",
+               what + " requires a scalar, got a one-lane FP8 register");
+        for (const auto &field :
+             pto::PtoAddressMetadata(load->buffer, load->indices))
+          RequireScalar(field, "region-level buffer address", values);
+        return;
+      }
+      if (const auto *v = node.as<VarNode>()) {
+        auto info = values.Get(GetRef<Var>(v));
+        if (!info ||
+            info.value()->value != static_cast<int>(pto::LaneUse::kOneLane))
+          return;
+      } else if (const auto *cast = node.as<CastNode>()) {
+        if (const auto *load = cast->value.as<BufferLoadNode>();
+            load && load->predicate.defined())
+          return; // Preserve the existing predicate diagnostic in codegen.
+        if (!pto::IsPointCast(cast) &&
+            !pto::IsSupportedFloat8(cast->value.dtype())) {
+          // Plain address arithmetic may include compiler-generated int64
+          // casts outside the compute type matrix. Validate explicit options
+          // and Boolean semantics without restricting these conversions.
+          if (!cast->annotations.empty() || cast->dtype.is_bool())
+            CheckCast(cast, {pto::CastValueKind::kScalar, 1});
+          return;
+        }
+      } else if (const auto *e = node.as<PrimExprNode>()) {
+        PrimExpr value = GetRef<PrimExpr>(e);
+        PrimExpr lhs;
+        const bool float_condition =
+            pto::MatchRelational(value, &lhs, nullptr) &&
+            pto::IsFloatFamily(lhs.dtype()) && pto::ContainsRuntimeValue(value);
+        const auto *call = value.as<CallNode>();
+        // A mask guards the eventual store, never evaluation of its address
+        // or loop bounds. A scalar result type proves nothing about effects.
+        if (call && !pto::IsSupportedScalarCall(call) &&
+            !pto::IsPointArithmetic(value)) {
+          const auto *op = call->op.as<OpNode>();
+          const std::string name = op ? std::string(op->name) : "indirect call";
+          if (name != "tl.infinity" && name != "tir.infinity")
+            Fail(shell ? "loop structure" : "expression",
+                 what +
+                     " requires a supported lane-uniform scalar call, got `" +
+                     name + "`");
+        }
+        const bool float_result =
+            pto::IsFloatFamily(value.dtype()) &&
+            (value.as<MinNode>() || value.as<MaxNode>() ||
+             value.as<SelectNode>() ||
+             (call && call->op.same_as(builtin::if_then_else())));
+        if (!float_condition && !float_result && !pto::IsPointArithmetic(value))
+          return;
+      } else {
+        return;
+      }
+      const std::string reason =
+          shell ? ": shell bounds must not reference vector values"
+                : " requires a scalar";
+      PrimExpr source = Downcast<PrimExpr>(node);
+      std::ostringstream msg;
+      msg << what << reason << ". `" << source << "` is "
+          << (source.dtype().is_bool() ? "Mask1" : "a VMI value (OneLaneVmi)")
+          << ". Store it to UB and reload it as a scalar of the same type";
+      Fail(shell ? "loop structure" : "expression", msg.str());
+    });
+  }
+
+  void CheckRegionAddress(const Buffer &buffer,
+                          const Array<PrimExpr> &indices) {
+    for (const auto &index : indices)
+      RequireScalar(index, "region-level buffer address", region_values_);
+    for (const auto &field : pto::PtoAddressMetadata(buffer, indices))
+      RequireScalar(field, "region-level buffer address", region_values_);
+  }
+
+  // Outside a parallel unit all ordinary loads have a single address.
+  // Reuse the exact same expression admission, conversion and operand checks.
+  pto::LaneUse CheckRegionValue(const PrimExpr &expr) {
+    // No Parallel axis here. The empty mapping (logical_extent == 0)
+    // makes a UB read a single address, independent of any previous unit.
+    pto::PtoInverseMapping mapping;
+    mapping.lanes = current_lanes_;
+    if (pto::IsExplicitSIMDCall(expr)) {
+      if (masked_)
+        Fail("expression",
+             "explicit SIMD cannot execute under a dynamic Mask1");
+      return pto::LaneUse::kUniform;
+    }
+    Var no_axis;
+    UnitVisitor check(this, no_axis, mapping, defs_);
+    return check.CheckComputeValue(expr, "region expression");
+  }
+
+  void RejectBoolAccess(const Buffer &buffer, bool write) {
+    Fail("memory access", std::string("bool UB ") + (write ? "write" : "read") +
+                              " of " + std::string(buffer->name) +
+                              " requires a single scalar address and value "
+                              "outside masked writes. "
+                              "Use T.bind for a predicate or store 0/1 in an "
+                              "int32 UB and compare with zero");
+  }
+
+  // Keep Bind provenance in the same lexical scope as its definition.
   void WalkRegion(const Stmt &stmt, const std::vector<For> &units,
                   int64_t lanes, size_t *next_unit) {
+    auto saved = region_values_;
+    WalkRegionStmt(stmt, units, lanes, next_unit);
+    if (!stmt.as<BindNode>())
+      region_values_ = std::move(saved);
+  }
+
+  void WalkRegionStmt(const Stmt &stmt, const std::vector<For> &units,
+                      int64_t lanes, size_t *next_unit) {
     if (const auto *for_node = stmt.as<ForNode>()) {
-      if (for_node->kind == ForKind::kParallel &&
-          !pto_analysis::UsesExplicitSIMD(for_node->body)) {
+      if (for_node->kind == ForKind::kParallel) {
+        if (pto::UsesExplicitSIMD(for_node->body)) {
+          if (masked_)
+            Fail("loop structure",
+                 "explicit SIMD cannot execute under a dynamic Mask1");
+          return;
+        }
         ICHECK(*next_unit < units.size() && units[*next_unit].get() == for_node)
             << "[VerifyParallelToPTO] internal error: region walk and "
                "unit scan disagree on unit order";
@@ -1420,15 +1565,22 @@ private:
         ++*next_unit;
         return;
       }
+      RequireScalar(for_node->min, "serial loop min", region_values_);
+      RequireScalar(for_node->extent, "serial loop extent", region_values_);
+      if (for_node->step)
+        RequireScalar(for_node->step.value(), "serial loop step",
+                      region_values_);
       std::set<const VarNode *> saved = defs_;
       defs_.insert(for_node->loop_var.get());
       WalkRegion(for_node->body, units, lanes, next_unit);
       defs_ = std::move(saved);
       return;
     }
-    if (stmt.as<AssertStmtNode>() != nullptr) {
-      // No body and no definitions; an assertion inside a unit stays rejected
-      // by the unit statement visitor.
+    if (const auto *assertion = stmt.as<AssertStmtNode>()) {
+      if (masked_)
+        Fail("loop structure", "assert cannot execute under a dynamic Mask1");
+      RequireScalar(assertion->condition, "region-level assert condition",
+                    region_values_);
       return;
     }
     if (const auto *seq = stmt.as<SeqStmtNode>()) {
@@ -1438,7 +1590,11 @@ private:
       return;
     }
     if (const auto *attr = stmt.as<AttrStmtNode>()) {
-      // The body is a nested statement scope.
+      if (auto expr = attr->node.try_cast<PrimExpr>())
+        RequireScalar(expr.value(), "region-level AttrStmt metadata",
+                      region_values_);
+      RequireScalar(attr->value, "region-level AttrStmt metadata",
+                    region_values_);
       std::set<const VarNode *> saved = defs_;
       WalkRegion(attr->body, units, lanes, next_unit);
       defs_ = std::move(saved);
@@ -1469,6 +1625,9 @@ private:
       return;
     }
     if (const auto *bind = stmt.as<BindNode>()) {
+      auto use = CheckRegionValue(bind->value);
+      if (use == pto::LaneUse::kOneLane)
+        region_values_.Set(bind->var, Integer(static_cast<int>(use)));
       defs_.insert(bind->var.get());
       return;
     }
@@ -1480,27 +1639,55 @@ private:
       defs_.insert(decl->buffer->data.get());
       return;
     }
-    if (stmt.as<BufferStoreNode>() != nullptr ||
-        stmt.as<EvaluateNode>() != nullptr) {
+    if (const auto *store = stmt.as<BufferStoreNode>()) {
+      CheckRegionAddress(store->buffer, store->indices);
+      auto use = CheckRegionValue(store->value);
+      if (masked_ || use == pto::LaneUse::kOneLane) {
+        if (store->buffer->dtype.is_bool())
+          RejectBoolAccess(store->buffer, true);
+        if (!pto::IsSupportedElementDType(store->buffer->dtype))
+          Fail("dtype", "a masked or one-lane write requires a supported UB "
+                        "element type");
+        if (masked_ && pto::IsSupportedFloat8(store->buffer->dtype) &&
+            use == pto::LaneUse::kUniform)
+          Fail("dtype", "masked FP8 write requires a VMI value");
+        if (store->predicate.defined())
+          Fail("memory access", "predicated one-lane stores are unsupported");
+      }
+      return;
+    }
+    if (const auto *eval = stmt.as<EvaluateNode>()) {
+      CheckRegionValue(eval->value);
       return;
     }
     if (const auto *ite = stmt.as<IfThenElseNode>()) {
-      // A Parallel under control flow is rejected by ScanPtoRegion, so
-      // the branches carry plain statements only; branch-local
-      // definitions must not leak to later siblings.
+      const bool parent = masked_;
+      auto condition = CheckRegionValue(ite->condition);
+      masked_ = parent || condition == pto::LaneUse::kOneLane;
+      auto values = region_values_;
       {
         std::set<const VarNode *> saved = defs_;
         WalkRegion(ite->then_case, units, lanes, next_unit);
         defs_ = std::move(saved);
       }
+      region_values_ = values;
       if (ite->else_case.defined()) {
         std::set<const VarNode *> saved = defs_;
         WalkRegion(ite->else_case.value(), units, lanes, next_unit);
         defs_ = std::move(saved);
       }
+      region_values_ = std::move(values);
+      masked_ = parent;
       return;
     }
     if (const auto *while_node = stmt.as<WhileNode>()) {
+      if (masked_)
+        Fail("loop structure",
+             "while cannot execute under an outer dynamic Mask1");
+      if (CheckRegionValue(while_node->condition) != pto::LaneUse::kUniform)
+        Fail("expression", "region-level While condition requires a scalar "
+                           "(Scalar Bool), got Mask1. Store numeric data to UB "
+                           "and reload it as a scalar of the same type");
       std::set<const VarNode *> saved = defs_;
       WalkRegion(while_node->body, units, lanes, next_unit);
       defs_ = std::move(saved);
@@ -1513,6 +1700,8 @@ private:
   // function-wide external-def union, which missed scoped definitions
   // (blockIdx, outer/VF-internal binds) and leaked sibling-scope loop
   // vars into every unit.
+  Map<Var, Integer> region_values_;
+  bool masked_ = false;
   std::set<const VarNode *> defs_;
   // Target Vars of the handle-valued Binds seen anywhere in the function
   // (collected function-wide by CollectHandleBindTargets). A buffer declared

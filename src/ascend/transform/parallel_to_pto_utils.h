@@ -46,6 +46,7 @@ namespace pto {
 /*! Explicit legacy SIMD instructions already operate on vector blocks.
  * Their containing Parallel nest retains its pre-VMI treatment. */
 bool UsesExplicitSIMD(const Stmt &stmt);
+bool IsExplicitSIMDCall(const PrimExpr &expr);
 
 /*!
  * \brief Classification of one buffer access against the lane mapping.
@@ -305,11 +306,20 @@ PtoBitOp GetPtoBitOp(const tirx::Call &call);
  * the Vectorize pass performs (no new algebraic simplification). */
 enum class LaneUse {
   kUniform, ///< stays scalar under the current conversion rules
-  kVarying, ///< needs a vector value (incl. the loop index as a value)
+  kVarying, ///< needs a full-width vector or branch mask
+  kOneLane, ///< one VMI data element or predicate, never a scalar
   kUnknown, ///< cannot analyze; caller must reject with the reason
 };
 
 std::string LaneUseToString(LaneUse use);
+
+// A fixed-address f16/bf16/f32 UB read stays scalar until a VMI consumer needs
+// it. In particular a bit reinterpretation alone does not promote the load.
+bool IsPointFloat(DataType type);
+bool IsPointCast(const CastNode *cast);
+bool IsPointArithmetic(const PrimExpr &expr);
+bool UsePointLoad(const Buffer &buffer, int64_t extent);
+CastContext GetCastContext(const CastNode *cast, LaneUse input, int64_t lanes);
 
 /*! Analysis context for AnalyzeLaneUse: the unit's loop var, inverse
  * mapping and analyzer, the bind-definition environment, a cache of
@@ -324,7 +334,7 @@ struct LaneUseContext {
   PtoInverseMapping mapping;
   arith::Analyzer *analyzer = nullptr;
   Map<Var, PrimExpr> bind_env;
-  Map<Var, Integer> classified; // bind var -> 0 uniform / 1 varying
+  Map<Var, Integer> classified; // bind var -> LaneUse
   /*! Known external scalar vars: vars outside the unit that are
    * legitimately defined. A var that is neither in bind_env nor here is
    * *undefined* -> Unknown, not Uniform. */
@@ -337,8 +347,8 @@ struct LaneUseContext {
 
 /*! Classify \p expr bottom-up. Constants and *known*
  * external scalar vars are Uniform; the loop var as a value is Varying;
- * BufferLoad goes through AnalyzeBufferAccess (uniform load -> Uniform,
- * continuous -> Varying); Add/Mul/Cast propagate operands; original Bind
+ * single-iteration float UB reads and uniform float arithmetic produce
+ * OneLane. Shared float comparisons produce one-element masks. Bind
  * vars use their recorded classification (on-demand analysis is guarded
  * by the visiting set and budget; cycles and exhaustion -> Unknown).
  * \p reason is filled on kUnknown. */
@@ -369,7 +379,8 @@ LaneUse AnalyzeLaneUseMeta(const PrimExpr &expr, LaneUseContext *ctx,
  *    vcvt NOSAT. All 36 supported pairs are represented; no consumer-layout
  *    feasibility is guessed here;
  *  - VMI floating-point conversions select attributes per type pair and
- *    use integer steps where A5 lacks a direct conversion.
+ *    use integer steps where A5 lacks a direct conversion. Logical widths
+ *    1, 64, 128 and 256 share the type and attribute matrix.
  *
  * `cast` carries the backend annotations written by the frontend cast
  * helpers (rounding mode, saturation flag, stochastic rbits operand). They
@@ -400,8 +411,10 @@ struct PtoRegionScan {
   std::string issue;
   /*! True when the region contains a Parallel requiring lane conversion
    * (directly or under wrappers). Explicit legacy SIMD nests are excluded;
-   * regions with no converting Parallel retain their hand-written behavior. */
+   * a VF with only ordinary point math is also converted. */
   bool has_any_parallel = false;
+  bool has_point_math = false;
+  bool NeedsConversion() const { return has_any_parallel || has_point_math; }
 };
 
 /*! Scan a SIMD_VF region body (the SBlock's body, including any scope

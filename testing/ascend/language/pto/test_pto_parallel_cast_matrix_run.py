@@ -14,7 +14,7 @@ Coverage:
   target) for representative 8/16-bit sources;
 * one tail extent (2VL+17) with padded physical source and output sentinels;
 * scalar (lane-uniform load) integer runtime casts and a scalar literal cast;
-* the scalar-float expected backend rejection.
+* lane-uniform floating-point conversion followed by broadcast.
 """
 
 import os
@@ -430,14 +430,11 @@ def test_scalar_integer_literal_cast(npu):
 
 
 @pytest.mark.pto
-def test_scalar_float_cast_rejected_by_device_compiler(npu):
-    """The BiSheng device compiler rejects scalar float casts in an AIV loop.
-
-    PTODSL, VPTO and LLVM emission support these conversions. The device
-    compiler reports "Unsupported scalar instruction in AIV loop" with or
-    without the value-Cast planner. This test checks that rejection; the
-    scalar planner preserves the existing cast semantics.
-    """
-    with pytest.raises(Exception) as excinfo:
-        tilelang.compile(_scalar_cast_kernel("float32", "float16", 128), target="pto", out_idx=-1)
-    assert "Unsupported scalar instruction in AIV loop" in str(excinfo.value)
+def test_uniform_float_cast_on_device(npu):
+    kernel = tilelang.compile(_scalar_cast_kernel("float32", "float16", 128), target="pto", out_idx=-1)
+    for value in (1 + 3 / 4096, -70000.0, 70000.0):
+        source = torch.zeros(32, dtype=torch.float32)
+        source[0] = value
+        got = kernel(source.to(npu)).cpu()
+        expected = source[0].clamp(-65504, 65504).half().expand(128)
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
