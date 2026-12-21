@@ -217,6 +217,20 @@ struct PtoInverseMapping {
  * missing, has an unsupported shape, or cannot be inverted. */
 PtoInverseMapping InvertPtoLaneLayout(const For &loop);
 
+bool IsPtoShuffle(const Call &call);
+bool ContainsPtoShuffle(const ObjectRef &node);
+
+/*! Shuffle indices are relative to a SIMD VF chunk. */
+struct PtoShufflePlan {
+  bool within_width;
+  bool identity;
+};
+
+PtoShufflePlan PlanPtoShuffle(const Call &call,
+                              const PtoInverseMapping &mapping,
+                              const Map<Var, PrimExpr> &bind_env,
+                              arith::Analyzer *scope);
+
 /*! Validate a packed FP4 contiguous access (even start/strides/allocation). */
 void CheckPtoFp4Access(const MemoryAccess &access,
                        const PtoInverseMapping &mapping,
@@ -760,6 +774,7 @@ struct PtoRegionScan {
    * A region without Parallel, direct reduce or fill/clear remains on the
    * existing hand-written VMI path. */
   bool has_any_parallel = false;
+  bool has_shuffle = false;
   /*! True when a direct reduce occurs anywhere in the region. */
   bool has_direct_reduce = false;
   /*! True when a region-level fill/clear occurs in the region. */

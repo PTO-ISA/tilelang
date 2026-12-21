@@ -98,7 +98,8 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
         }
         bool result = false;
         PostOrderVisit(expr, [&](const ObjectRef &node) {
-          if (node.as<BufferLoadNode>()) {
+          auto call = node.as<Call>();
+          if (node.as<BufferLoadNode>() || (call && IsPtoShuffle(*call))) {
             result = true;
           } else if (const auto *vn = node.as<VarNode>()) {
             Var var = GetRef<Var>(vn);
@@ -185,6 +186,8 @@ bool NeedsVmiIndexValue(const PrimExpr &expr, const PtoInverseMapping &mapping,
     PreOrderVisit(current, [&](const ObjectRef &node) {
       if (auto part = node.as<PrimExpr>())
         found |= IsPtoFloatToIndex(*part);
+      if (auto call = node.as<Call>())
+        found |= IsPtoShuffle(*call);
       if (auto load = node.as<BufferLoadNode>())
         found |= mapping.vmi_registers.count(load->buffer->data.get()) != 0;
       if (auto var = node.as<Var>()) {
@@ -245,7 +248,10 @@ static bool CheckAddressExpr(const PrimExpr &expr,
       }
       Call call = GetRef<Call>(op);
       if (CheckPtoValueCall(call)) {
-        ExprVisitor::VisitExpr_(op);
+        // Shuffle operands are compute values verified by the unit visitor.
+        if (!IsPtoShuffle(call)) {
+          ExprVisitor::VisitExpr_(op);
+        }
         return;
       }
       const auto *op_node = op->op.as<OpNode>();
@@ -434,6 +440,12 @@ private:
     return MakeSymbol(op->dtype, uniform);
   }
 
+  PrimExpr VisitExpr_(const CallNode *op) final {
+    if (IsPtoShuffle(GetRef<Call>(op)))
+      return MakeSymbol(op->dtype, false);
+    return ExprMutator::VisitExpr_(op);
+  }
+
   PrimExpr AtLaneZero(const PrimExpr &value) const {
     return SubstituteVar(value, mapping_.lane_var.get(),
                          make_zero(mapping_.lane_var.dtype()));
@@ -554,6 +566,9 @@ private:
     Call call = GetRef<Call>(op);
     if (!CheckPtoValueCall(call)) {
       return VisitExprDefault_(op);
+    }
+    if (IsPtoShuffle(call)) {
+      return true;
     }
     bool requires_vmi = false;
     for (const PrimExpr &arg : call->args) {

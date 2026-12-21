@@ -204,6 +204,11 @@ private:
       }
       StmtExprVisitor::VisitStmt_(op);
     }
+    void VisitStmt_(const BindNode *op) final {
+      in_value_ = true;
+      VisitExpr(op->value);
+      in_value_ = false;
+    }
     void VisitStmt_(const BufferStoreNode *op) final {
       CheckScope(op->buffer, /*is_write=*/true);
       // The base visitor skips BufferStore.predicate
@@ -213,19 +218,36 @@ private:
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
       }
-      StmtExprVisitor::VisitStmt_(op);
+      in_value_ = true;
+      VisitExpr(op->value);
+      in_value_ = pto::IsOrdinaryUbScope(op->buffer.scope());
+      for (const PrimExpr &index : op->indices)
+        VisitExpr(index);
+      in_value_ = false;
     }
     void VisitExpr_(const BufferLoadNode *op) final {
       CheckScope(op->buffer, /*is_write=*/false);
+      bool saved = in_value_;
+      in_value_ = false;
       // Same gap for BufferLoad.predicate (expr_functor.cc:36);
       // indices stay with the base visitor.
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
       }
+      in_value_ = saved && pto::IsOrdinaryUbScope(op->buffer.scope());
       StmtExprVisitor::VisitExpr_(op);
+      in_value_ = saved;
     }
     void VisitExpr_(const CallNode *op) final {
       Call call = GetRef<Call>(op);
+      if (pto::IsPtoShuffle(call)) {
+        if (!in_parallel_ || !in_value_)
+          parent_->Fail("shuffle position",
+                        "shuffle requires a Bind, store, UB index or reducer "
+                        "contribution inside an automatic SIMD_VF T.Parallel");
+        StmtExprVisitor::VisitExpr_(op);
+        return;
+      }
       if (pto_analysis::IsPtoDirectReduce(call) ||
           pto_analysis::IsPtoFill(call)) {
         parent_->Fail("tileop position",
@@ -393,6 +415,7 @@ private:
     VerifyParallelToPTOImpl *parent_;
     const std::set<const VarNode *> &outer_defs_;
     bool in_parallel_ = false;
+    bool in_value_ = false;
   };
 
   // ------------------------------------------------------------------
@@ -438,6 +461,19 @@ private:
 
     void VisitExpr_(const CallNode *op) final {
       Call call = GetRef<Call>(op);
+      if (pto::IsPtoShuffle(call)) {
+        // Reject before Legalize turns a branch into an eager Select.
+        if (!contexts_.empty())
+          parent_->Fail("shuffle participation",
+                        "conditional shuffle is unsupported in " +
+                            contexts_.back());
+        StmtExprVisitor::VisitExpr_(op);
+        return;
+      }
+      if (call->op.same_as(builtin::if_then_else()) &&
+          pto::ContainsPtoShuffle(call))
+        parent_->Fail("shuffle participation",
+                      "conditional shuffle under if_then_else is unsupported");
       if (pto_analysis::GetPtoBitOp(call) != pto_analysis::PtoBitOp::kNone ||
           pto_analysis::GetPtoMaskLogicOp(call) ||
           call->op.same_as(tl::ascend_fdiv()) ||
@@ -1272,6 +1308,21 @@ private:
         }
         if (const auto *call = e.as<CallNode>()) {
           Call value_call = GetRef<Call>(call);
+          if (pto::IsPtoShuffle(value_call)) {
+            try {
+              pto::PlanPtoShuffle(value_call, mapping_, bind_env_,
+                                  parent_->analyzer_);
+            } catch (const pto::PtoAnalysisError &err) {
+              parent_->Fail("shuffle", err.what());
+            }
+            for (const PrimExpr &arg : call->args)
+              check(arg);
+            auto ctx = MakeLaneUseContext();
+            if (pto::AnalyzeLaneUse(call->args[1], &ctx, nullptr) ==
+                pto::LaneUse::kUniform)
+              pto::CheckBroadcastDType(call->dtype, "uniform shuffle source");
+            return;
+          }
           if (pto_analysis::GetPtoBitOp(value_call) !=
                   pto_analysis::PtoBitOp::kNone ||
               pto_analysis::GetPtoMaskLogicOp(value_call)) {
@@ -1506,8 +1557,10 @@ private:
           }
           if (auto value = node.as<PrimExpr>()) {
             const auto *cast = value->as<CastNode>();
+            const auto call = node.as<Call>();
             if (!pto_analysis::IsFloatFamily(value->dtype()) &&
-                !(cast && pto_analysis::IsFloatFamily(cast->value.dtype()))) {
+                !(cast && pto_analysis::IsFloatFamily(cast->value.dtype())) &&
+                !(call && pto::IsPtoShuffle(*call))) {
               return true;
             }
             CheckComputeValue(*value, "address value");
@@ -1721,6 +1774,13 @@ private:
   // definitions can no longer leak in and legitimately-defined outer
   // scalars (blockIdx, outer binds) are no longer rejected.
   // ------------------------------------------------------------------
+  void VisitExpr_(const CallNode *op) final {
+    if (pto::IsPtoShuffle(GetRef<Call>(op)))
+      Fail("shuffle position",
+           "shuffle requires an automatic SIMD_VF T.Parallel");
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
   void VisitStmt_(const ForNode *op) final {
     pto_analysis::ScopedPtoLoopBounds loop_bounds(analyzer_, GetRef<For>(op));
     if (op->kind != ForKind::kParallel) {
@@ -1893,6 +1953,9 @@ private:
     // Shared region scan: same implementation as Vectorize.
     const Stmt &region = op->body;
     pto_analysis::PtoRegionScan scan = pto_analysis::ScanPtoRegion(region);
+    if (!scan.has_any_parallel && scan.has_shuffle)
+      Fail("shuffle position",
+           "shuffle requires an automatic SIMD_VF T.Parallel");
     if (!scan.has_any_parallel && !scan.has_direct_reduce && !scan.has_fill &&
         !scan.has_region_float_math) {
       // Pure hand-written VMI region (possibly with control flow): skipped
