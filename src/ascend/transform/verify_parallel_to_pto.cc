@@ -1245,7 +1245,7 @@ private:
           if (masked_)
             Fail("memory access", "scalar local write under a dynamic Mask1: " +
                                       store->buffer->name);
-          if (use.IsPoint())
+          if (use.IsPoint() && !pto::CanCopyFP8ToScalar(store))
             Fail("expression", "cannot store OneLaneVmi in a scalar local: " +
                                    store->buffer->name +
                                    ". Use T.bind or write to UB");

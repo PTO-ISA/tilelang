@@ -878,6 +878,14 @@ bool UsePointLoad(const Buffer &buffer, int64_t extent) {
          (buffer.scope() == "shared" || buffer.scope() == "shared.dyn");
 }
 
+bool CanCopyFP8ToScalar(const BufferStoreNode *store) {
+  const auto *load = store->value.as<BufferLoadNode>();
+  return load && !load->predicate.defined() && IsSupportedFloat8(load->dtype) &&
+         load->dtype == store->buffer->dtype &&
+         (load->buffer.scope() == "shared" ||
+          load->buffer.scope() == "shared.dyn");
+}
+
 bool IsPointCast(const CastNode *cast) {
   DataType from = cast->value.dtype(), to = cast->dtype;
   return from != to && !IsSupportedFloat8(from) &&

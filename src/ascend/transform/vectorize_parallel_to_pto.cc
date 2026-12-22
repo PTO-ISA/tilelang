@@ -512,13 +512,17 @@ private:
     auto plan = Plan(op->value);
     if (auto slot = promoted_.Get(op->buffer->data))
       return InitializePrivateSlot(slot.value(), plan);
-    PrimExpr value = EmitValue(plan, &pre);
     if (storage_.IsOrdinary(op->buffer)) {
-      ICHECK(!region_mask_ && plan.result.IsScalar());
+      ICHECK(!region_mask_);
+      if (pto::CanCopyFP8ToScalar(op))
+        return GetRef<Stmt>(op);
+      ICHECK(plan.result.IsScalar());
+      PrimExpr value = EmitValue(plan, &pre);
       if (BroadcastBits(value).defined())
         bit_slots_.insert(op->buffer->data.get());
       return SeqStmt::Flatten(pre, BufferStore(op->buffer, value, op->indices));
     }
+    PrimExpr value = EmitValue(plan, &pre);
     if (!region_mask_.has_value()) {
       if (plan.result.IsPoint())
         return SeqStmt::Flatten(pre,

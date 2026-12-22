@@ -110,9 +110,8 @@ def rejected_kernel(kind, dtype="float32", shape=(1,)):
             b = T.alloc_shared((64,), dtype)
             T.copy(A, a)
             with T.SimdVF(lanes=64):
-                if kind == "broadcast":
-                    ext = T.alloc_local((1,), dtype)
-                    ext[0] = a[0]
+                ext = T.alloc_local((1,), dtype)
+                ext[0] = a[0]
                 for i in T.Parallel(64):
                     if kind == "var":
                         acc = T.alloc_var(dtype)
@@ -162,7 +161,7 @@ def test_ordinary_storage_rejects_invalid_access(kind, shape, reason):
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
 def test_fp8_array_copy_and_broadcast_admission(dtype):
     assert "pto.vmi.vload" in _lower(rejected_kernel("local", dtype)).kernel_source
-    _assert_verify_rejects(rejected_kernel("broadcast", dtype), "cannot store OneLaneVmi in a scalar local: ext")
+    _assert_verify_rejects(rejected_kernel("broadcast", dtype), "unsupported scalar-to-vector broadcast dtype")
 
 
 def test_singleton_private_store_uses_one_lane_mask():
@@ -1068,3 +1067,22 @@ def test_loop_carried_scalar_float_join(reset, dynamic):
         _lower(main)
     else:
         _assert_verify_rejects(main, "conditional floating-point assignment")
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+def test_fp8_bound_register_cannot_initialize_scalar(dtype):
+    @T.prim_func
+    def main(A: T.Tensor((64,), dtype), Out: T.Tensor((64,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), dtype)
+            b = T.alloc_shared((64,), dtype)
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                ext = T.alloc_local((1,), dtype)
+                saved = T.bind(a[0])
+                ext[0] = saved
+                for i in T.Parallel(64):
+                    b[i] = a[i]
+            T.copy(b, Out)
+
+    _assert_verify_rejects(main, "cannot store OneLaneVmi in a scalar local: ext")

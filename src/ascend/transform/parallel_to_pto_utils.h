@@ -388,6 +388,10 @@ bool IsPointCast(const CastNode *cast);
 bool RequiresPointValue(const PrimExpr &expr);
 bool UsePointLoad(const Buffer &buffer, int64_t extent);
 
+// An unmasked scalar slot can copy the original UB element directly.
+// A computed or bound one-lane register cannot follow this path.
+bool CanCopyFP8ToScalar(const BufferStoreNode *store);
+
 /*! Decide the conversion plan for a value Cast. This is the single admission
  * point for every Cast on the vectorize path; the shared analysis passes
  * an explicit CastContext for both passes.
