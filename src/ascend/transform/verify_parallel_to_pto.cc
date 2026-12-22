@@ -673,11 +673,17 @@ private:
         parent_->Fail("expression", what + ": " + reason.value());
       }
       PostOrderVisit(value, [&](const ObjectRef &node) {
-        if (const auto *load = node.as<BufferLoadNode>())
+        if (const auto *load = node.as<BufferLoadNode>()) {
+          // Outside Parallel only FP8 loads become unconditional VMI loads.
+          // Other scalar loads keep their predicates for codegen.
+          if (mapping_.logical_extent == 0 &&
+              pto::IsSupportedFloat8(load->dtype))
+            VerifyAccessPredicate(load->buffer, load->predicate);
           CheckAddress(load->buffer, load->indices,
                        mapping_.logical_extent == 0
                            ? "region-level buffer address"
                            : "load address");
+        }
       });
       CheckValueCasts(value);
       CheckBinaryOpTypes(value);
@@ -1031,8 +1037,8 @@ private:
       checker(expr);
     }
 
-    void VerifyAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
-                      bool is_write, const Optional<PrimExpr> &predicate) {
+    void VerifyAccessPredicate(const Buffer &buffer,
+                               const Optional<PrimExpr> &predicate) {
       if (predicate.defined()) {
         // Check references before simplification can erase them. Use only
         // the expression itself, without Bind substitution or loop ranges.
@@ -1056,6 +1062,11 @@ private:
                             "load/store is not yet supported");
         }
       }
+    }
+
+    void VerifyAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
+                      bool is_write, const Optional<PrimExpr> &predicate) {
+      VerifyAccessPredicate(buffer, predicate);
       // A point write can use an already computed scalar index. Keep
       // that SSA snapshot instead of expanding the Bind into another load.
       auto bindings = bind_env_;

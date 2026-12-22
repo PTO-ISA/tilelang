@@ -401,15 +401,20 @@ private:
         load && !load->predicate.defined() &&
         pto::UsePointLoad(load->buffer,
                           in_unit_ ? unit_mapping_.logical_extent : 1))
-      return PointLoad(load->buffer, load->indices, pre);
+      return PointLoad(load, load->indices, pre);
     return EmitBind(
         "point",
         Call(value.dtype(), VmiOp("vbrc"), {value}, {{"size", Integer(1)}}),
         pre);
   }
 
-  PrimExpr PointLoad(const Buffer &buffer, const Array<PrimExpr> &indices,
+  PrimExpr PointLoad(const BufferLoadNode *load, const Array<PrimExpr> &indices,
                      Array<Stmt> *pre) {
+    // A one-element vload cannot carry the source access predicate.
+    ICHECK(!load->predicate.defined() ||
+           is_one(arith::Analyzer().Simplify(load->predicate.value())))
+        << "[VectorizeParallelToPTO] cannot drop a non-trivial load predicate";
+    const Buffer &buffer = load->buffer;
     PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
                         {BufferLoad(buffer, indices), Integer(1), Integer(1)});
     return EmitBind("point_load",
@@ -1259,7 +1264,7 @@ private:
     if (const auto *load = expr.as<BufferLoadNode>()) {
       if (!in_unit_) {
         if (pto::IsSupportedFloat8(load->dtype))
-          return PointLoad(load->buffer, load->indices, pre);
+          return PointLoad(load, load->indices, pre);
         return expr;
       }
       auto access = pto_analysis::AnalyzeBufferAccess(
@@ -1307,7 +1312,7 @@ private:
       // readable even when the branch mask is empty. An enclosing scalar If
       // can guard a runtime index before entering the lane-varying branch.
       if (pto::IsSupportedFloat8(load->dtype))
-        return PointLoad(load->buffer, indices, pre);
+        return PointLoad(load, indices, pre);
       return EmitBind("sload", BufferLoad(load->buffer, indices), pre);
     }
     if (const auto *var = expr.as<VarNode>()) {

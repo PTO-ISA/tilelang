@@ -25,9 +25,9 @@ Expected contract:
   ``False`` and defined-but-unprovable runtime expressions are rejected with
   the non-trivial-predicate diagnostic; an undefined reference is reported
   before simplification.
-* Outside the unit Verify leaves the field to the existing codegen contract:
-  a predicate that survives to codegen is rejected there, including explicit
-  ``True``. Verify itself admits the region-level access.
+* Outside the unit, FP8 loads lowered to unconditional one-element VMI loads
+  require the same proof. Predicates on ordinary scalar accesses survive to
+  codegen, which rejects them even for explicit ``True``.
 """
 
 import pytest
@@ -926,6 +926,44 @@ def test_unit_access_predicate_contract_rejects_unprovable(case, fragment):
 # ---------------------------------------------------------------------------
 # Region-level (outside the unit) access predicates
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+@pytest.mark.parametrize("case", ["before", "between", "after", "false", "true", "plain"])
+def test_region_fp8_load_predicate(dtype, case):
+    @T.prim_func
+    def main(X: T.Tensor((256,), dtype), Y: T.Tensor((256,), dtype), k: T.int32):
+        with T.Kernel(1):
+            x = T.alloc_shared((256,), dtype)
+            y = T.alloc_shared((256,), dtype)
+            T.copy(X, x)
+            T.copy(Y, y)
+            with T.SimdVF(lanes=64):
+                if case == "before":
+                    y[128] = x.vload([k], predicate=k > 0)
+                elif case == "plain":
+                    y[128] = x[k]
+                elif case in ("true", "false"):
+                    y[128] = x.vload([k], predicate=T.bool(case == "true"))
+                for i in T.Parallel(64):
+                    y[i] = x[i]
+                if case in ("between", "after"):
+                    y[128] = x.vload([k], predicate=k > 0)
+                if case == "between":
+                    for j in T.Parallel(64):
+                        y[64 + j] = x[64 + j]
+            T.copy(y, Y)
+
+    reject = case not in ("true", "plain")
+    stages, error = _lower_capture(main, expect_error=reject)
+    if case != "plain":
+        assert _predicated_accesses(stages["verify_input"])
+    if reject:
+        assert "[VerifyParallelToPTO]" in str(error) and "non-trivial access predicate" in str(error)
+        assert "vectorize_input" not in stages
+    else:
+        loads = _collect(stages["vectorize"], lambda n: _is_vmi_call(n, "vload"))
+        assert sorted(int(load.annotations["size"]) for load in loads) == [1, 64]
 
 
 @pytest.mark.parametrize(
