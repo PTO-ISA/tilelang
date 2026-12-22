@@ -16,6 +16,7 @@
 #include <tvm/arith/iter_affine_map.h>
 #include <tvm/tirx/buffer.h>
 #include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/stmt.h>
 
 #include <map>
@@ -199,9 +200,7 @@ bool IsSupportedElementDType(DataType dtype);
  * just that a target name exists. */
 bool IsSupportedFloat8(DataType dtype);
 
-/*! Value category of one value-Cast position.  The kind is supplied by the
- * caller (Verify from AnalyzeLaneUse, Vectorize from the converted input
- * shape); the planner never infers it from lanes. */
+// Scalar and VMI conversion matrices are distinct even for width one.
 enum class CastValueKind {
   kScalar,
   kVectorVmi,
@@ -300,73 +299,95 @@ enum class PtoBitOp {
 
 PtoBitOp GetPtoBitOp(const tirx::Call &call);
 
-/*! Read-only lane-use classification of a value expression.
- * Shared by the metadata check and the operation type check so both
- * consume the same source semantics. Mirrors the structural conversion
- * the Vectorize pass performs (no new algebraic simplification). */
-enum class LaneUse {
-  kUniform, ///< stays scalar under the current conversion rules
-  kVarying, ///< needs a full-width vector or branch mask
-  kOneLane, ///< one VMI data element or predicate, never a scalar
-  kUnknown, ///< cannot analyze; caller must reject with the reason
+// Lane use describes sharing across iterations. A shared value can still
+// live in a VMI register and cannot then feed a scalar instruction.
+enum class LaneUse { kUniform, kVarying };
+enum class ValueKind { kScalar, kOneLaneVmi, kVectorVmi };
+
+struct ValueInfo {
+  DataType dtype;
+  ValueKind kind = ValueKind::kScalar;
+
+  bool IsScalar() const { return kind == ValueKind::kScalar; }
+  bool IsPoint() const { return kind == ValueKind::kOneLaneVmi; }
+  LaneUse lane_use() const {
+    return kind == ValueKind::kVectorVmi ? LaneUse::kVarying
+                                         : LaneUse::kUniform;
+  }
+  int64_t Width(int64_t lanes) const {
+    return lane_use() == LaneUse::kVarying ? lanes : 1;
+  }
 };
 
-std::string LaneUseToString(LaneUse use);
+// Source Var identity is the key, including for aliases with the same name.
+// Copies share the persistent map until a definition enters scope.
+class ValueScope {
+public:
+  explicit ValueScope(const PrimFunc &func);
+  void Define(const Var &var, ValueKind kind = ValueKind::kScalar);
+  std::optional<ValueInfo> Lookup(const Var &var) const;
+  // Returns true for a flat definition visible to subsequent statements.
+  bool Enter(const Stmt &stmt);
 
-// A fixed-address f16/bf16/f32 UB read stays scalar until a VMI consumer needs
-// it. In particular a bit reinterpretation alone does not promote the load.
+private:
+  Map<Var, Integer> kinds_;
+};
+
+struct ValueContext {
+  const ValueScope &values;
+  const Var &loop_var;
+  const PtoInverseMapping &mapping;
+  arith::Analyzer *analyzer;
+  const Map<Var, PrimExpr> &bind_env; // Only expand aliases in addresses.
+  bool relaxed_minmax;
+};
+
+// A plan covers one source expression. Operand plans are kept separate
+// from emission so lazy branches can materialize their own temporaries.
+struct ValuePlan {
+  explicit ValuePlan(const PrimExpr &expr) : expr(expr), result{expr.dtype()} {}
+  PrimExpr expr;
+  ValueInfo result;
+  std::vector<ValuePlan> args;
+  const char *op = nullptr;
+  const char *cmp = nullptr;
+  // Binary instructions normally promote both operands to the result
+  // width. Some take a native scalar on the right. Commutative Min/Max
+  // can also keep a scalar on the left by exchanging the operands.
+  enum class Form { kSameWidth, kScalarRight, kSwapScalarLeft, kScalarShift };
+  Form form = Form::kSameWidth;
+  ValueKind OperandKind(size_t i) const {
+    if (form == Form::kSameWidth)
+      return result.kind;
+    return i == (form == Form::kSwapScalarLeft ? 0U : 1U) ? ValueKind::kScalar
+                                                          : result.kind;
+  }
+
+  std::variant<std::monostate, MemoryAccess, CastPlan> detail;
+};
+
+struct ValueError : PtoAnalysisError {
+  ValueError(const char *category, const std::string &why)
+      : PtoAnalysisError(why), category(category) {}
+  const char *category;
+};
+
+// Analyze source TIR, never a converted Var or an instruction name hint.
+// The metadata path permits extra scalar operators and skips the VMI matrix.
+ValuePlan AnalyzeValue(const PrimExpr &expr, const ValueContext &ctx);
+bool IsScalarMetadata(const PrimExpr &expr, const ValueContext &ctx,
+                      std::string *reason);
+std::optional<CastPlan> CheckValueCast(const CastNode *cast,
+                                       const CastContext &context);
+
 bool IsPointFloat(DataType type);
 bool IsPointCast(const CastNode *cast);
-bool IsPointArithmetic(const PrimExpr &expr);
+bool RequiresPointValue(const PrimExpr &expr);
 bool UsePointLoad(const Buffer &buffer, int64_t extent);
-CastContext GetCastContext(const CastNode *cast, LaneUse input, int64_t lanes);
-
-/*! Analysis context for AnalyzeLaneUse: the unit's loop var, inverse
- * mapping and analyzer, the bind-definition environment, a cache of
- * already-classified bind vars, the set of known external scalar vars
- * (params / buffer data pointers / outer-scope definitions), and the
- * recursion guards of the classification walk. */
-struct LaneUseContext {
-  Var loop_var;
-  /*! In a 2D unit the coordinate of the non-vectorized dimension
-   * is a uniform scalar at the program point. Unset for 1D. */
-  Var serial_var;
-  PtoInverseMapping mapping;
-  arith::Analyzer *analyzer = nullptr;
-  Map<Var, PrimExpr> bind_env;
-  Map<Var, Integer> classified; // bind var -> LaneUse
-  /*! Known external scalar vars: vars outside the unit that are
-   * legitimately defined. A var that is neither in bind_env nor here is
-   * *undefined* -> Unknown, not Uniform. */
-  std::set<const VarNode *> external_defs;
-  /*! Bind vars currently being analyzed (cycle guard). */
-  std::set<const VarNode *> visiting;
-  /*! Recursion budget for on-demand bind analysis. */
-  int budget = 256;
-};
-
-/*! Classify \p expr bottom-up. Constants and *known*
- * external scalar vars are Uniform; the loop var as a value is Varying;
- * single-iteration float UB reads and uniform float arithmetic produce
- * OneLane. Shared float comparisons produce one-element masks. Bind
- * vars use their recorded classification (on-demand analysis is guarded
- * by the visiting set and budget; cycles and exhaustion -> Unknown).
- * \p reason is filled on kUnknown. */
-LaneUse AnalyzeLaneUse(const PrimExpr &expr, LaneUseContext *ctx,
-                       std::string *reason);
-
-/*! Metadata-mode lane classification: same Var/Bind/BufferLoad
- * rules as AnalyzeLaneUse, but the *node table* is the metadata table —
- * pure scalar Sub/Div/Mod/FloorDiv/FloorMod/Min/Max/comparison/boolean
- * operators and StringImm constants propagate their operands' lane use
- * instead of being rejected by the value whitelist. Unknown nodes still
- * produce kUnknown. */
-LaneUse AnalyzeLaneUseMeta(const PrimExpr &expr, LaneUseContext *ctx,
-                           std::string *reason);
 
 /*! Decide the conversion plan for a value Cast. This is the single admission
- * point for every Cast on the vectorize path; Verify and Vectorize both pass
- * an explicit CastContext and consume the same plan, so they cannot diverge.
+ * point for every Cast on the vectorize path; the shared analysis passes
+ * an explicit CastContext for both passes.
  *
  * Dispatch is first scalar vs VMI, then integer vs non-integer:
  *  - scalar: identity KeepInput; integer widening/narrowing and the newly
@@ -391,12 +412,6 @@ LaneUse AnalyzeLaneUseMeta(const PrimExpr &expr, LaneUseContext *ctx,
 Optional<CastPlan> PlanValueCast(const CastNode *cast,
                                  const CastContext &context,
                                  std::string *reason = nullptr);
-
-/*! Check whether an expression only uses nodes from the supported
- * whitelist: BufferLoad, constants, scalar Vars, loop
- * indices, Add, Mul, limited Cast, Bind values. Returns nullopt when
- * supported; otherwise a short description of the offending node. */
-std::optional<std::string> FindUnsupportedExprNode(const PrimExpr &expr);
 
 /*! Result of scanning a SIMD_VF region for parallel units. Shared by
  * Verify and Vectorize so both passes agree on skip/reject/convert

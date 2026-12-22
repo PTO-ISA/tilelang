@@ -17,6 +17,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <utility>
 
 namespace tvm {
@@ -44,9 +45,7 @@ std::string AccessPatternToString(AccessPattern pattern) {
 // that single implementation.
 
 // ---------------------------------------------------------------------------
-// Shared frontend-op-name -> VMI-op-name tables: one table per concept so
-// the expression whitelist, the lane-use classification and the pass-side
-// dispatch (Verify admission / Vectorize rewriting) cannot drift apart.
+// Shared frontend and VMI operator names.
 // ---------------------------------------------------------------------------
 
 const char *MaskLogicVmiOpName(const std::string &tir_op_name) {
@@ -634,9 +633,10 @@ static void CheckPtoBitOp(const Call &call, PtoBitOp op) {
   const bool unary = op == PtoBitOp::kNot || op == PtoBitOp::kReinterpret;
   const std::string name = Downcast<Op>(call->op)->name;
   if (call->args.size() != (unary ? 1U : 2U) || !call->annotations.empty()) {
-    throw PtoAnalysisError(name + " expects " +
-                           (unary ? "one operand" : "two operands") +
-                           " and no annotations");
+    throw ValueError("expression",
+                     name + " expects " +
+                         (unary ? "one operand" : "two operands") +
+                         " and no annotations");
   }
 
   const DataType from = call->args[0].dtype();
@@ -644,7 +644,8 @@ static void CheckPtoBitOp(const Call &call, PtoBitOp op) {
   if (op == PtoBitOp::kReinterpret) {
     if (!IsSupportedElementDType(from) || !IsSupportedElementDType(to) ||
         from.is_bool() || to.is_bool() || from.bits() != to.bits()) {
-      throw PtoAnalysisError(
+      throw ValueError(
+          "expression",
           "tirx.reinterpret requires supported element types of equal width");
     }
     return;
@@ -666,165 +667,15 @@ static void CheckPtoBitOp(const Call &call, PtoBitOp op) {
       oss << ", " << rhs;
     }
     oss << " -> " << to;
-    throw PtoAnalysisError(oss.str());
+    throw ValueError("expression", oss.str());
   }
   if (count && (*count < 0 || *count >= to.bits())) {
     std::ostringstream oss;
     oss << name << " on " << to << " requires a shift count in [0, "
         << to.bits() << "), got " << call->args[1];
-    throw PtoAnalysisError(oss.str());
+    throw ValueError("expression", oss.str());
   }
 }
-
-namespace {
-
-// Whitelist check for *value* expressions. A
-// BufferLoad's indices belong to address analysis, not value lowering
-// the version-dim FloorMod/FloorDiv inside a load index must not
-// be rejected here. The value whitelist does not descend into indices.
-class WhitelistVisitor : public ExprVisitor {
-public:
-  std::optional<std::string> unsupported;
-
-  void VisitExpr_(const BufferLoadNode *) final {}
-  void VisitExpr_(const VarNode *) final {}
-  void VisitExpr_(const IntImmNode *) final {}
-  void VisitExpr_(const FloatImmNode *) final {}
-  void VisitExpr_(const StringImmNode *) final {
-    // String constants are metadata markers only. The base
-    // ExprVisitor declares StringImm and accepts it as a leaf, so the
-    // VisitExprDefault_ fallback never fired and `Evaluate(StringImm)`
-    // slipped through Verify into Vectorize's internal error. Reject it
-    // explicitly here, with the same wording as the lane-use analysis.
-    if (!unsupported.has_value()) {
-      unsupported = "string constants are metadata-only; they cannot "
-                    "appear in computation values";
-    }
-  }
-  void VisitExpr_(const AddNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const SubNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const MulNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const DivNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const CastNode *op) final {
-    // Only the converted value is a computation value. The base visitor also
-    // walks PrimExpr entries of the cast annotations, which would put a
-    // StringImm rounding hint in front of the value whitelist and reject an
-    // otherwise legal cast ("string constants are metadata-only"). Attribute
-    // legality is decided by PlanValueCast, from the raw annotations.
-    VisitExpr(op->value);
-  }
-  // The base ExprVisitor overrides VisitExpr_ for every standard node and
-  // silently descends, so non-whitelist nodes never reach
-  // VisitExprDefault_. Reject them explicitly.
-  void MarkUnsupported(const char *kind) {
-    if (!unsupported.has_value()) {
-      unsupported = std::string("unsupported expression node `") + kind +
-                    "` (admits buffer loads, constants, scalars, loop "
-                    "indices, Add, Sub, Mul, Div, FloorDiv, FloorMod, "
-                    "fabs/exp/log/sqrt, Cast, reinterpret, Select, "
-                    "comparisons, Min/Max, And/Or/Not and bitwise calls)";
-    }
-  }
-  void VisitExpr_(const ModNode *) final { MarkUnsupported("Mod"); }
-  void VisitExpr_(const FloorDivNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const FloorModNode *op) final { ExprVisitor::VisitExpr_(op); }
-  // Min/Max lower to direct instructions or ordered comparison and selection in
-  // VectorizeParallelToPTO.
-  void VisitExpr_(const MinNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const MaxNode *op) final { ExprVisitor::VisitExpr_(op); }
-  // Select + relational ops (Vectorize lowers them to vcmp/vcmps + vsel).
-  void VisitExpr_(const EQNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const NENode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const LTNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const LENode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const GTNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const GENode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const AndNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const OrNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const NotNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const SelectNode *op) final { ExprVisitor::VisitExpr_(op); }
-  void VisitExpr_(const RampNode *) final { MarkUnsupported("Ramp"); }
-  void VisitExpr_(const BroadcastNode *) final { MarkUnsupported("Broadcast"); }
-  void VisitExpr_(const ShuffleNode *) final { MarkUnsupported("Shuffle"); }
-  void VisitExpr_(const ReduceNode *) final { MarkUnsupported("Reduce"); }
-  void VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::if_then_else())) {
-      ExprVisitor::VisitExpr_(op);
-      return;
-    }
-    Call call = GetRef<Call>(op);
-    PtoBitOp bit_op = GetPtoBitOp(call);
-    if (bit_op != PtoBitOp::kNone) {
-      try {
-        CheckPtoBitOp(call, bit_op);
-      } catch (const PtoAnalysisError &err) {
-        if (!unsupported) {
-          unsupported = err.what();
-        }
-        return;
-      }
-      ExprVisitor::VisitExpr_(op);
-      return;
-    }
-    if (auto call_op = op->op.as<Op>()) {
-      const std::string &name = call_op.value()->name;
-      // Boolean combine on lane masks (tirx.bitwise_*; table above).
-      if (MaskLogicVmiOpName(name) != nullptr) {
-        for (const auto &arg : op->args) {
-          VisitExpr(arg);
-        }
-        return;
-      }
-      // The frontend -T.infinity(...) sentinel lowers to
-      // Mul(Call(tl.infinity, dtype), -1); infinity is a compile-time float
-      // constant and lane-uniform.
-      if (name == "tl.infinity" || name == "tir.infinity") {
-        return;
-      }
-      // Hardware unary math (table above; dtype matrix in
-      // IsSupportedVectorUnaryOp).
-      if (VectorUnaryVmiOpName(name) != nullptr) {
-        if (op->args.size() != 1U) {
-          if (!unsupported.has_value()) {
-            unsupported = name + " expects exactly one operand";
-          }
-          return;
-        }
-        const DataType arg = op->args[0].dtype();
-        if (!IsSupportedVectorUnaryOp(name, arg)) {
-          if (!unsupported.has_value()) {
-            std::ostringstream oss;
-            oss << arg;
-            unsupported = name + " vectorization does not support " +
-                          oss.str() +
-                          " operands (per the VMI operation matrix)";
-          }
-          return;
-        }
-        ExprVisitor::VisitExpr_(op);
-        return;
-      }
-    }
-    {
-      std::string name = "call";
-      if (const auto *op_node = op->op.as<OpNode>()) {
-        name = op_node->name;
-      }
-      if (!unsupported.has_value()) {
-        unsupported = "unsupported Call `" + name +
-                      "` (only tirx.fabs/exp/log/sqrt and tirx.reinterpret are "
-                      "vectorizable)";
-      }
-    }
-  }
-
-  void VisitExprDefault_(const ffi::Object *op) final {
-    std::string key = op->GetTypeKey();
-    MarkUnsupported(key.c_str());
-  }
-};
-
-} // namespace
 
 // ---------------------------------------------------------------------------
 // Shared SIMD_VF region scan: one implementation for both passes.
@@ -1020,23 +871,27 @@ bool IsPointCast(const CastNode *cast) {
          (IsFloatFamily(from) || IsFloatFamily(to) || IsSupportedFloat8(to));
 }
 
-CastContext GetCastContext(const CastNode *cast, LaneUse input, int64_t lanes) {
-  if (input == LaneUse::kVarying)
-    return {CastValueKind::kVectorVmi, lanes};
-  if (input == LaneUse::kOneLane || IsPointCast(cast))
-    return {CastValueKind::kVectorVmi, 1};
-  return {CastValueKind::kScalar, 1};
-}
-
-bool IsPointArithmetic(const PrimExpr &expr) {
+// This is the minimum representation imposed by the operation itself.
+// A wider operand can still promote the result. Scalar-only use sites
+// apply this same test without imposing the value matrix on index math.
+bool RequiresPointValue(const PrimExpr &expr) {
+  if (const auto *cast = expr.as<CastNode>())
+    return IsPointCast(cast);
+  if (expr.dtype().is_bool()) {
+    PrimExpr lhs;
+    return MatchRelational(expr, &lhs, nullptr) && IsFloatFamily(lhs.dtype()) &&
+           ContainsRuntimeValue(expr);
+  }
   if (!IsFloatFamily(expr.dtype()) || !expr.dtype().is_scalar())
     return false;
   if (const auto *call = expr.as<CallNode>()) {
     auto op = call->op.as<Op>();
-    return op && VectorUnaryVmiOpName(op.value()->name);
+    return call->op.same_as(builtin::if_then_else()) ||
+           (op && VectorUnaryVmiOpName(op.value()->name));
   }
   return expr.as<AddNode>() || expr.as<SubNode>() || expr.as<MulNode>() ||
-         expr.as<DivNode>();
+         expr.as<DivNode>() || expr.as<MinNode>() || expr.as<MaxNode>() ||
+         expr.as<SelectNode>();
 }
 
 PtoRegionScan ScanPtoRegion(const Stmt &region) {
@@ -1055,364 +910,394 @@ PtoRegionScan ScanPtoRegion(const Stmt &region) {
   return scan;
 }
 
-std::string LaneUseToString(LaneUse use) {
-  switch (use) {
-  case LaneUse::kUniform:
-    return "uniform";
-  case LaneUse::kOneLane:
-    return "one-lane VMI";
-  case LaneUse::kVarying:
-    return "varying";
-  default:
-    return "unknown";
+ValueScope::ValueScope(const PrimFunc &func) {
+  for (const auto &param : func->params)
+    Define(param);
+  for (const auto &kv : func->buffer_map)
+    Define(kv.second->data);
+}
+
+void ValueScope::Define(const Var &var, ValueKind kind) {
+  kinds_.Set(var, Integer(static_cast<int>(kind)));
+}
+
+std::optional<ValueInfo> ValueScope::Lookup(const Var &var) const {
+  auto saved = kinds_.Get(var);
+  if (!saved)
+    return std::nullopt;
+  return ValueInfo{var.dtype(), static_cast<ValueKind>(saved.value()->value)};
+}
+
+// A flat definition is visible to the rest of its sequence. A Bind is
+// registered by the caller after its RHS has been analyzed.
+bool ValueScope::Enter(const Stmt &stmt) {
+  if (const auto *alloc = stmt.as<AllocBufferNode>()) {
+    Define(alloc->buffer->data);
+    return true;
   }
+  if (const auto *decl = stmt.as<DeclBufferNode>()) {
+    Define(decl->buffer->data);
+    return true;
+  }
+  if (const auto *loop = stmt.as<ForNode>()) {
+    if (loop->kind != ForKind::kParallel)
+      Define(loop->loop_var);
+  } else if (const auto *attr = stmt.as<AttrStmtNode>()) {
+    if (attr->attr_key == tirx::attr::thread_extent) {
+      if (const auto *iv = attr->node.as<IterVarNode>())
+        Define(iv->var);
+    }
+  } else if (const auto *block = stmt.as<SBlockNode>()) {
+    for (const auto &iv : block->iter_vars)
+      Define(iv->var);
+    for (const auto &buf : block->alloc_buffers)
+      Define(buf->data);
+  }
+  return stmt.as<BindNode>() != nullptr;
+}
+
+std::optional<CastPlan> CheckValueCast(const CastNode *op,
+                                       const CastContext &context) {
+  if (op->dtype.is_bool() && !op->value.dtype().is_bool())
+    throw ValueError("dtype", "numeric-to-bool Cast requires an explicit "
+                              "nonzero comparison (x != 0)");
+  if (op->value.dtype().is_bool() && !op->dtype.is_bool()) {
+    if (!op->annotations.empty())
+      throw ValueError("dtype", "bool-to-numeric Cast selects 1 or 0 and "
+                                "does not accept conversion options");
+    if (!IsSupportedElementDType(op->dtype) || IsSupportedFloat8(op->dtype))
+      throw ValueError("dtype", "unsupported boolean to numeric conversion");
+    return std::nullopt; // Lower as Select, without a numeric conversion.
+  }
+  std::string why;
+  auto plan = PlanValueCast(op, context, &why);
+  if (!plan) {
+    std::ostringstream msg;
+    msg << "Cast " << op->value.dtype() << " -> " << op->dtype
+        << " has no supported conversion";
+    if (!why.empty())
+      msg << ": " << why;
+    throw ValueError("dtype", msg.str());
+  }
+  return std::move(plan.value());
 }
 
 namespace {
 
-// Shared per-node classification used by both the value mode and the
-// metadata mode: value mode whitelists Add/Mul/Cast; metadata
-// mode additionally propagates the pure scalar operators and accepts
-// StringImm.
-LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
-                           std::string *reason, bool metadata_mode) {
-  if (expr.as<IntImmNode>() || expr.as<FloatImmNode>()) {
-    return LaneUse::kUniform;
+using Form = ValuePlan::Form;
+
+void CheckArithmetic(const char *op, ValueInfo result) {
+  std::ostringstream msg;
+  if (IsSupportedFloat8(result.dtype)) {
+    msg << op << " on "
+        << (result.lane_use() == LaneUse::kVarying ? "lane-varying "
+                                                   : "lane-uniform ")
+        << result.dtype
+        << " is not supported (FP8 arithmetic is not supported; "
+           "convert to float32 explicitly first)";
+  } else if (result.IsScalar()) {
+    if (IsSupportedElementDType(result.dtype))
+      return;
+    msg << "scalar " << op << " on " << result.dtype
+        << " is not supported by the base element dtype rule";
+  } else {
+    if (IsSupportedVectorBinaryOp(op, result.dtype))
+      return;
+    msg << op << " on " << result.dtype
+        << " elements is not supported by the VMI operation matrix";
   }
-  if (expr.as<StringImmNode>() != nullptr) {
-    // String constants are legal metadata (markers); they never
-    // appear as computation values (the value whitelist rejects them).
-    if (metadata_mode) {
-      return LaneUse::kUniform;
-    }
-    if (reason != nullptr) {
-      // Every Unknown carries a concrete reason.
-      *reason = "string constants are metadata-only; they cannot appear "
-                "in computation values";
-    }
-    return LaneUse::kUnknown;
+  throw ValueError("dtype", msg.str());
+}
+
+void PlanComparison(ValuePlan &plan, const char *cmp) {
+  const auto &lhs = plan.args[0].result;
+  plan.cmp = cmp;
+  if (lhs.dtype.is_bool()) {
+    if (std::string_view(cmp) != "eq" && std::string_view(cmp) != "ne")
+      throw ValueError(
+          "type",
+          "ordered comparison of bool operands has no lane-mask lowering");
+    return; // EQ/NE of masks uses boolean logic.
+  }
+  if (IsSupportedFloat8(lhs.dtype) ||
+      (IsFloatFamily(lhs.dtype) && !IsPointFloat(lhs.dtype))) {
+    std::ostringstream msg;
+    msg << cmp << " comparison on " << lhs.dtype
+        << " is not supported by vcmp/vcmps; convert to a supported type "
+           "explicitly";
+    throw ValueError("dtype", msg.str());
+  }
+  if (plan.args[1].result.IsScalar())
+    plan.form = Form::kScalarRight;
+  plan.op = plan.form == Form::kScalarRight ? "vcmps" : "vcmp";
+}
+
+void PlanMinMax(ValuePlan &plan, bool relaxed) {
+  const bool min = plan.expr.as<MinNode>() != nullptr;
+  const auto dtype = plan.result.dtype;
+  if (dtype.is_bool())
+    throw ValueError("type",
+                     "Min/Max of bool operands has no lane-mask lowering");
+  if (!IsSupportedElementDType(dtype) ||
+      (IsSupportedFloat8(dtype) && ContainsRuntimeValue(plan.expr))) {
+    std::ostringstream msg;
+    msg << (min ? "Min" : "Max") << " on " << dtype
+        << (IsSupportedFloat8(dtype)
+                ? " is not supported for runtime operands; convert to a "
+                  "supported type explicitly"
+                : " is not supported by the base element dtype rule");
+    throw ValueError("dtype", msg.str());
+  }
+  if (IsFloatFamily(dtype) && !relaxed) {
+    PlanComparison(plan, min ? "lt" : "gt");
+  } else {
+    if (plan.result.lane_use() == LaneUse::kVarying &&
+        plan.args[0].result.IsScalar())
+      plan.form = Form::kSwapScalarLeft;
+    else if (plan.args[1].result.IsScalar())
+      plan.form = Form::kScalarRight;
+    const bool scalar_rhs = plan.form != Form::kSameWidth;
+    plan.op =
+        min ? (scalar_rhs ? "vmins" : "vmin") : (scalar_rhs ? "vmaxs" : "vmax");
+  }
+}
+
+void PlanBitOp(ValuePlan &plan, PtoBitOp bit) {
+  switch (bit) {
+  case PtoBitOp::kReinterpret:
+    plan.op = "vinterpret_cast";
+    break;
+  case PtoBitOp::kNot:
+    plan.op = "vnot";
+    break;
+  case PtoBitOp::kAnd:
+    plan.op = "vand";
+    break;
+  case PtoBitOp::kOr:
+    plan.op = "vor";
+    break;
+  case PtoBitOp::kXor:
+    plan.op = "vxor";
+    break;
+  case PtoBitOp::kShiftLeft:
+  case PtoBitOp::kShiftRight:
+    if (plan.args[1].result.IsScalar())
+      plan.form = Form::kScalarShift;
+    plan.op = bit == PtoBitOp::kShiftLeft
+                  ? (plan.form == Form::kScalarShift ? "vshls" : "vshl")
+                  : (plan.form == Form::kScalarShift ? "vshrs" : "vshr");
+    break;
+  case PtoBitOp::kNone:
+    break;
+  }
+}
+
+ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
+                           bool metadata) {
+  ValuePlan plan(expr);
+  auto &result = plan.result;
+  DataType dtype = expr.dtype();
+  if (expr.as<IntImmNode>() || expr.as<FloatImmNode>())
+    return plan;
+  if (expr.as<StringImmNode>()) {
+    if (!metadata)
+      throw ValueError("expression", "string constants are metadata-only; they "
+                                     "cannot appear in computation values");
+    return plan;
   }
   if (const auto *var = expr.as<VarNode>()) {
-    if (var == ctx->loop_var.get()) {
-      return LaneUse::kVarying;
-    }
-    if (ctx->serial_var.defined() && var == ctx->serial_var.get()) {
-      // The coordinate of the non-vectorized
-      // dimension is a uniform scalar at the program point.
-      return LaneUse::kUniform;
-    }
-    if (ctx->bind_env.count(GetRef<Var>(var)) ||
-        ctx->external_defs.count(var)) {
-      if (auto saved = ctx->classified.Get(GetRef<Var>(var)))
-        return static_cast<LaneUse>(saved.value()->value);
-    }
-    if (ctx->bind_env.count(GetRef<Var>(var))) {
-      // On-demand analysis with cycle guard + budget.
-      if (ctx->visiting.count(var) != 0) {
-        if (reason != nullptr) {
-          *reason = "bind self/forward reference detected in lane-use "
-                    "analysis";
-        }
-        return LaneUse::kUnknown;
+    if (ctx.mapping.logical_extent && var == ctx.loop_var.get()) {
+      result.kind = ValueKind::kVectorVmi;
+    } else if (var != ctx.mapping.serial_var()) {
+      auto saved = ctx.values.Lookup(GetRef<Var>(var));
+      if (!saved)
+        throw PtoAnalysisError(
+            "variable `" + var->name_hint +
+            "` is not defined in this unit or any outer scope");
+      if (!dtype.is_scalar()) {
+        std::ostringstream msg;
+        msg << "variable `" << var->name_hint << "` has vector dtype " << dtype
+            << "; only scalar inputs are supported as computation values";
+        throw PtoAnalysisError(msg.str());
       }
-      if (ctx->budget <= 0) {
-        if (reason != nullptr) {
-          *reason = "lane-use analysis recursion budget exhausted";
-        }
-        return LaneUse::kUnknown;
-      }
-      ctx->visiting.insert(var);
-      ctx->budget -= 1;
-      const PrimExpr &def = ctx->bind_env[GetRef<Var>(var)];
-      LaneUse use = AnalyzeLaneUseImpl(def, ctx, reason, metadata_mode);
-      ctx->visiting.erase(var);
-      if (use == LaneUse::kUnknown) {
-        return use;
-      }
-      // Record only when the definition is fully analyzed; a cycle hit
-      // above leaves it unrecorded so later references re-report.
-      ctx->classified.Set(GetRef<Var>(var), Integer(static_cast<int>(use)));
-      return use;
+      result = *saved;
     }
-    // Only *known* external scalar vars are Uniform; anything
-    // else is undefined -> Unknown.
-    if (ctx->external_defs.count(var) != 0) {
-      // Being in scope is not enough. An external var consumed as
-      // a computation value (or as numeric metadata) must be scalar; a
-      // vector-typed var has no scalar input contract for this pass and
-      // must not be waved through as Uniform. Buffer data pointers are
-      // handle-typed (lanes == 1) and keep flowing through the address
-      // and Buffer paths.
-      if (var->dtype.lanes() != 1) {
-        if (reason != nullptr) {
-          std::ostringstream oss;
-          oss << "variable `" << var->name_hint << "` has vector dtype "
-              << var->dtype
-              << "; only scalar inputs are supported as computation values";
-          *reason = oss.str();
-        }
-        return LaneUse::kUnknown;
-      }
-      return LaneUse::kUniform;
-    }
-    if (reason != nullptr) {
-      std::ostringstream oss;
-      oss << "variable `" << var->name_hint
-          << "` is not defined in this unit or any outer scope";
-      // Record the reason so the caller reports a concrete cause.
-      *reason = oss.str();
-    }
-    return LaneUse::kUnknown;
+    return plan;
   }
   if (const auto *load = expr.as<BufferLoadNode>()) {
-    // A single UB element normally stays scalar. FP8 has no scalar
-    // broadcast instruction, so read it directly into a VMI register.
-    auto single =
-        IsSupportedFloat8(load->dtype) ? LaneUse::kOneLane : LaneUse::kUniform;
-    if (ctx->mapping.logical_extent == 0)
-      return single;
-    try {
-      auto access = AnalyzeBufferAccess(
-          load->buffer, load->indices, /*is_write=*/false, ctx->loop_var,
-          ctx->mapping, ctx->analyzer, ctx->bind_env);
-      if (access.pattern == AccessPattern::kLaneUniform)
-        return single;
-      return LaneUse::kVarying;
-    } catch (const PtoAnalysisError &err) {
-      if (reason != nullptr) {
-        *reason = err.what();
+    // Index arithmetic is analyzed only as an address. A single float
+    // load can stay scalar until a VMI consumer needs it. FP8 cannot.
+    if (IsSupportedFloat8(dtype))
+      result.kind = ValueKind::kOneLaneVmi;
+    if (ctx.mapping.logical_extent) {
+      auto access =
+          AnalyzeBufferAccess(load->buffer, load->indices, false, ctx.loop_var,
+                              ctx.mapping, ctx.analyzer, ctx.bind_env);
+      if (!UsePointLoad(load->buffer, ctx.mapping.logical_extent)) {
+        if (access.pattern == AccessPattern::kContinuous)
+          result.kind = ValueKind::kVectorVmi;
+        plan.op = result.IsScalar() ? "sload" : "vload";
       }
-      return LaneUse::kUnknown;
+      plan.detail = std::move(access);
     }
+    return plan;
   }
-  if (const auto *call = expr.as<CallNode>()) {
-    auto bit_op = GetPtoBitOp(GetRef<Call>(call));
-    if (bit_op != PtoBitOp::kNone) {
-      if (bit_op == PtoBitOp::kReinterpret)
-        return AnalyzeLaneUseImpl(call->args[0], ctx, reason, metadata_mode);
-      LaneUse use = LaneUse::kUniform;
-      for (const PrimExpr &arg : call->args) {
-        LaneUse arg_use = AnalyzeLaneUseImpl(arg, ctx, reason, metadata_mode);
-        if (arg_use == LaneUse::kUnknown) {
-          return arg_use;
-        }
-        if (arg_use == LaneUse::kVarying || use == LaneUse::kUniform)
-          use = arg_use;
-      }
-      return use;
+
+  // Join operand representations before choosing the instruction. A
+  // one-element register is shared, but it can never be demoted to scalar.
+  if (RequiresPointValue(expr))
+    result.kind = ValueKind::kOneLaneVmi;
+  plan.args.reserve(2);
+  auto operand = [&](const PrimExpr &arg) {
+    const auto &child =
+        plan.args.emplace_back(AnalyzeValueImpl(arg, ctx, metadata));
+    if (child.result.lane_use() == LaneUse::kVarying || result.IsScalar())
+      result.kind = child.result.kind;
+  };
+  auto binary = [&](const PrimExpr &a, const PrimExpr &b, const char *op) {
+    operand(a);
+    operand(b);
+    plan.op = op;
+  };
+  if (const auto *cast = expr.as<CastNode>()) {
+    operand(cast->value);
+    if (!metadata) {
+      CastContext context{result.IsScalar() ? CastValueKind::kScalar
+                                            : CastValueKind::kVectorVmi,
+                          result.Width(ctx.mapping.lanes)};
+      if (auto conversion = CheckValueCast(cast, context))
+        plan.detail = std::move(*conversion);
+      else
+        binary(make_const(dtype, 1), make_zero(dtype), "vsel");
     }
-    if (auto call_op = call->op.as<Op>()) {
-      const std::string &name = call_op.value()->name;
-      if (VectorUnaryVmiOpName(name) != nullptr) {
-        auto use =
-            AnalyzeLaneUseImpl(call->args[0], ctx, reason, metadata_mode);
-        if (use == LaneUse::kUniform && IsFloatFamily(expr.dtype()))
-          return LaneUse::kOneLane;
-        return use;
-      }
-    }
-  }
-  // Binary/relational/boolean operators: both value and metadata modes
-  // recurse into operands; the *type* checks live in the callers.
-  LaneUse lhs, rhs;
-  const PrimExpr *a = nullptr;
-  const PrimExpr *b = nullptr;
-  bool known_op = false;
-  if (const auto *add = expr.as<AddNode>()) {
-    a = &add->a;
-    b = &add->b;
-    known_op = true;
-  } else if (const auto *sub = expr.as<SubNode>()) {
-    a = &sub->a;
-    b = &sub->b;
-    known_op = true;
-  } else if (const auto *mul = expr.as<MulNode>()) {
-    a = &mul->a;
-    b = &mul->b;
-    known_op = true;
-  } else if (const auto *div = expr.as<DivNode>()) {
-    a = &div->a;
-    b = &div->b;
-    known_op = true;
-  } else if (const auto *mod = expr.as<ModNode>()) {
-    a = &mod->a;
-    b = &mod->b;
-    known_op = metadata_mode;
-  } else if (const auto *fdiv = expr.as<FloorDivNode>()) {
-    a = &fdiv->a;
-    b = &fdiv->b;
-    known_op = true;
-  } else if (const auto *fmod = expr.as<FloorModNode>()) {
-    a = &fmod->a;
-    b = &fmod->b;
-    known_op = true;
-  } else if (const auto *minn = expr.as<MinNode>()) {
-    // Min/Max classify like comparisons in value mode. Vectorize chooses
-    // direct instructions or ordered comparison and selection.
-    a = &minn->a;
-    b = &minn->b;
-    known_op = true;
-  } else if (const auto *maxx = expr.as<MaxNode>()) {
-    a = &maxx->a;
-    b = &maxx->b;
-    known_op = true;
-  } else if (const auto *lt = expr.as<LTNode>()) {
-    a = &lt->a;
-    b = &lt->b;
-    known_op = true; // cmp -> vcmp/vcmps
-  } else if (const auto *len = expr.as<LENode>()) {
-    a = &len->a;
-    b = &len->b;
-    known_op = true;
-  } else if (const auto *gt = expr.as<GTNode>()) {
-    a = &gt->a;
-    b = &gt->b;
-    known_op = true;
-  } else if (const auto *ge = expr.as<GENode>()) {
-    a = &ge->a;
-    b = &ge->b;
-    known_op = true;
-  } else if (const auto *eq = expr.as<EQNode>()) {
-    a = &eq->a;
-    b = &eq->b;
-    known_op = true;
-  } else if (const auto *ne = expr.as<NENode>()) {
-    a = &ne->a;
-    b = &ne->b;
-    known_op = true;
-  } else if (const auto *andn = expr.as<AndNode>()) {
-    a = &andn->a;
-    b = &andn->b;
-    known_op = true;
-  } else if (const auto *orn = expr.as<OrNode>()) {
-    a = &orn->a;
-    b = &orn->b;
-    known_op = true;
-  }
-  if (known_op) {
-    lhs = AnalyzeLaneUseImpl(*a, ctx, reason, metadata_mode);
-    rhs = AnalyzeLaneUseImpl(*b, ctx, reason, metadata_mode);
-    if (lhs == LaneUse::kUnknown || rhs == LaneUse::kUnknown) {
-      if (reason != nullptr && reason->empty()) {
-        *reason = "unknown operand in binary expression";
-      }
-      return LaneUse::kUnknown;
-    }
-    if (lhs == LaneUse::kVarying || rhs == LaneUse::kVarying)
-      return LaneUse::kVarying;
-    if (lhs == LaneUse::kOneLane || rhs == LaneUse::kOneLane ||
-        IsPointArithmetic(expr) ||
-        ((expr.as<MinNode>() || expr.as<MaxNode>()) &&
-         IsPointFloat(expr.dtype())) ||
-        (expr.dtype().is_bool() && IsPointFloat(a->dtype()) &&
-         (ContainsRuntimeValue(*a) || ContainsRuntimeValue(*b))))
-      return LaneUse::kOneLane;
-    return LaneUse::kUniform;
-  }
-  if (const auto *notn = expr.as<NotNode>()) {
-    return AnalyzeLaneUseImpl(notn->a, ctx, reason, metadata_mode);
-  }
-  if (const auto *call = expr.as<CallNode>()) {
-    std::string name;
-    if (const auto *op_node = call->op.as<OpNode>()) {
-      name = op_node->name;
-    }
-    if (call->op.same_as(builtin::if_then_else())) {
-      auto c = AnalyzeLaneUseImpl(call->args[0], ctx, reason, metadata_mode);
-      if (c != LaneUse::kUniform) {
-        if (reason && c != LaneUse::kUnknown)
-          *reason =
-              std::string("lazy tirx.if_then_else requires Scalar Bool, got ") +
-              (c == LaneUse::kVarying ? "MaskVL" : "Mask1") +
-              ". Use T.Select only when both arms are safe to evaluate and "
-              "free of side effects";
-        return LaneUse::kUnknown;
-      }
-      auto t = AnalyzeLaneUseImpl(call->args[1], ctx, reason, metadata_mode);
-      auto f = AnalyzeLaneUseImpl(call->args[2], ctx, reason, metadata_mode);
-      if (t == LaneUse::kUnknown || f == LaneUse::kUnknown)
-        return LaneUse::kUnknown;
-      if (t == LaneUse::kVarying || f == LaneUse::kVarying)
-        return LaneUse::kVarying;
-      return t == LaneUse::kOneLane || f == LaneUse::kOneLane ||
-                     IsPointFloat(call->dtype)
-                 ? LaneUse::kOneLane
-                 : LaneUse::kUniform;
-    }
-    auto is_mask_logic = [&](const std::string &n) {
-      return MaskLogicVmiOpName(n) != nullptr;
-    };
-    if (is_mask_logic(name)) {
-      if (call->args.empty()) {
-        if (reason)
-          *reason = "empty mask-logic call";
-        return LaneUse::kUnknown;
-      }
-      LaneUse acc =
-          AnalyzeLaneUseImpl(call->args[0], ctx, reason, metadata_mode);
-      if (acc == LaneUse::kUnknown)
-        return LaneUse::kUnknown;
-      for (size_t i = 1; i < call->args.size(); ++i) {
-        LaneUse u =
-            AnalyzeLaneUseImpl(call->args[i], ctx, reason, metadata_mode);
-        if (u == LaneUse::kUnknown)
-          return LaneUse::kUnknown;
-        if (u == LaneUse::kVarying || acc == LaneUse::kUniform)
-          acc = u;
-      }
-      return acc;
-    }
-    if (name == "tl.infinity" || name == "tir.infinity") {
-      return LaneUse::kUniform;
-    }
+    return plan;
   }
   if (const auto *sel = expr.as<SelectNode>()) {
-    // Select(cond, t, f) -> vsel; lane use is varying if any arm is.
-    LaneUse c = AnalyzeLaneUseImpl(sel->condition, ctx, reason, metadata_mode);
-    LaneUse tv =
-        AnalyzeLaneUseImpl(sel->true_value, ctx, reason, metadata_mode);
-    LaneUse fv =
-        AnalyzeLaneUseImpl(sel->false_value, ctx, reason, metadata_mode);
-    if (c == LaneUse::kUnknown || tv == LaneUse::kUnknown ||
-        fv == LaneUse::kUnknown) {
-      if (reason != nullptr && reason->empty()) {
-        *reason = "unknown operand in Select";
-      }
-      return LaneUse::kUnknown;
+    if (!metadata && dtype.is_bool())
+      throw ValueError("type", "a bool-valued Select has no vreg lowering");
+    operand(sel->condition);
+    binary(sel->true_value, sel->false_value, "vsel");
+    return plan;
+  }
+  PrimExpr lhs, rhs;
+  if (auto *rel = MatchRelational(expr, &lhs, &rhs)) {
+    binary(lhs, rhs, nullptr);
+    if (!metadata)
+      PlanComparison(plan, rel->cmp);
+    return plan;
+  }
+  if (expr.as<MinNode>() || expr.as<MaxNode>()) {
+    if (const auto *min = expr.as<MinNode>()) {
+      binary(min->a, min->b, nullptr);
+    } else {
+      auto *max = expr.as<MaxNode>();
+      binary(max->a, max->b, nullptr);
     }
-    if (c == LaneUse::kVarying || tv == LaneUse::kVarying ||
-        fv == LaneUse::kVarying)
-      return LaneUse::kVarying;
-    if (c == LaneUse::kOneLane || tv == LaneUse::kOneLane ||
-        fv == LaneUse::kOneLane || IsPointFloat(expr.dtype()))
-      return LaneUse::kOneLane;
-    return LaneUse::kUniform;
+    if (!metadata)
+      PlanMinMax(plan, ctx.relaxed_minmax);
+    return plan;
   }
-  if (const auto *cast = expr.as<CastNode>()) {
-    auto use = AnalyzeLaneUseImpl(cast->value, ctx, reason, metadata_mode);
-    if (use == LaneUse::kUniform && IsPointCast(cast))
-      return LaneUse::kOneLane;
-    return use;
+  if (const auto *call = expr.as<CallNode>()) {
+    if (call->op.same_as(builtin::if_then_else())) {
+      if (call->args.size() != 3)
+        throw ValueError("expression",
+                         "tirx.if_then_else expects three operands");
+      operand(call->args[0]);
+      const auto condition = plan.args.front().result;
+      if (!condition.IsScalar())
+        throw PtoAnalysisError(
+            std::string("lazy tirx.if_then_else requires Scalar Bool, got ") +
+            (condition.IsPoint() ? "Mask1" : "MaskVL") +
+            ". Use T.Select only when both arms are safe to evaluate and free "
+            "of side effects");
+      binary(call->args[1], call->args[2], nullptr);
+      return plan;
+    }
+    auto bit = GetPtoBitOp(GetRef<Call>(call));
+    const auto *op = call->op.as<OpNode>();
+    const std::string name = op ? std::string(op->name) : "call";
+    if (bit != PtoBitOp::kNone) {
+      if (!metadata)
+        CheckPtoBitOp(GetRef<Call>(call), bit);
+      for (const auto &arg : call->args)
+        operand(arg);
+      if (!metadata)
+        PlanBitOp(plan, bit);
+    } else if (const char *mask = MaskLogicVmiOpName(name)) {
+      if (!dtype.is_bool())
+        throw ValueError(
+            "type", "bitwise mask combine requires bool (lane-mask) operands");
+      if (call->args.size() != (std::string_view(mask) == "vnot" ? 1U : 2U))
+        throw ValueError("expression", "wrong number of mask-logic operands");
+      for (const auto &arg : call->args)
+        operand(arg);
+      plan.op = mask;
+    } else if (const char *unary = VectorUnaryVmiOpName(name)) {
+      if (call->args.size() != 1U)
+        throw ValueError("expression", name + " expects exactly one operand");
+      if (!metadata && !IsSupportedVectorUnaryOp(name, call->args[0].dtype())) {
+        std::ostringstream msg;
+        msg << name << " vectorization does not support "
+            << call->args[0].dtype()
+            << " operands (per the VMI operation matrix)";
+        throw ValueError("expression", msg.str());
+      }
+      operand(call->args[0]);
+      plan.op = unary;
+    } else if (name != "tl.infinity" && name != "tir.infinity") {
+      throw ValueError("expression", "unsupported Call `" + name +
+                                         "` (only tirx.fabs/exp/log/sqrt and "
+                                         "tirx.reinterpret are vectorizable)");
+    }
+    return plan;
   }
-  if (reason != nullptr) {
-    std::ostringstream oss;
-    oss << "unsupported " << (metadata_mode ? "metadata" : "value") << " node `"
-        << expr->GetTypeKey() << "` in lane-use analysis";
-    *reason = oss.str();
+  if (const auto *n = expr.as<AndNode>())
+    binary(n->a, n->b, "vand");
+  else if (const auto *n = expr.as<OrNode>())
+    binary(n->a, n->b, "vor");
+  else if (const auto *n = expr.as<NotNode>()) {
+    operand(n->a);
+    plan.op = "vnot";
+  } else if (const auto *n = expr.as<ModNode>(); n && metadata) {
+    binary(n->a, n->b, nullptr);
+  } else {
+    if (const auto *n = expr.as<AddNode>())
+      binary(n->a, n->b, "vadd");
+    else if (const auto *n = expr.as<SubNode>())
+      binary(n->a, n->b, "vsub");
+    else if (const auto *n = expr.as<MulNode>())
+      binary(n->a, n->b, "vmul");
+    else if (const auto *n = expr.as<DivNode>())
+      binary(n->a, n->b, "vdiv");
+    else if (const auto *n = expr.as<FloorDivNode>())
+      binary(n->a, n->b, "vfloordiv");
+    else if (const auto *n = expr.as<FloorModNode>())
+      binary(n->a, n->b, "vfloormod");
+    else {
+      std::string key = expr->GetTypeKey();
+      throw ValueError("expression", "unsupported expression node `" +
+                                         key.substr(key.rfind('.') + 1) + "`");
+    }
+    if (!metadata)
+      CheckArithmetic(plan.op, result);
   }
-  return LaneUse::kUnknown;
+  return plan;
 }
 
 } // namespace
 
-LaneUse AnalyzeLaneUse(const PrimExpr &expr, LaneUseContext *ctx,
-                       std::string *reason) {
-  return AnalyzeLaneUseImpl(expr, ctx, reason, /*metadata_mode=*/false);
+ValuePlan AnalyzeValue(const PrimExpr &expr, const ValueContext &ctx) {
+  return AnalyzeValueImpl(expr, ctx, false);
 }
 
-LaneUse AnalyzeLaneUseMeta(const PrimExpr &expr, LaneUseContext *ctx,
-                           std::string *reason) {
-  return AnalyzeLaneUseImpl(expr, ctx, reason, /*metadata_mode=*/true);
+bool IsScalarMetadata(const PrimExpr &expr, const ValueContext &ctx,
+                      std::string *reason) {
+  try {
+    return AnalyzeValueImpl(expr, ctx, true).result.IsScalar();
+  } catch (const PtoAnalysisError &e) {
+    *reason = e.what();
+    return false;
+  }
 }
 
 bool IsSupportedVectorUnaryOp(const std::string &tirx_op, DataType dtype) {
@@ -1924,12 +1809,6 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
     return PlanScalarValueCast(cast, attrs, pair, reason);
   }
   return PlanVectorValueCast(cast, attrs, round_token, pair, reason);
-}
-
-std::optional<std::string> FindUnsupportedExprNode(const PrimExpr &expr) {
-  WhitelistVisitor visitor;
-  visitor(expr);
-  return visitor.unsupported;
 }
 
 // ---------------------------------------------------------------------------

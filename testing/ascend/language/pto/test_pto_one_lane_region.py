@@ -3,6 +3,8 @@
 import pytest
 import tilelang.ascend.language as T
 from tilelang import tvm
+from tilelang.ascend import transform as ascend_transform
+from tilelang.ascend.target import normalize_pto_target
 
 from testing.ascend.language.pto.test_pto_one_lane_masks import lower_ops
 from testing.ascend.language.pto.test_pto_parallel_vectorize_structure import _collect, _lower_capture, _verify_boundary_capture, _vmi_calls
@@ -161,6 +163,31 @@ def test_branch_masks_do_not_escape(integer, only_tail):
         assert cond.args[0].dtype.lanes == 1
         masks = [values[c.args[-1]].op.name for c in ops["tl.vmi.vstore"]]
         assert masks == (["tl.vmi.vcmps"] if only_tail else ["tl.vmi.vcmps", "tl.vmi.vcmps", "tl.vmi.create_mask"])
+
+
+def test_source_bind_identity_in_both_passes():
+    with _verify_boundary_capture() as before:
+        expected, _ = _lower_capture(wrapped_units(only_tail=True))
+    mod = before["module"].clone()
+    with normalize_pto_target("pto"):
+        direct = ascend_transform.VectorizeParallelToPTO()(mod.clone())
+        tvm.ir.assert_structural_equal(direct, expected)
+
+    # Keep the definition, but replace its use in the store by a different
+    # Var with exactly the same spelling and dtype.
+    (scale,) = _collect(mod, lambda n: isinstance(n, tvm.tirx.Bind) and isinstance(n.value, tvm.tirx.Mul))
+    other = tvm.tirx.Var(scale.var.name, scale.var.dtype)
+
+    def replace_use(store):
+        value = tvm.tirx.stmt_functor.substitute(store.value, {scale.var: other})
+        return tvm.tirx.BufferStore(store.buffer, value, store.indices)
+
+    ((gv, func),) = mod.functions_items()
+    body = tvm.tirx.stmt_functor.ir_transform(func.body, None, replace_use, ["tirx.BufferStore"])
+    mod.update_func(gv, func.with_body(body))
+    for transform in (ascend_transform.VerifyParallelToPTO, ascend_transform.VectorizeParallelToPTO):
+        with normalize_pto_target("pto"), pytest.raises(tvm.error.InternalError, match="not defined in this unit"):
+            transform()(mod.clone())
 
 
 def conditional_point(kind):
