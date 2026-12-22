@@ -45,6 +45,15 @@ PrimExpr SubstituteVar(const PrimExpr &expr, const VarNode *from, PrimExpr to);
 Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
                                        const Map<Var, PrimExpr> &bind_env);
 
+// Only the view fields used to compute this address. For example, [0, j]
+// does not use stride[0] or the trailing shape of a compact 2D view.
+ffi::Array<PrimExpr> PtoAddressMetadata(const tirx::Buffer &buffer,
+                                        const ffi::Array<PrimExpr> &indices);
+
+// Locally admissible pure calls in scalar indices and loop bounds. Callers
+// still check every operand, its lane use and any underlying memory access.
+bool IsSupportedScalarCall(const tirx::CallNode *op);
+
 /*! Check whether an address/index expression only uses supported
  * nodes: coordinate arithmetic over loop/bound vars, constants,
  * casts and pure intrinsics are allowed; loads inside the index

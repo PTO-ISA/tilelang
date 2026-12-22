@@ -22,8 +22,7 @@ Covered contract:
   into generic codegen;
 * attribute rules: accepted conversions pin the emitted rounding/saturation
   mode, and unsupported combinations are rejected with a reason (unknown keys,
-  illegal sat policies, unsupported type pairs and rounding modes,
-  lane-uniform FP8);
+  illegal sat policies, unsupported type pairs and rounding modes);
 * classification scenarios: external scalars, uniform loads, Bind aliases, 2D
   kept/selected coordinates, nested casts, and scalar cast then broadcast.
 
@@ -493,10 +492,8 @@ def test_2d_coordinate_classification(which, expect_vector):
 
 
 @pytest.mark.pto
-def test_lane_one_vector_context_is_not_constructible():
-    # {kVectorVmi, 1} would be a VMI value with one logical lane; the current
-    # Parallel VL contract cannot produce it (lanes are 64/128/256), and the
-    # planner rejects it explicitly.  The observable frontend boundary:
+def test_one_lane_result_does_not_change_vf_width():
+    # A point operation inside a valid VF can have logical width one.
     with pytest.raises(ValueError, match="lanes must be one of"):
         T.SimdVF(lanes=1)
 
@@ -581,8 +578,11 @@ def test_float_narrowing_options(dst, options, rounding, saturate):
         ("float32", "int16", {"round": "rm", "sat": False}, "F", "NOSAT"),
     ],
 )
-def test_vector_cast_instruction_options(src, dst, options, rounding, saturate):
-    line = _one(_lower_ann(src, dst, options), "vmi.vcvt(")
+@pytest.mark.parametrize("uniform", [False, True])
+def test_vector_cast_instruction_options(src, dst, options, rounding, saturate, uniform):
+    source = _lower_source(_ann_kernel(src, dst, 128, options, uniform=uniform))
+    line = _one(source, "vmi.vcvt(")
+    assert ("group=1," in source) == uniform
     for key, mode in [("rounding", rounding), ("saturate", saturate)]:
         if mode is None:
             assert f"{key}=" not in line
@@ -609,28 +609,30 @@ def test_unsupported_vector_cast(src, dst, options, error):
 
 
 @pytest.mark.pto
-def test_lane_uniform_fp8_conversion_is_rejected():
-    _expect_lower_error(
-        _ann_kernel("float8_e4m3fn", "float32", 128, {}, uniform=True),
-        "non-identity FP8 conversions have no scalar lowering",
-    )
+@pytest.mark.parametrize("src,dst", [("float16", "int16"), ("float16", "int32"), ("bfloat16", "int32")])
+@pytest.mark.parametrize("uniform", [False, True])
+def test_unavailable_float_integer_conversions(src, dst, uniform):
+    _expect_lower_error(_ann_kernel(src, dst, 128, {}, uniform=uniform), f"{src} -> {dst}.*unsupported")
+
+
+@pytest.mark.pto
+def test_lane_uniform_fp8_load_uses_point_register():
+    source = _lower_source(_ann_kernel("float8_e4m3fn", "float32", 128, {}, uniform=True))
+    assert "size=1)" in _one(source, "vmi.vload(")
+    assert "to_dtype=pto.f32" in _one(source, "vmi.vcvt(")
 
 
 # ---------------------------------------------------------------------------
 # E. Scalar paths and literal boundaries (existing semantics)
 # ---------------------------------------------------------------------------
 @pytest.mark.pto
-def test_scalar_float_widening_stays_scalar():
-    source = _lower_source(_ann_kernel("float16", "float32", 128, {}, uniform=True))
-    assert _cast_lines(source) == []
-    assert "vbrc" in source
-
-
-@pytest.mark.pto
-def test_scalar_float_narrowing_stays_scalar():
-    source = _lower_source(_ann_kernel("float32", "float16", 128, {}, uniform=True))
-    assert _cast_lines(source) == []
-    assert "vbrc" in source
+@pytest.mark.parametrize(("src", "dst"), [("float16", "float32"), ("float32", "float16"), ("bfloat16", "float32"), ("float32", "bfloat16")])
+def test_uniform_float_cast_precedes_broadcast(src, dst):
+    source = _lower_source(_ann_kernel(src, dst, 128, {}, uniform=True))
+    (converted,) = _cast_lines(source)
+    result = converted.split(" = ")[0]
+    assert "vmi.vcvt" in converted
+    assert f"vmi.vbrc({result}, group=1, size=128)" in source
 
 
 @pytest.mark.pto
@@ -657,10 +659,7 @@ def test_actual_t_cast_negative_to_unsigned_is_rejected_by_frontend():
 # ---------------------------------------------------------------------------
 @pytest.mark.pto
 def test_plan_value_cast_context_matrix_directly(tmp_path):
-    """The two passes can only produce scalar lanes=1 and VMI lanes=64/128/256,
-    so {kVectorVmi, 1} and {kScalar, 128} are unreachable end-to-end.  A local
-    C++ probe calls PlanValueCast directly for both and for positive
-    vector/scalar plans, without adding a product FFI."""
+    """Inspect scalar, one-lane and full-width plans without adding a product FFI."""
     binary = tmp_path / "cast_plan_probe"
     source = os.path.join(os.path.dirname(__file__), "cast_plan_context_probe.cc")
     command = [
@@ -696,7 +695,8 @@ def test_plan_value_cast_context_matrix_directly(tmp_path):
     run = subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stdout + run.stderr
     assert "FAIL" not in run.stdout, run.stdout
-    assert "kVectorVmi lanes=1 is rejected" in run.stdout
+    assert "one-lane integer widening" in run.stdout
+    assert "one-lane float conversion" in run.stdout
     assert "kScalar lanes=128 is rejected" in run.stdout
 
 
