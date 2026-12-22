@@ -810,7 +810,7 @@ def _unsupported_control_flow(kind):
         ("pipelined", "Pipelined loop cannot be nested inside a parallel loop"),
         ("break", "unsupported Call `tirx.break_loop`"),
         ("continue", "unsupported Call `tirx.continue_loop`"),
-        ("lazy_call", "unsupported Call `tirx.if_then_else`"),
+        ("lazy_call", "lazy tirx.if_then_else requires Scalar Bool, got MaskVL"),
     ],
 )
 def test_unsupported_control_flow_is_rejected(kind, diagnostic):

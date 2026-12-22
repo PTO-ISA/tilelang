@@ -7,6 +7,9 @@ import tilelang
 import tilelang.ascend.language as T
 from testing.ascend.language.pto.test_pto_parallel_private_alloc import (
     external_kernel,
+    float_initializer_kernel,
+    float_join_kernel,
+    scalar_control_kernel,
     private_kernel,
     rejected_kernel,
     cross_kernel,
@@ -163,11 +166,12 @@ def test_initialization(explicit):
 
 
 @pytest.mark.parametrize("kind", ["var", "array"])
-def test_inter_unit_integer_condition(kind):
-    kernel = tilelang.compile(inter_unit_condition_kernel(kind, "int32"), target="pto", out_idx=-1)
+@pytest.mark.parametrize("dtype", ["int32", "float32", "float16", "bfloat16"])
+def test_inter_unit_condition(kind, dtype):
+    kernel = tilelang.compile(inter_unit_condition_kernel(kind, dtype), target="pto", out_idx=-1)
     for value in (-3, 0, 3):
-        a = torch.full((128,), value, dtype=torch.int32)
-        expected = torch.full((64,), 2, dtype=torch.int32)
+        a = torch.full((128,), value, dtype=getattr(torch, dtype))
+        expected = torch.full((64,), 2, dtype=a.dtype)
         expected[:36] = value
         if value > 0:
             expected.fill_(7)
@@ -186,8 +190,9 @@ def test_inter_unit_same_dtype_load(kind, dtype):
         torch.testing.assert_close(kernel(a.npu()).cpu(), expected, rtol=0, atol=0)
 
 
-def test_inter_unit_lazy_float_initialization():
-    kernel = tilelang.compile(inter_unit_select_kernel(lazy=True), target="pto", out_idx=-1)
+@pytest.mark.parametrize("lazy", [True, False])
+def test_inter_unit_float_initialization(lazy):
+    kernel = tilelang.compile(inter_unit_select_kernel(lazy), target="pto", out_idx=-1)
     a = torch.arange(64, dtype=torch.float32) + 0.75
     for value in (-3, 0, 3):
         flag = torch.full((64,), value, dtype=torch.int32)
@@ -215,7 +220,10 @@ def test_private_lazy_initialization(kind, dtype, case):
 
 
 @pytest.mark.parametrize("kind", ["var", "array"])
-@pytest.mark.parametrize("dtype,case", [("bfloat16", "zero"), ("bfloat16", "sum"), ("float16", "sum"), ("float32", "sum")])
+@pytest.mark.parametrize(
+    "dtype,case",
+    [("bfloat16", "zero"), ("bfloat16", "sum"), ("float16", "sum"), ("float32", "sum"), ("bfloat16", "chain"), ("float16", "chain")],
+)
 def test_private_float_initialization_bits(kind, dtype, case):
     kernel = tilelang.compile(private_bits_kernel(kind, dtype, case), target="pto", out_idx=-1)
     bits = torch.int32 if dtype == "float32" else torch.int16
@@ -230,6 +238,17 @@ def test_private_float_initialization_bits(kind, dtype, case):
             expected[36:] = -32768 if flag > 0 else 0
         else:
             expected[36:] = payload if flag > 0 else one
+        assert torch.equal(kernel(a.npu()).cpu(), expected)
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_chained_reinterpret_binding(dtype):
+    kernel = tilelang.compile(private_bits_kernel("var", dtype, "chain_bind"), target="pto", out_idx=-1)
+    for bits in (-32768, 0x7FD3):
+        a = torch.arange(64, dtype=torch.int16)
+        a[0], a[1], a[2] = 1, bits + 1, -1
+        expected = a.clone()
+        expected[36:] = bits
         assert torch.equal(kernel(a.npu()).cpu(), expected)
 
 
@@ -368,3 +387,49 @@ def test_cross_layout_and_zero_trip_serial(kind):
         a[0] = count
         expected = 2 + count * (a[:64] + a[64:])
         torch.testing.assert_close(kernel(a.npu()).cpu(), expected.repeat(2), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("case", ["direct", "bind", "comparison", "int_select"])
+def test_one_lane_initializer(case):
+    kernel = tilelang.compile(float_initializer_kernel(case), target="pto", out_idx=-1)
+    for value in (-3.0, 0.0, 3.0):
+        a = torch.arange(64, dtype=torch.float32)
+        a[0] = value
+        expected = a.clone()
+        expected[36:] = value + 1 if case in ("direct", "bind") else (value if value > 0 else 1)
+        assert torch.equal(kernel(a.npu()).cpu(), expected)
+
+
+@pytest.mark.parametrize("kind", ["var", "array", "bind"])
+@pytest.mark.parametrize("other", ["float16", "bfloat16", "int32"])
+@pytest.mark.parametrize("from_fp32", [False, True])
+def test_one_lane_cast_initializer(kind, other, from_fp32):
+    src, dst = ("float32", other) if from_fp32 else (other, "float32")
+    kernel = tilelang.compile(inter_unit_init_kernel(kind, src, dst), target="pto", out_idx=-1)
+    a = torch.arange(64, dtype=getattr(torch, src)) - 13
+    expected = a.to(getattr(torch, dst))
+    expected[36:] = a[0]
+    assert torch.equal(kernel(a.npu()).cpu(), expected)
+
+
+def test_one_lane_lazy_binding():
+    kernel = tilelang.compile(float_join_kernel("bind"), target="pto", out_idx=-1)
+    for flag in (1, -1):
+        a = torch.full((64,), flag, dtype=torch.int32)
+        expected = torch.full((64,), 2.0 if flag > 0 else 3.0)
+        expected[:36] = 7
+        assert torch.equal(kernel(a.npu()).cpu(), expected)
+
+
+@pytest.mark.parametrize("case", ["reassign", "predicate", "bind_predicate"])
+def test_one_lane_update(case):
+    kernel = tilelang.compile(scalar_control_kernel(case), target="pto", out_idx=-1)
+    for flag in (3, -3):
+        a = torch.full((64,), float(flag))
+        expected = torch.full((64,), 2, dtype=torch.int32)
+        expected[:36] = flag
+        if case == "reassign":
+            expected.fill_(flag)
+        elif flag > 0:
+            expected.fill_(7)
+        assert torch.equal(kernel(a.npu()).cpu(), expected)

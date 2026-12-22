@@ -110,8 +110,9 @@ def rejected_kernel(kind, dtype="float32", shape=(1,)):
             b = T.alloc_shared((64,), dtype)
             T.copy(A, a)
             with T.SimdVF(lanes=64):
-                ext = T.alloc_local((1,), dtype)
-                ext[0] = a[0]
+                if kind == "broadcast":
+                    ext = T.alloc_local((1,), dtype)
+                    ext[0] = a[0]
                 for i in T.Parallel(64):
                     if kind == "var":
                         acc = T.alloc_var(dtype)
@@ -161,8 +162,7 @@ def test_ordinary_storage_rejects_invalid_access(kind, shape, reason):
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
 def test_fp8_array_copy_and_broadcast_admission(dtype):
     assert "pto.vmi.vload" in _lower(rejected_kernel("local", dtype)).kernel_source
-    with pytest.raises(Exception, match="unsupported scalar-to-vector broadcast dtype"):
-        _lower(rejected_kernel("broadcast", dtype))
+    _assert_verify_rejects(rejected_kernel("broadcast", dtype), "cannot store OneLaneVmi in a scalar local: ext")
 
 
 def test_singleton_private_store_uses_one_lane_mask():
@@ -526,8 +526,7 @@ def test_region_scalar_slot_checks(case):
         _assert_verify_rejects(main, reason)
 
 
-@pytest.mark.parametrize("case", ["direct", "bind", "array", "comparison", "tanh", "load", "int_select"])
-def test_inter_unit_float_initializers(case):
+def float_initializer_kernel(case):
     @T.prim_func
     def main(A: T.Tensor((64,), "float32"), Out: T.Tensor((64,), "float32")):
         with T.Kernel(1):
@@ -560,12 +559,36 @@ def test_inter_unit_float_initializers(case):
                         b[i] = x
             T.copy(b, Out)
 
+    return main
+
+
+def assert_point_initializer(kernel):
+    # The private slot must receive the single valid element, repeated across
+    # its full width. A scalar splat of a VMI register is invalid.
+    stages, _ = lower_capture(kernel)
+    mod = stages["vectorize"]
+    tx = tvm.tirx
+    defs = {b.var: b.value for b in nodes(mod, tx.Bind)}
+    (broadcast,) = [
+        defs[s.value]
+        for s in nodes(mod, tx.BufferStore)
+        if s.buffer.dtype.lanes == 64 and s.value in defs and "group" in getattr(defs[s.value], "annotations", {})
+    ]
+    assert broadcast.op.name == "tl.vmi.vbrc" and int(broadcast.annotations["group"]) == 1
+    assert broadcast.args[0].dtype.lanes == 1
+
+
+@pytest.mark.parametrize("case", ["direct", "bind", "array", "comparison", "tanh", "load", "int_select"])
+def test_inter_unit_float_initializers(case):
+    kernel = float_initializer_kernel(case)
     if case == "load":
-        _lower(main)
-    elif case == "int_select":
-        _assert_verify_rejects(main, "unsupported runtime scalar cast from float32 to int32")
+        _lower(kernel)
+    elif case == "array":
+        _assert_verify_rejects(kernel, "cannot store OneLaneVmi in a scalar local: tmp")
+    elif case == "tanh":
+        _assert_verify_rejects(kernel, "unsupported Call `tirx.tanh`")
     else:
-        _assert_verify_rejects(main, "runtime lane-uniform float computation")
+        assert_point_initializer(kernel)
 
 
 def inter_unit_init_kernel(kind, src, dst):
@@ -602,9 +625,13 @@ def inter_unit_init_kernel(kind, src, dst):
 @pytest.mark.parametrize("kind", ["var", "array", "bind", "read_only"])
 @pytest.mark.parametrize("other", ["float16", "bfloat16", "int32"])
 @pytest.mark.parametrize("from_fp32", [False, True])
-def test_inter_unit_scalar_cast_rejected(kind, other, from_fp32):
+def test_inter_unit_cast(kind, other, from_fp32):
     src, dst = ("float32", other) if from_fp32 else (other, "float32")
-    _assert_verify_rejects(inter_unit_init_kernel(kind, src, dst), f"unsupported runtime scalar cast from {src} to {dst}")
+    kernel = inter_unit_init_kernel(kind, src, dst)
+    if kind == "read_only":
+        _assert_verify_rejects(kernel, "cannot store OneLaneVmi in a scalar local: tmp")
+    else:
+        assert_point_initializer(kernel)
 
 
 def inter_unit_select_kernel(lazy):
@@ -629,8 +656,8 @@ def inter_unit_select_kernel(lazy):
     return main
 
 
-def test_inter_unit_float_select_rejected():
-    _assert_verify_rejects(inter_unit_select_kernel(lazy=False), "runtime scalar floating-point Select")
+def test_inter_unit_float_select():
+    assert_point_initializer(inter_unit_select_kernel(lazy=False))
 
 
 def private_lazy_init_kernel(kind, dtype, case):
@@ -700,8 +727,11 @@ def test_private_lazy_init_broadcasts_inside_branches(kind, case):
 
 def private_bits_kernel(kind, dtype, case):
     bits = "int32" if dtype == "float32" else "int16"
+    other = "float16" if dtype == "bfloat16" else "bfloat16"
 
     def initial(a):
+        if case == "chain":
+            return T.if_then_else(a[0] > 0, T.reinterpret(dtype, T.reinterpret(other, a[1] + a[2])), T.Cast(dtype, 1.0))
         if case == "zero":
             return T.if_then_else(a[0] > 0, T.Cast(dtype, -0.0), T.Cast(dtype, 0.0))
         return T.if_then_else(a[0] > 0, T.reinterpret(dtype, a[1] + a[2]), T.Cast(dtype, 1.0))
@@ -714,7 +744,10 @@ def private_bits_kernel(kind, dtype, case):
             T.copy(A, a)
             with T.SimdVF(lanes=64):
                 if kind == "var":
-                    if case == "default":
+                    if case == "chain_bind":
+                        v = T.reinterpret(other, a[1] + a[2])
+                        x = T.alloc_var(dtype, init=T.if_then_else(a[0] > 0, T.reinterpret(dtype, v), T.Cast(dtype, 1.0)))
+                    elif case == "default":
                         x = T.alloc_var(dtype)
                         if a[0] > 0:
                             x = T.Cast(dtype, -0.0)
@@ -798,8 +831,7 @@ def test_scalar_float_branch_local_use_and_reset():
     lower_capture(main)
 
 
-@pytest.mark.parametrize("case", ["bind", "uniform", "statement"])
-def test_scalar_float_join_rejected(case):
+def float_join_kernel(case):
     @T.prim_func
     def main(A: T.Tensor((64,), "int32"), Out: T.Tensor((64,), "float32")):
         with T.Kernel(1):
@@ -822,7 +854,18 @@ def test_scalar_float_join_rejected(case):
                     b[j] = x
             T.copy(b, Out)
 
-    _assert_verify_rejects(main, "conditional floating-point assignment" if case == "statement" else "floating-point if_then_else")
+    return main
+
+
+@pytest.mark.parametrize("case", ["bind", "uniform", "statement"])
+def test_scalar_float_join(case):
+    kernel = float_join_kernel(case)
+    if case == "bind":
+        assert_point_initializer(kernel)
+    elif case == "statement":
+        _assert_verify_rejects(kernel, "conditional floating-point assignment")
+    else:
+        _assert_verify_rejects(kernel, "cannot store OneLaneVmi in a scalar local: x")
 
 
 @pytest.mark.parametrize("predicate", ["isnan", "isfinite"])
@@ -854,11 +897,10 @@ def test_inter_unit_float_predicate_rejected(predicate, position, force_inline):
                     b[j] = x
             T.copy(b, Out)
 
-    _assert_verify_rejects(main, f"floating-point predicate tirx.{predicate}", pass_configs={"tl.force_let_inline": force_inline})
+    _assert_verify_rejects(main, f"unsupported Call `tirx.{predicate}`", pass_configs={"tl.force_let_inline": force_inline})
 
 
-@pytest.mark.parametrize("case", ["reassign", "bound", "predicate", "bind_predicate"])
-def test_inter_unit_scalar_control(case):
+def scalar_control_kernel(case):
     @T.prim_func
     def main(A: T.Tensor((64,), "float32"), Out: T.Tensor((64,), "int32")):
         with T.Kernel(1):
@@ -885,8 +927,16 @@ def test_inter_unit_scalar_control(case):
                     b[i] = x
             T.copy(b, Out)
 
-    reason = "unsupported runtime scalar cast" if case in ("reassign", "bound") else "runtime lane-uniform float computation"
-    _assert_verify_rejects(main, reason)
+    return main
+
+
+@pytest.mark.parametrize("case", ["reassign", "bound", "predicate", "bind_predicate"])
+def test_inter_unit_scalar_control(case):
+    kernel = scalar_control_kernel(case)
+    if case == "bound":
+        _assert_verify_rejects(kernel, "serial loop extent requires a scalar")
+    else:
+        _lower(kernel)
 
 
 def inter_unit_condition_kernel(kind, dtype):
@@ -920,8 +970,11 @@ def inter_unit_condition_kernel(kind, dtype):
 
 
 @pytest.mark.parametrize("kind", ["var", "array"])
-def test_direct_inter_unit_float_condition_rejected(kind):
-    _assert_verify_rejects(inter_unit_condition_kernel(kind, "float32"), "runtime lane-uniform float computation")
+def test_direct_inter_unit_float_condition(kind):
+    stages, _ = lower_capture(inter_unit_condition_kernel(kind, "float32"))
+    calls = nodes(stages["vectorize"], tvm.tirx.Call)
+    assert any(c.op.name == "tl.vmi.vcmps" and c.dtype.lanes == 1 for c in calls)
+    assert any(c.op.name == "tl.vmi.vcmps" and c.dtype.lanes == 64 for c in calls)
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
@@ -986,3 +1039,32 @@ def test_private_use_boundaries(case, diagnostic):
     body = tx.stmt_functor.ir_transform(func.body, None, post, ["tirx.SBlock"])
     with pytest.raises(Exception, match=diagnostic):
         ascend.VerifyParallelToPTO()(tvm.IRModule({"main": func.with_body(body)}))
+
+
+@pytest.mark.parametrize("reset", [False, True])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_loop_carried_scalar_float_join(reset, dynamic):
+    @T.prim_func
+    def main(A: T.Tensor((64,), "int32"), Out: T.Tensor((64,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), "int32")
+            b = T.alloc_shared((64,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                s = T.alloc_var("float32", init=2.0)
+                x = T.alloc_var("float32", init=1.0)
+                for t in T.serial(a[63] if dynamic else 2):
+                    if reset:
+                        s = 4.0
+                    for _i in T.Parallel(36):
+                        x = s
+                    if a[t] > 0:
+                        s = 3.0
+                for j in T.Parallel(64):
+                    b[j] = x
+            T.copy(b, Out)
+
+    if reset:
+        _lower(main)
+    else:
+        _assert_verify_rejects(main, "conditional floating-point assignment")

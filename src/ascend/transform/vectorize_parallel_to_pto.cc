@@ -12,28 +12,25 @@
  *      layout's own Forward result is the single source of truth);
  *   2. build the chunk loop for q in [0, E/L), mapping the loop variable
  *      to q * L + lane;
- *   3. classify UB accesses via the shared MemoryAccess analysis
+ *   3. classify every access via the shared MemoryAccess analysis
  *      (continuous -> vload/vstore via tl.access_ptr(start, L, rw);
- *      lane-uniform -> scalar BufferLoad with lane bound to 0);
+ *      lane-uniform -> scalar BufferLoad with lane bound to 0, or
+ *      vload(size=1) for FP8 and single-element VMI consumers);
  *   4. convert the structured source statements recursively: If becomes
  *      either a scalar IfThenElse (scalar condition) or a pair of branch
  *      masks derived from the current active mask, and Serial is copied
  *      through as a scalar shell with only its body converted;
- *   5. convert value expressions (value roles tracked by result dtype);
+ *   5. emit the shared value plan, including one-lane promotions;
  *      every VMI with a return value is bound through EmitBind before use;
  *   6. delete the consumed layout annotation, keep the SIMD_VF block
  *      annotations, and leave no unconverted Parallel behind.
- *
- * A local written in any automatic Parallel in a VF is a single register
- * shared by the units of that VF. Branches and tails merge into its current
- * value under the active mask. A full overwrite requires no merge.
  *
  * Mask model. The converter tracks SSA references to runtime VMI masks; no
  * runtime mask stack is emitted. The unit's chunk/tail root mask is
  * mask_var_ (`shared_mask_` when the extent is divisible, a per-chunk
  * create_mask(remaining) otherwise). Every statement region has an active
  * mask (`active_mask_`), initialized to the root mask and narrowed at each
- * lane-varying conditional:
+ * mask-valued conditional, including a runtime float comparison:
  *
  *     M_then = active & cond
  *     M_else = active & ~M_then            (only when an else arm exists)
@@ -54,7 +51,9 @@
  * supported. A third parallel layer or any other unsupported structure is
  * rejected by Verify.
  *
- * Non-divisible extents emit a tail chunk whose vload reads the full L
+ * A point float load reads only one element. A point result can use an
+ * unmasked point store unless a surrounding lane mask guards the write.
+ * Other non-divisible extents emit a tail chunk whose vload reads the full L
  * lanes from its chunk base: the ISA intentionally keeps load instructions
  * unmasked for performance, so the per-chunk tail mask constrains
  * computation and stores only, never the load. Reading the full L lanes
@@ -81,10 +80,12 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -284,9 +285,15 @@ private:
 };
 
 class VectorizeParallelToPTOImpl : public StmtExprMutator {
+  using ValueInfo = pto::ValueInfo;
+  using ValueKind = pto::ValueKind;
+  using ValuePlan = pto::ValuePlan;
+
+  explicit VectorizeParallelToPTOImpl(const PrimFunc &f) : values_(f) {}
+
 public:
   static PrimFunc Substitute(PrimFunc f, bool relaxed_minmax) {
-    VectorizeParallelToPTOImpl mutator;
+    VectorizeParallelToPTOImpl mutator(f);
     mutator.relaxed_minmax_ = relaxed_minmax;
     mutator.storage_.Build(f->body);
     PrimFuncNode *fptr = f.CopyOnWrite();
@@ -302,19 +309,15 @@ private:
   // two-layer adjacent Parallel nest (2D); a third parallel layer (or a
   // Parallel under an unsupported wrapper) is rejected by Verify and
   // defensively rejected here too.
-  // ------------------------------------------------------------------
-  // ------------------------------------------------------------------
-  // SIMD_VF block entry
-  // ------------------------------------------------------------------
-  // AllocBuffer is a flat definition visible to later siblings. Every other
-  // statement restores the owner environment on leaving its lexical scope.
   Stmt VisitStmt(const Stmt &stmt) final {
-    if (stmt.as<AllocBufferNode>()) {
-      return StmtExprMutator::VisitStmt(stmt);
-    }
+    auto saved = values_;
+    bool flat = values_.Enter(stmt);
     const size_t allocation_mark = active_allocations_.size();
     Stmt result = StmtExprMutator::VisitStmt(stmt);
-    active_allocations_.resize(allocation_mark);
+    if (!flat) {
+      active_allocations_.resize(allocation_mark);
+      values_ = std::move(saved);
+    }
     return result;
   }
 
@@ -322,26 +325,25 @@ private:
     for (const Buffer &buffer : op->alloc_buffers) {
       active_allocations_.push_back(buffer);
     }
-    if (op->name_hint != "SIMD_VF" || !unit_mappings_.empty()) {
-      auto block = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
-      return RemovePromotedAllocations(block);
+    if (op->name_hint != "SIMD_VF" || in_region_) {
+      return RemovePromotedAllocations(
+          Downcast<SBlock>(StmtExprMutator::VisitStmt_(op)));
     }
     // Shared region scan: the same implementation Verify uses, so
     // skip/reject/convert decisions cannot drift apart.
     const Stmt &region = op->body;
     pto_analysis::PtoRegionScan scan = pto_analysis::ScanPtoRegion(region);
     if (!scan.has_any_parallel) {
-      // Pure hand-written VMI region (possibly with control flow): skipped
-      // by both passes; no lanes annotation needed.
+      // Leave scalar and hand-written VMI regions on their original path.
       return StmtExprMutator::VisitStmt_(op);
     }
     ICHECK(!scan.has_unsupported_wrapper)
         << "[VectorizeParallelToPTO] internal error: unsupported wrapper "
            "structure passed Verify: "
         << scan.issue;
-    ICHECK(!scan.units.empty())
-        << "[VectorizeParallelToPTO] internal error: parallel units lost "
-           "after scan";
+    in_region_ = true;
+    lanes_ = op->annotations.at("tl.simdvf_lanes").as<IntImmNode>()->value;
+    point_mask_ = std::nullopt;
 
     // Compute each inverse once for both mask planning and conversion.
     bool any_divisible = false;
@@ -351,17 +353,18 @@ private:
       unit_mappings_.emplace(unit, std::move(mapping));
     }
 
-    // Keep the mapping alive across ConvertUnit and ConvertScoped resets.
-    lanes_ = unit_mappings_.at(scan.units.front()).lanes;
+    // Mask1 can guard a private assignment between two tail-only units.
+    // Expand it over the full slot, independently of either unit's tail.
+    const auto &slots = storage_.PrivateAllocations(op);
     Array<Stmt> prologue;
-    if (any_divisible) {
-      shared_mask_ = Var("mask", DataType::Bool(lanes_));
+    if (any_divisible || !slots.empty()) {
+      shared_mask_ = Var("mask", DataType::Bool(static_cast<int>(lanes_)));
       IntImm size(DataType::Int(32), lanes_);
       prologue.push_back(
           Bind(shared_mask_, Call(shared_mask_.dtype(), VmiOp("create_mask"),
                                   {size}, {{"size", size}})));
     }
-    for (const Buffer &old : storage_.PrivateAllocations(op)) {
+    for (const Buffer &old : slots) {
       Buffer slot = decl_buffer(old->shape, old->dtype.with_lanes(lanes_),
                                 old->name + "_v", old.scope());
       promoted_.Set(old->data, slot);
@@ -377,18 +380,20 @@ private:
       }
     }
     Stmt new_body = VisitStmt(region);
+    if (point_mask_.has_value())
+      prologue.push_back(
+          Bind(*point_mask_, Call(DataType::Bool(), VmiOp("create_mask"),
+                                  {Integer(1)}, {{"size", Integer(1)}})));
+    // VPTO requires mask definitions inside the vecscope.
     if (!prologue.empty()) {
-      // Keep register values and masks inside the target vecscope.
-      const auto *scope = new_body.as<AttrStmtNode>();
-      if (scope && scope->attr_key == "tl.simdvf_scope") {
-        prologue.push_back(scope->body);
+      if (const auto *scope = new_body.as<AttrStmtNode>();
+          scope && scope->attr_key == "tl.simdvf_scope")
         new_body = AttrStmt(scope->node, scope->attr_key, scope->value,
-                            SeqStmt::Flatten(prologue));
-      } else {
-        prologue.push_back(new_body);
-        new_body = SeqStmt::Flatten(prologue);
-      }
+                            SeqStmt::Flatten(prologue, scope->body));
+      else
+        new_body = SeqStmt::Flatten(prologue, new_body);
     }
+    in_region_ = false;
     unit_mappings_.clear();
     promoted_.clear();
     saved_bits_.clear();
@@ -410,6 +415,193 @@ private:
     return block;
   }
 
+  Var PointMask() {
+    if (!point_mask_.has_value())
+      point_mask_ = Var("point_mask", DataType::Bool());
+    return *point_mask_;
+  }
+
+  PrimExpr ToPoint(const PrimExpr &value, Array<Stmt> *pre) {
+    ICHECK(value.dtype().is_scalar());
+    if (auto bits = BroadcastBits(value))
+      return ReinterpretVector(ToPoint(bits.value(), pre), value.dtype(), pre);
+    if (const auto *load = value.as<BufferLoadNode>();
+        load && !load->predicate.defined() &&
+        pto::UsePointLoad(load->buffer,
+                          in_unit_ ? unit_mapping_.logical_extent : 1))
+      return PointLoad(load, load->indices, pre);
+    return EmitBind(
+        "point",
+        Call(value.dtype(), VmiOp("vbrc"), {value}, {{"size", Integer(1)}}),
+        pre);
+  }
+
+  PrimExpr PointLoad(const BufferLoadNode *load, const Array<PrimExpr> &indices,
+                     Array<Stmt> *pre) {
+    // A one-element vload cannot carry the source access predicate.
+    ICHECK(!load->predicate.defined() ||
+           is_one(arith::Analyzer().Simplify(load->predicate.value())))
+        << "[VectorizeParallelToPTO] cannot drop a non-trivial load predicate";
+    const Buffer &buffer = load->buffer;
+    PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
+                        {BufferLoad(buffer, indices), Integer(1), Integer(1)});
+    return EmitBind("point_load",
+                    Call(buffer->dtype, VmiOp("vload"), {ptr, Integer(0)},
+                         {{"size", Integer(1)}}),
+                    pre);
+  }
+
+  Stmt PointStore(const Buffer &buffer, const Array<PrimExpr> &indices,
+                  const PrimExpr &value) {
+    auto ptr = Call(DataType::Handle(), tl::access_ptr(),
+                    {BufferLoad(buffer, indices), Integer(1), Integer(2)});
+    return Evaluate(
+        Call(DataType::Void(), VmiOp("vstore"), {value, ptr, Integer(0)}));
+  }
+
+  // Region-level expressions are visited at the original statement, so a
+  // guarded UB read is never hoisted past its scalar guard.
+  Stmt VisitStmt_(const BindNode *op) final {
+    if (!in_region_ || pto::IsExplicitSIMDCall(op->value)) {
+      values_.Define(op->var);
+      return StmtExprMutator::VisitStmt_(op);
+    }
+    Array<Stmt> pre;
+    auto plan = Plan(op->value);
+    PrimExpr value = EmitValue(plan, &pre);
+    values_.Define(op->var, plan.result.kind);
+    if (plan.result.IsScalar()) {
+      if (auto bits = BroadcastBits(value)) {
+        // Keep the operand at its original binding before any UB updates.
+        Var raw(op->var->name_hint + "_bits", bits.value().dtype());
+        saved_bits_.Set(op->var, raw);
+        return SeqStmt::Flatten(
+            pre, Bind(raw, bits.value()),
+            Bind(op->var, reinterpret(op->var.dtype(), raw)));
+      }
+    }
+    return SeqStmt::Flatten(pre, Bind(op->var, value));
+  }
+
+  // Keep the scalar guard around lazy loads. Join on the vector slot
+  // so two literal arms cannot fold into an unsupported scalar float select.
+  Stmt InitializePrivateSlot(const Buffer &slot, const ValuePlan &plan) {
+    Array<Stmt> pre;
+    if (const auto *choice = plan.expr.as<CallNode>();
+        choice && choice->op.same_as(builtin::if_then_else()) &&
+        pto::IsFloatFamily(plan.result.dtype)) {
+      auto cond = EmitValue(plan.args[0], &pre);
+      auto yes = InitializePrivateSlot(slot, plan.args[1]);
+      auto no = InitializePrivateSlot(slot, plan.args[2]);
+      return SeqStmt::Flatten(pre, IfThenElse(cond, yes, no));
+    }
+    auto value = EmitValue(plan, &pre);
+    value = Promote(value, plan.result, ValueKind::kVectorVmi, &pre, "init");
+    if (region_mask_) {
+      auto mask = ExpandPredicate(*region_mask_, &pre);
+      value =
+          EmitSelectValues(mask, value, BufferLoad(slot, {Integer(0)}), &pre);
+    }
+    return SeqStmt::Flatten(pre, BufferStore(slot, value, {Integer(0)}));
+  }
+
+  Stmt VisitStmt_(const BufferStoreNode *op) final {
+    if (!in_region_ || op->predicate.defined())
+      return StmtExprMutator::VisitStmt_(op);
+    Array<Stmt> pre;
+    auto plan = Plan(op->value);
+    if (auto slot = promoted_.Get(op->buffer->data))
+      return InitializePrivateSlot(slot.value(), plan);
+    PrimExpr value = EmitValue(plan, &pre);
+    if (storage_.IsOrdinary(op->buffer)) {
+      ICHECK(!region_mask_ && plan.result.IsScalar());
+      if (BroadcastBits(value).defined())
+        bit_slots_.insert(op->buffer->data.get());
+      return SeqStmt::Flatten(pre, BufferStore(op->buffer, value, op->indices));
+    }
+    if (!region_mask_.has_value()) {
+      if (plan.result.IsPoint())
+        return SeqStmt::Flatten(pre,
+                                PointStore(op->buffer, op->indices, value));
+      return SeqStmt::Flatten(pre, BufferStore(op->buffer, value, op->indices));
+    }
+    // A three-argument point store is unconditional. Under Mask1 use a
+    // masked store only at a proven block boundary. For other addresses
+    // the scalar pointer carries the whole displacement (including high bits).
+    if (plan.result.IsScalar())
+      value = ToPoint(value, &pre);
+    auto ptr =
+        Call(DataType::Handle(), tl::access_ptr(),
+             {BufferLoad(op->buffer, op->indices), Integer(1), Integer(2)});
+    int bits = op->buffer->dtype.bits();
+    auto index = op->buffer->ElemOffset(op->indices)[0];
+    PrimExpr write;
+    if (analyzer_.CanProveEqual(floormod(index, 256 / bits), 0)) {
+      write = Call(DataType::Void(), VmiOp("vstore"),
+                   {value, ptr, Integer(0), *region_mask_});
+    } else {
+      auto zero =
+          ToPoint(make_zero(DataType::UInt(bits == 32 ? 32 : 16)), &pre);
+      write = Call(DataType::Void(), VmiOp("vscatter"),
+                   {value, ptr, Integer(0), zero, *region_mask_});
+    }
+    return SeqStmt::Flatten(pre, Evaluate(write));
+  }
+
+  Stmt VisitStmt_(const EvaluateNode *op) final {
+    if (!in_region_ || pto::IsExplicitSIMDCall(op->value))
+      return StmtExprMutator::VisitStmt_(op);
+    Array<Stmt> pre;
+    auto value = EmitValue(Plan(op->value), &pre);
+    return SeqStmt::Flatten(pre, Evaluate(value));
+  }
+
+  Stmt VisitStmt_(const IfThenElseNode *op) final {
+    auto saved = values_;
+    if (!in_region_) {
+      auto yes = VisitStmt(op->then_case);
+      values_ = std::move(saved);
+      Optional<Stmt> no;
+      if (op->else_case.defined())
+        no = VisitStmt(op->else_case.value());
+      return IfThenElse(op->condition, yes, no, op->span);
+    }
+    Array<Stmt> pre;
+    auto plan = Plan(op->condition);
+    auto cond = EmitValue(plan, &pre);
+    if (plan.result.IsScalar()) {
+      Stmt yes = VisitStmt(op->then_case);
+      values_ = std::move(saved);
+      Optional<Stmt> no;
+      if (op->else_case.defined())
+        no = VisitStmt(op->else_case.value());
+      return SeqStmt::Flatten(pre, IfThenElse(cond, yes, no));
+    }
+    // Snapshot both predicates before either arm writes. Keep the condition
+    // at width one across units, then expand under each unit's own root mask.
+    auto parent = region_mask_;
+    Var root = parent.has_value() ? *parent : PointMask();
+    auto intersect = [&](PrimExpr predicate) {
+      return EmitBind("point_branch",
+                      Call(DataType::Bool(), VmiOp("vand"), {root, predicate}),
+                      &pre);
+    };
+    Var yes = intersect(cond);
+    Var no;
+    if (op->else_case.defined())
+      no = intersect(EmitBind(
+          "point_not", Call(DataType::Bool(), VmiOp("vnot"), {cond}), &pre));
+    region_mask_ = yes;
+    pre.push_back(VisitStmt(op->then_case));
+    values_ = std::move(saved);
+    if (op->else_case.defined()) {
+      region_mask_ = no;
+      pre.push_back(VisitStmt(op->else_case.value()));
+    }
+    region_mask_ = parent;
+    return SeqStmt::Flatten(pre);
+  }
+
   Stmt VisitStmt_(const AllocBufferNode *op) final {
     if (storage_.IsPrivate(op->buffer->data))
       return Evaluate(0);
@@ -417,47 +609,10 @@ private:
     return GetRef<Stmt>(op);
   }
 
-  Stmt VisitStmt_(const BindNode *op) final {
-    if (!unit_mappings_.empty()) {
-      if (auto bits = BroadcastBits(op->value)) {
-        // Evaluate just once, before any later writes to the input UB.
-        // Keep the typed binding for any remaining scalar consumers.
-        Var raw(op->var->name_hint + "_bits", bits.value().dtype());
-        saved_bits_.Set(op->var, raw);
-        return SeqStmt::Flatten(
-            Bind(raw, bits.value()),
-            Bind(op->var, reinterpret(op->var.dtype(), raw)));
-      }
-    }
-    return StmtExprMutator::VisitStmt_(op);
-  }
-
-  // Explicit initializers and resets between units execute in source order.
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    if (!promoted_.count(op->buffer->data)) {
-      if (!unit_mappings_.empty() && storage_.IsOrdinary(op->buffer) &&
-          BroadcastBits(op->value).defined())
-        bit_slots_.insert(op->buffer->data.get());
-      return StmtExprMutator::VisitStmt_(op);
-    }
-    return InitializePrivateSlot(promoted_[op->buffer->data], op->value);
-  }
-
-  Stmt InitializePrivateSlot(const Buffer &slot, const PrimExpr &value) {
-    // A scalar float join can become an unsupported A5 select even for
-    // two constants. Keep loads lazy and join the two vector writes.
-    if (const auto *choice = pto::MatchPrivateFloatChoice(value)) {
-      Stmt then_case = InitializePrivateSlot(slot, choice->args[1]);
-      Stmt else_case = InitializePrivateSlot(slot, choice->args[2]);
-      return IfThenElse(choice->args[0], then_case, else_case);
-    }
-    Array<Stmt> seq;
-    PrimExpr vec = BroadcastToLanes("init", value, &seq);
-    seq.push_back(BufferStore(slot, vec, {Integer(0)}));
-    return SeqStmt::Flatten(seq);
-  }
-
   Stmt VisitStmt_(const ForNode *op) final {
+    if (in_region_ && op->kind == ForKind::kParallel &&
+        pto::UsesExplicitSIMD(op->body))
+      return GetRef<Stmt>(op);
     auto it = unit_mappings_.find(GetRef<For>(op));
     if (it != unit_mappings_.end()) {
       return ConvertUnit(it->first, it->second);
@@ -534,20 +689,24 @@ private:
       // this var is what it binds and what the body references.
       mask_var_ = Var("mask", DataType::Bool(static_cast<int>(lanes_)));
     }
-    // The root mask is also the initial active mask of the unit body. A
+    // Start each unit with its root mask and any outer predicate. A
     // lane-varying conditional narrows it for its own arms only; statements
     // after the conditional (and statements in a serial shell) keep the
     // surrounding active mask.
     active_mask_ = mask_var_;
 
+    in_unit_ = true;
     // Convert the unit body statements in order. For a 2D unit this is
     // the innermost compute body; the outer (kept) coordinate is
     // re-emitted as a serial loop around the chunk loop.
     Array<Stmt> unit_stmts;
+    if (region_mask_.has_value())
+      active_mask_ = Downcast<Var>(ExpandPredicate(*region_mask_, &unit_stmts));
     ConvertBody(inner != nullptr ? static_cast<const Stmt &>(inner->body)
                                  : static_cast<const Stmt &>(loop->body),
                 &unit_stmts);
 
+    in_unit_ = false;
     // Drop binds whose value is never used (address-only aliases and
     // unused source binds strand vci/vbrc/vadd/vload chains) before the
     // chunk loop is built.
@@ -620,12 +779,16 @@ private:
     return result;
   }
 
-  // Substitute the analysis chunk var with the real loop var q (and keep
-  // the lane placeholder for lane-binding steps).
-  PrimExpr BindChunkToQ(const PrimExpr &expr) const {
+  // Materialize the chunk base. Keep the lazy condition intact and expose
+  // any common alignment factor to both the final UB check and PTOAS.
+  PrimExpr BindChunkToQ(const PrimExpr &expr, int store_bits = 0) {
     class Replacer : public ExprMutator {
     public:
-      Replacer(const VarNode *from, const Var &to) : from_(from), to_(to) {}
+      Replacer(const VarNode *from, const Var &to, arith::Analyzer *analyzer,
+               int store_bits)
+          : from_(from), to_(to), analyzer_(analyzer), store_bits_(store_bits) {
+      }
+
       PrimExpr VisitExpr_(const VarNode *op) final {
         if (op == from_) {
           return to_;
@@ -633,11 +796,36 @@ private:
         return ffi::GetRef<PrimExpr>(op);
       }
 
+      PrimExpr VisitExpr_(const CallNode *op) final {
+        auto call = Downcast<Call>(ExprMutator::VisitExpr_(op));
+        if (!op->op.same_as(builtin::if_then_else()) || !op->dtype.is_int() ||
+            op->dtype.bits() < 32)
+          return call;
+
+        auto a = call->args[1], b = call->args[2];
+        // e.g. (p ? (8 // k) * 8 : 0) -> (p ? 8 // k : 0) * 8.
+        // Neither arm is speculated. The physical base and any remaining
+        // offsets still have to pass the final alignment check.
+        if (!store_bits_)
+          return call;
+        auto scale = IntImm(op->dtype, 32 * 8 / store_bits_);
+        if (!analyzer_->CanProveEqual(floormod(a, scale), 0) ||
+            !analyzer_->CanProveEqual(floormod(b, scale), 0))
+          return call;
+        return if_then_else(call->args[0],
+                            analyzer_->Simplify(floordiv(a, scale)),
+                            analyzer_->Simplify(floordiv(b, scale))) *
+               scale;
+      }
+
     private:
       const VarNode *from_;
       Var to_;
+      arith::Analyzer *analyzer_;
+      int store_bits_;
     };
-    return Replacer(chunk_analysis_.get(), chunk_var_)(expr);
+    return Replacer(chunk_analysis_.get(), chunk_var_, &analyzer_,
+                    store_bits)(expr);
   }
 
   // Rewrite Var references inside metadata objects through value_map_
@@ -886,7 +1074,8 @@ private:
     if (const auto *bind = body.as<BindNode>()) {
       // Whitelist is Verify's job; defensive check here.
       Array<Stmt> pre;
-      PrimExpr value = ConvertExpr(bind->value, &pre);
+      auto plan = Plan(bind->value);
+      PrimExpr value = EmitValue(plan, &pre);
       // Pre-binds first, then the Bind itself.
       for (const auto &s : pre) {
         out->push_back(s);
@@ -894,6 +1083,7 @@ private:
       Var new_var(bind->var->name_hint, value.dtype());
       bind_env_.Set(bind->var, bind->value); // analysis environment
       value_map_.Set(bind->var, new_var);    // value environment
+      values_.Define(bind->var, plan.result.kind);
       out->push_back(Bind(new_var, value));
       return;
     }
@@ -901,11 +1091,11 @@ private:
       // Verify admits only absent or expression-local constant-true predicates.
       // The access is unconditional within the current branch's active mask.
       Array<Stmt> pre;
-      PrimExpr value = ConvertExpr(store->value, &pre);
+      auto plan = Plan(store->value);
+      PrimExpr value = EmitValue(plan, &pre);
       if (promoted_.count(store->buffer->data)) {
         Buffer slot = promoted_[store->buffer->data];
-        if (value.dtype().is_scalar())
-          value = BroadcastToLanes("brc", value, &pre);
+        value = Promote(value, plan.result, ValueKind::kVectorVmi, &pre);
         ICHECK_EQ(value.dtype(), slot->dtype);
         if (unit_mapping_.tail_lanes || !active_mask_.same_as(mask_var_)) {
           // A branch or a partial chunk must preserve inactive lanes even
@@ -919,41 +1109,81 @@ private:
         out->push_back(BufferStore(slot, value, {Integer(0)}));
         return;
       }
+      const bool single = unit_mapping_.logical_extent == 1;
+      auto indices = store->indices;
+      if (single && !unit_mapping_.is_2d) {
+        // Verify permits a scalar Bind as a point destination. Reference
+        // the converted SSA value even if its source has since changed.
+        indices = tirx::Substitute(
+            indices, [&](const Var &var) -> Optional<PrimExpr> {
+              auto bound = value_map_.Get(var);
+              if (bound && values_.Lookup(var)->IsScalar())
+                return bound.value();
+              return std::nullopt;
+            });
+      }
       auto access = pto_analysis::AnalyzeBufferAccess(
-          store->buffer, store->indices, /*is_write=*/true, loop_var_,
-          CurrentMapping(), &analyzer_, bind_env_);
-      if (access.pattern == pto_analysis::AccessPattern::kContinuous ||
-          (access.pattern == pto_analysis::AccessPattern::kLaneUniform &&
-           unit_mapping_.logical_extent == 1)) {
-        if (value.dtype().lanes() == 1) {
-          value = BroadcastToLanes("vbrc_val", value, &pre);
-        }
-        Array<PrimExpr> start_idx;
-        for (const auto &idx : access.start_indices) {
-          start_idx.push_back(
-              analyzer_.Simplify(BindChunkToQ(SubstituteLaneZero(idx))));
-        }
+          store->buffer, indices, /*is_write=*/true, loop_var_,
+          CurrentMapping(), &analyzer_, bind_env_, &storage_);
+      Array<PrimExpr> start_idx;
+      const int bits = store->buffer->dtype.bits();
+      for (const auto &idx : access.start_indices)
+        start_idx.push_back(
+            analyzer_.Simplify(BindChunkToQ(SubstituteLaneZero(idx), bits)));
+      InvalidateFloorReads(store->buffer->data);
+      // A scalar If still guards a point store. Under a vector branch only
+      // the current lane mask can suppress it, even for Parallel(1).
+      auto info = plan.result;
+      if (single && value.as<BufferLoadNode>() &&
+          pto::IsPointFloat(value.dtype())) {
+        value = ToPoint(value, &pre);
+        info.kind = ValueKind::kOneLaneVmi;
+      }
+      if (single && active_mask_.same_as(mask_var_) && info.IsPoint()) {
+        out->push_back(
+            SeqStmt::Flatten(pre, PointStore(store->buffer, start_idx, value)));
+        return;
+      }
+      if (info.lane_use() == pto::LaneUse::kUniform)
+        value = BroadcastToLanes("vbrc_val", value, &pre, info.kind);
+      Stmt write;
+      // Ordinary masked stores require 32-byte alignment. Parallel(1)
+      // has a single chunk, hence q == 0 even for a dynamic point address.
+      if (single && !analyzer_.CanProveEqual(
+                        floormod(access.start_offset, 32 * 8 / bits), 0)) {
+        Array<PrimExpr> origin;
+        for (const auto &idx : start_idx)
+          origin.push_back(make_zero(idx.dtype()));
         PrimExpr ptr =
             Call(DataType::Handle(), tl::access_ptr(),
-                 {BufferLoad(store->buffer, start_idx),
-                  IntImm(DataType::Int(32), static_cast<int>(lanes_)),
-                  IntImm(DataType::Int(32), 2)});
-        for (const auto &s : pre) {
-          out->push_back(s);
+                 {BufferLoad(store->buffer, origin), Integer(1), Integer(2)});
+        PrimExpr offset = analyzer_.Simplify(
+            pto::SubstituteVar(access.start_offset, chunk_analysis_.get(),
+                               make_zero(chunk_analysis_.dtype())) -
+            store->buffer->ElemOffset(origin)[0]);
+        // For B8/B16 the index register is only 16 bits. Leave high bits in
+        // the scalar base so a large point address cannot silently wrap.
+        PrimExpr base = make_zero(offset.dtype());
+        const int index_bits = bits == 32 ? 32 : 16;
+        if (offset.dtype().bits() > index_bits) {
+          const auto window = IntImm(offset.dtype(), int64_t{1} << index_bits);
+          base = analyzer_.Simplify(floordiv(offset, window) * window);
+          offset = analyzer_.Simplify(floormod(offset, window));
         }
-        InvalidateFloorReads(store->buffer->data);
-        // The store writes exactly the lanes the current statement region
-        // executes: the root chunk/tail mask, narrowed by every enclosing
-        // lane-varying conditional. No destination read-back is needed.
-        out->push_back(Evaluate(
-            Call(DataType::Void(), VmiOp("vstore"),
-                 {value, ptr, IntImm(DataType::Int(32), 0), active_mask_})));
+        PrimExpr offsets = BroadcastToLanes(
+            "point_offset", cast(DataType::UInt(index_bits), offset), &pre);
+        write = Evaluate(Call(DataType::Void(), VmiOp("vscatter"),
+                              {value, ptr, base, offsets, active_mask_}));
       } else {
-        ICHECK(false)
-            << "[VectorizeParallelToPTO] multiple lanes store to the same "
-               "address in buffer "
-            << store->buffer->name;
+        PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(),
+                            {BufferLoad(store->buffer, start_idx),
+                             Integer(single ? 1 : lanes_), Integer(2)});
+        write = Evaluate(Call(DataType::Void(), VmiOp("vstore"),
+                              {value, ptr, Integer(0), active_mask_}));
       }
+      for (const auto &s : pre)
+        out->push_back(s);
+      out->push_back(write);
       return;
     }
     if (const auto *attr = body.as<AttrStmtNode>()) {
@@ -986,7 +1216,7 @@ private:
       // Convert the expression with the same machinery so no stale loop
       // variable survives; the whitelist is Verify's job.
       Array<Stmt> pre;
-      PrimExpr value = ConvertExpr(eval->value, &pre);
+      PrimExpr value = EmitValue(Plan(eval->value), &pre);
       for (const auto &s : pre) {
         out->push_back(s);
       }
@@ -1014,6 +1244,7 @@ private:
   void ConvertScoped(const Stmt &stmt, const Var &mask, Array<Stmt> *out) {
     Map<Var, PrimExpr> saved_env = bind_env_;
     Map<Var, Var> saved_map = value_map_;
+    auto saved_values = values_;
     Var saved_mask = active_mask_;
     // A shared divmod result must dominate both uses under the same mask.
     floor_.available_groups.clear();
@@ -1023,6 +1254,7 @@ private:
     active_mask_ = saved_mask;
     bind_env_ = std::move(saved_env);
     value_map_ = std::move(saved_map);
+    values_ = std::move(saved_values);
   }
 
   // Copy a scalar serial shell through and convert only its body. The bounds
@@ -1041,7 +1273,10 @@ private:
                    Range::FromMinExtent(loop->min, loop->extent),
                    /*allow_override=*/true);
     Array<Stmt> inner;
+    auto saved = values_;
+    values_.Define(loop->loop_var);
     ConvertScoped(loop->body, active_mask_, &inner);
+    values_ = std::move(saved);
     // Keep the shell's step (and annotations): the step only changes the
     // sequence of values the induction variable takes, and the shell stays
     // lane-uniform either way.
@@ -1067,7 +1302,12 @@ private:
   void ConvertIf(const IfThenElseNode *node, Array<Stmt> *out) {
     const Var parent = active_mask_;
     Array<Stmt> pre;
-    PrimExpr cond = ConvertExpr(node->condition, &pre);
+    // A shared condition uses its own one-element mask even when lane 0
+    // is inactive. Expand it only at the branch that consumes it.
+    auto plan = Plan(node->condition);
+    PrimExpr cond = EmitValue(plan, &pre);
+    if (plan.result.IsPoint())
+      cond = ExpandPredicate(cond, &pre);
     for (const auto &s : pre) {
       out->push_back(s);
     }
@@ -1075,7 +1315,7 @@ private:
         << "[VectorizeParallelToPTO] internal error: If condition passed "
            "Verify without a bool dtype: "
         << cond.dtype();
-    if (IsScalarBool(cond)) {
+    if (plan.result.IsScalar()) {
       Array<Stmt> then_stmts;
       ConvertScoped(node->then_case, parent, &then_stmts);
       Stmt then_body = SeqStmt::Flatten(then_stmts);
@@ -1131,58 +1371,67 @@ private:
   }
 
   // ------------------------------------------------------------------
-  // Expression conversion (index vars resolve through bind_env_)
+  // Resolve the source expression once. Emission consumes its plan.
   // ------------------------------------------------------------------
-  PrimExpr ConvertExpr(const PrimExpr &expr, Array<Stmt> *pre) {
-    if (const auto *load = expr.as<BufferLoadNode>()) {
-      if (storage_.IsOrdinary(load->buffer)) {
-        Buffer slot = promoted_.count(load->buffer->data)
-                          ? promoted_[load->buffer->data]
-                          : load->buffer;
-        // ConvertIf fixes both masks before either arm writes. A source
-        // binding such as old = x already captures its value in ConvertBody.
-        return BufferLoad(slot, {Integer(0)});
-      }
-      auto access = pto_analysis::AnalyzeBufferAccess(
-          load->buffer, load->indices, /*is_write=*/false, loop_var_,
-          CurrentMapping(), &analyzer_, bind_env_);
-      if (access.pattern == pto_analysis::AccessPattern::kContinuous) {
-        Array<PrimExpr> start_idx;
-        for (const auto &idx : access.start_indices) {
-          start_idx.push_back(
-              analyzer_.Simplify(BindChunkToQ(SubstituteLaneZero(idx))));
-        }
-        PrimExpr ptr =
-            Call(DataType::Handle(), tl::access_ptr(),
-                 {BufferLoad(load->buffer, start_idx),
-                  IntImm(DataType::Int(32), static_cast<int>(lanes_)),
-                  IntImm(DataType::Int(32), 1)});
-        // VMI with a return value goes through EmitBind.
-        return EmitBind("vload",
-                        Call(VectorDType(load->dtype, lanes_), VmiOp("vload"),
-                             {ptr, IntImm(DataType::Int(32), 0)},
-                             {{"size", IntImm(DataType::Int(32),
-                                              static_cast<int>(lanes_))}}),
-                        pre);
-      }
-      // lane-uniform scalar load: keep the BufferLoad (lane bound to 0,
-      // chunk bound to q — indices resolve through the bind env
-      // inside the shared helper already) and bind it to a scalar Var in
-      // the current chunk; later uses (vbrc broadcast, scalar arithmetic,
-      // store values) reference that Var. Each textual occurrence binds
-      // separately — no cross-access load reuse. The Var dtype is the
-      // buffer's own scalar dtype.
-      Array<PrimExpr> indices;
-      for (const auto &idx : access.indices_after_inverse) {
-        indices.push_back(
-            analyzer_.Simplify(BindChunkToQ(SubstituteLaneZero(idx))));
-      }
-      // PTO has no masked scalar load or mask-any check. Keep this element
-      // readable even when the branch mask is empty. An enclosing scalar If
-      // can guard a runtime index before entering the lane-varying branch.
-      return EmitBind("sload", BufferLoad(load->buffer, indices), pre);
+  ValuePlan Plan(const PrimExpr &expr) {
+    pto::PtoInverseMapping region;
+    region.lanes = lanes_;
+    try {
+      return pto::AnalyzeValue(
+          expr, {values_, loop_var_, in_unit_ ? unit_mapping_ : region,
+                 &analyzer_, bind_env_, relaxed_minmax_, &storage_});
+    } catch (const pto::PtoAnalysisError &err) {
+      LOG(FATAL) << "[VectorizeParallelToPTO] " << err.what();
     }
+  }
+
+  PrimExpr EmitLoad(const BufferLoadNode *load, const ValuePlan &plan,
+                    Array<Stmt> *pre) {
+    if (storage_.IsOrdinary(load->buffer)) {
+      Buffer slot = promoted_.Get(load->buffer->data).value_or(load->buffer);
+      return BufferLoad(slot, {Integer(0)});
+    }
+    if (!in_unit_)
+      return plan.result.IsPoint() ? PointLoad(load, load->indices, pre)
+                                   : plan.expr;
+
+    const auto &access = std::get<pto::MemoryAccess>(plan.detail);
+    const bool wide = plan.result.lane_use() == pto::LaneUse::kVarying;
+    Array<PrimExpr> indices;
+    const auto &source =
+        wide || !plan.op ? access.start_indices : access.indices_after_inverse;
+    for (const auto &idx : source)
+      indices.push_back(
+          analyzer_.Simplify(BindChunkToQ(SubstituteLaneZero(idx))));
+
+    // Leave an ordinary single float load inline until the consumer decides
+    // whether it needs a scalar value or a one-element register.
+    if (!plan.op)
+      return BufferLoad(load->buffer, indices);
+    if (wide) {
+      IntImm size(DataType::Int(32), lanes_);
+      PrimExpr ptr =
+          Call(DataType::Handle(), tl::access_ptr(),
+               {BufferLoad(load->buffer, indices), size, Integer(1)});
+      return EmitBind(plan.op,
+                      Call(VectorDType(load->dtype, lanes_), VmiOp(plan.op),
+                           {ptr, Integer(0)}, {{"size", size}}),
+                      pre);
+    }
+    // Scalar loads cannot be masked. Keep each occurrence in its own
+    // statement, inside any enclosing scalar guard.
+    if (plan.result.IsPoint())
+      return PointLoad(load, indices, pre);
+    return EmitBind(plan.op, BufferLoad(load->buffer, indices), pre);
+  }
+
+  PrimExpr EmitValue(const ValuePlan &plan, Array<Stmt> *pre) {
+    const PrimExpr &expr = plan.expr;
+    if (const auto *load = expr.as<BufferLoadNode>())
+      return EmitLoad(load, plan, pre);
     if (const auto *var = expr.as<VarNode>()) {
+      if (!in_unit_)
+        return expr;
       auto it = value_map_.find(GetRef<Var>(var));
       if (it != value_map_.end()) {
         return (*it).second;
@@ -1203,184 +1452,93 @@ private:
     if (expr.as<IntImmNode>() || expr.as<FloatImmNode>()) {
       return expr;
     }
-    if (const auto *add = expr.as<AddNode>()) {
-      return ConvertBinary(add->a, add->b, "vadd", pre);
+    const auto *call = expr.as<CallNode>();
+    if (call && call->op.same_as(builtin::if_then_else()))
+      return EmitLazyChoice(plan, pre);
+    if (plan.args.empty()) {
+      ICHECK(call); // The only remaining leaf is infinity().
+      return FloatImm(expr.dtype(), std::numeric_limits<double>::infinity());
     }
-    if (const auto *sub = expr.as<SubNode>()) {
-      return ConvertBinary(sub->a, sub->b, "vsub", pre);
-    }
-    if (const auto *mul = expr.as<MulNode>()) {
-      return ConvertBinary(mul->a, mul->b, "vmul", pre);
-    }
-    if (const auto *div = expr.as<DivNode>()) {
-      return ConvertBinary(div->a, div->b, "vdiv", pre);
-    }
-    if (const auto *div = expr.as<FloorDivNode>()) {
-      return ConvertFloor(div->a, div->b, false, pre);
-    }
-    if (const auto *mod = expr.as<FloorModNode>()) {
-      return ConvertFloor(mod->a, mod->b, true, pre);
-    }
-    if (const auto *call = expr.as<CallNode>()) {
-      Call value = GetRef<Call>(call);
-      auto bit_op = pto_analysis::GetPtoBitOp(value);
-      if (bit_op != pto_analysis::PtoBitOp::kNone) {
-        return ConvertBitOp(value, bit_op, pre);
-      }
-      // Lane-mask boolean combinations come first. They are not unary
-      // math, so the strict unary-math mapping below must not see them
-      // (it only covers fabs/exp/log/sqrt).
-      std::string name;
-      if (const auto *op_node = call->op.as<OpNode>()) {
-        name = op_node->name;
-      }
-      // The frontend infinity() sentinel is a compile-time +inf constant of
-      // its dtype. Convert it to FloatImm here, before the unary-math lookup:
-      // a negation or a broadcast around it then follows the ordinary
-      // arithmetic/constant handling. Only expressions inside a converting
-      // unit reach this point.
-      if (name == "tl.infinity" || name == "tir.infinity") {
-        return FloatImm(expr.dtype(), std::numeric_limits<double>::infinity());
-      }
-      if (const char *mask_op = pto_analysis::MaskLogicVmiOpName(name)) {
-        const bool is_not = std::string_view(mask_op) == "vnot";
-        ICHECK_EQ(call->args.size(), is_not ? 1U : 2U);
-        // Convert each operand exactly once, then dispatch on the converted
-        // shape. The call itself carries the spelling the frontend used
-        // (tirx.bitwise_and / tir.And / ...), so rebuilding it keeps the
-        // scalar form faithful instead of substituting our own node.
-        PrimExpr a = ConvertExpr(call->args[0], pre);
-        if (is_not) {
-          return CombineNot(
-              a,
-              [&](const PrimExpr &x) {
-                return Call(expr.dtype(), call->op, {x});
-              },
-              pre);
-        }
-        PrimExpr b = ConvertExpr(call->args[1], pre);
-        return CombineBool(
-            a, b,
-            [&](const PrimExpr &x, const PrimExpr &y) {
-              return Call(expr.dtype(), call->op, {x, y});
-            },
-            mask_op, pre);
-      }
-      // Unary math preserves the operand's lanes.
-      auto call_op = call->op.as<Op>();
-      ICHECK(call_op.has_value())
-          << "[VectorizeParallelToPTO] internal error: non-Op call passed "
-             "Verify: "
-          << expr;
-      PrimExpr a = ConvertExpr(call->args[0], pre);
-      if (a.dtype().lanes() == 1) {
-        return Call(expr.dtype(), call->op, {a});
-      }
-      const char *unary =
-          pto_analysis::VectorUnaryVmiOpName(call_op.value()->name);
-      ICHECK(unary != nullptr)
-          << "[VectorizeParallelToPTO] internal error: call passed Verify "
-             "without a VMI mapping: "
-          << call_op.value()->name;
-      return EmitBind(unary,
-                      Call(VectorDType(expr.dtype().element_of(), lanes_),
-                           VmiOp(unary), {a, active_mask_}),
+
+    const bool minmax = expr.as<MinNode>() || expr.as<MaxNode>();
+    auto emit = [&](size_t i) -> PrimExpr {
+      PrimExpr value = EmitValue(plan.args[i], pre);
+      // A strict Min/Max consumes the same value twice.
+      if (minmax && !IsReusableOperand(value))
+        return EmitBind(i ? "minmax_b" : "minmax_a", value, pre);
+      return value;
+    };
+    PrimExpr a = emit(0);
+    const auto &info = plan.result;
+    const auto &lhs = plan.args[0].result;
+    if (auto *conversion = std::get_if<pto::CastPlan>(&plan.detail))
+      return EmitCast(expr.as<CastNode>(), *conversion,
+                      Promote(a, lhs, info.kind, pre), info.Width(lanes_), pre);
+    if (call && call->op.same_as(builtin::reinterpret())) {
+      if (info.dtype == lhs.dtype)
+        return a;
+      if (info.IsScalar())
+        return Call(info.dtype, call->op, {a}, call->span);
+      return EmitBind("reinterpret",
+                      Call(VectorDType(info.dtype, info.Width(lanes_)),
+                           VmiOp(plan.op), {a},
+                           {{"to_dtype", StringImm(TvmDtypeName(info.dtype))}}),
                       pre);
     }
-    if (const auto *cast = expr.as<CastNode>()) {
-      // Convert the input exactly once, then plan from the explicit shape of
-      // that converted input (the original Cast carries the element types).
-      PrimExpr value = ConvertExpr(cast->value, pre);
-      return EmitCast(cast, value, pre);
+    if (plan.args.size() == 1) {
+      if (info.IsScalar())
+        return call ? PrimExpr(Call(info.dtype, call->op, {a}, call->span))
+                    : PrimExpr(Not(a));
+      a = Promote(a, lhs, info.kind, pre);
+      Array<PrimExpr> args{a};
+      if (!info.dtype.is_bool())
+        args.push_back(info.IsPoint() ? PointMask() : active_mask_);
+      return EmitBind(plan.op, Call(a.dtype(), VmiOp(plan.op), args), pre);
     }
-    if (const auto *andn = expr.as<AndNode>()) {
-      PrimExpr a = ConvertExpr(andn->a, pre);
-      PrimExpr b = ConvertExpr(andn->b, pre);
-      return CombineBool(
-          a, b, [](const PrimExpr &x, const PrimExpr &y) { return And(x, y); },
-          "vand", pre);
+    PrimExpr b = emit(1);
+    const auto &rhs = plan.args[1].result;
+    if (plan.args.size() == 3) { // Select or a boolean-to-numeric Cast.
+      PrimExpr c = emit(2);
+      a = Promote(a, lhs, info.kind, pre);
+      return EmitSelect(plan, a, b, c, pre);
     }
-    if (const auto *orn = expr.as<OrNode>()) {
-      PrimExpr a = ConvertExpr(orn->a, pre);
-      PrimExpr b = ConvertExpr(orn->b, pre);
-      return CombineBool(
-          a, b, [](const PrimExpr &x, const PrimExpr &y) { return Or(x, y); },
-          "vor", pre);
+    if (info.IsScalar())
+      return EmitScalarBinary(plan, a, b);
+
+    // The planner selects the vector/scalar form and any operand exchange.
+    // Promote in source order so each additional Bind dominates its uses.
+    if (plan.cmp && lhs.dtype.is_bool())
+      return BoolCompareToMask(plan, a, b, pre);
+    const bool floor = expr.as<FloorDivNode>() || expr.as<FloorModNode>();
+    int shift;
+    if (floor && is_const_power_of_two_integer(b, &shift)) {
+      if (expr.as<FloorDivNode>())
+        return EmitBind("floordiv",
+                        Call(a.dtype(), VmiOp("vshrs"),
+                             {a, IntImm(DataType::Int(16), shift),
+                              info.IsPoint() ? PointMask() : active_mask_}),
+                        pre);
+      b = make_const(rhs.dtype, (int64_t{1} << shift) - 1);
+      return EmitBinary(plan, a, b, "vand", pre);
     }
-    if (const auto *notn = expr.as<NotNode>()) {
-      PrimExpr a = ConvertExpr(notn->a, pre);
-      return CombineNot(a, [](const PrimExpr &x) { return Not(x); }, pre);
+    auto result = EmitBinary(plan, a, b, plan.op, pre);
+    if (minmax && plan.cmp) {
+      // Strict Min/Max selects the original right operand on ties and NaNs.
+      return EmitSelect(plan, result, a, b, pre);
     }
-    if (const auto *sel = expr.as<SelectNode>()) {
-      // Select has two lowerings. When the condition and both arms are
-      // lane-uniform it stays a scalar Select (codegen emits pto.select), which
-      // keeps scalar-only operations such as int8 multiply legal. Otherwise the
-      // condition becomes a lane mask, scalar arms are broadcast, and it lowers
-      // to one vsel.
-      PrimExpr cond = ConvertExpr(sel->condition, pre);
-      PrimExpr tval = ConvertExpr(sel->true_value, pre);
-      PrimExpr fval = ConvertExpr(sel->false_value, pre);
-      return EmitSelectValues(cond, tval, fval, pre);
-    }
-    if (const auto *minn = expr.as<MinNode>()) {
-      // Strict mode uses ordered LT: ties and unordered comparisons select
-      // the original right operand, preserving its NaN and signed-zero bits.
-      return ConvertMinMax(minn->a, minn->b, "lt", pre);
-    }
-    if (const auto *maxn = expr.as<MaxNode>()) {
-      return ConvertMinMax(maxn->a, maxn->b, "gt", pre);
-    }
-    PrimExpr rel_a;
-    PrimExpr rel_b;
-    if (const pto::RelationalKind *rel =
-            pto::MatchRelational(expr, &rel_a, &rel_b)) {
-      PrimExpr a = ConvertExpr(rel_a, pre);
-      PrimExpr b = ConvertExpr(rel_b, pre);
-      return EmitCompareValues(a, b, rel->cmp, pre);
-    }
-    LOG(FATAL) << "[VectorizeParallelToPTO] internal error: unsupported "
-                  "expression passed Verify: "
-               << expr->GetTypeKey();
+    if (floor && info.lane_use() == pto::LaneUse::kVarying)
+      TrackFloorResult(plan.args[0].expr, plan.args[1].expr, result);
+    return result;
   }
 
-  PrimExpr EmitCast(const CastNode *cast, const PrimExpr &value,
-                    Array<Stmt> *pre) {
-    pto_analysis::CastContext context;
-    if (value.dtype().lanes() == 1) {
-      context.value_kind = pto_analysis::CastValueKind::kScalar;
-      context.logical_lanes = 1;
-    } else {
-      ICHECK_EQ(value.dtype().lanes(), lanes_)
-          << "[VectorizeParallelToPTO] internal error: Cast input has "
-             "unexpected lanes "
-          << value.dtype().lanes() << " (current VL " << lanes_ << ")";
-      context.value_kind = pto_analysis::CastValueKind::kVectorVmi;
-      context.logical_lanes = lanes_;
-    }
-    ICHECK_EQ(value.dtype().element_of(), cast->value.dtype())
-        << "[VectorizeParallelToPTO] internal error: converted Cast input "
-           "element type "
-        << value.dtype().element_of() << " does not match the original "
-        << cast->value.dtype();
-    std::string plan_why;
-    auto plan = pto_analysis::PlanValueCast(cast, context, &plan_why);
-    ICHECK(plan.has_value())
-        << "[VectorizeParallelToPTO] internal error: Cast passed Verify "
-           "without a conversion plan: "
-        << plan_why;
-    if (const auto *scalar =
-            std::get_if<pto_analysis::ScalarCastPlan>(&plan.value())) {
-      ICHECK_EQ(value.dtype().lanes(), 1)
-          << "[VectorizeParallelToPTO] internal error: scalar Cast plan "
-             "for a vector input";
-      if (scalar->action == pto_analysis::ScalarCastAction::kKeepInput) {
+  PrimExpr EmitCast(const CastNode *cast, const pto::CastPlan &conversion,
+                    PrimExpr value, int64_t width, Array<Stmt> *pre) {
+    if (const auto *scalar = std::get_if<pto::ScalarCastPlan>(&conversion)) {
+      if (scalar->action == pto::ScalarCastAction::kKeepInput)
         return value;
-      }
-      // Rebuild the ordinary scalar Cast with the validated annotations and
-      // the original span; the scalar lowering itself is unchanged.
       return Cast(cast->dtype, value, scalar->annotations, cast->span);
     }
-    const auto &vector = std::get<pto_analysis::VectorCastPlan>(plan.value());
+    const auto &vector = std::get<pto::VectorCastPlan>(conversion);
     PrimExpr current = value;
     for (const auto &step : vector.steps) {
       ICHECK_EQ(current.dtype().element_of(), step.from)
@@ -1388,11 +1546,11 @@ private:
           << step.from << ", got " << current.dtype().element_of();
       if (step.op == pto_analysis::VectorCastOp::kClampToInt8) {
         auto bound = [&](const char *op, int value) {
-          return EmitBind(
-              op,
-              Call(current.dtype(), VmiOp(op),
-                   {current, IntImm(step.from, value), active_mask_}),
-              pre);
+          return EmitBind(op,
+                          Call(current.dtype(), VmiOp(op),
+                               {current, IntImm(step.from, value),
+                                width == 1 ? PointMask() : active_mask_}),
+                          pre);
         };
         current = bound("vmaxs", -128);
         current = bound("vmins", 127);
@@ -1402,7 +1560,7 @@ private:
       attrs.Set("to_dtype", StringImm(TvmDtypeName(step.to)));
       PrimExpr call;
       if (step.op == pto_analysis::VectorCastOp::kIntegerReinterpret) {
-        call = Call(VectorDType(step.to, lanes_), VmiOp("vinterpret_cast"),
+        call = Call(VectorDType(step.to, width), VmiOp("vinterpret_cast"),
                     {current}, attrs);
       } else {
         if (!step.saturate.empty()) {
@@ -1412,56 +1570,89 @@ private:
           attrs.Set("rounding", StringImm(step.rounding));
         }
         call =
-            Call(VectorDType(step.to, lanes_), VmiOp("vcvt"), {current}, attrs);
+            Call(VectorDType(step.to, width), VmiOp("vcvt"), {current}, attrs);
       }
       current = EmitBind("cast", call, pre);
     }
     // Zero steps is the proven identity; a final type check keeps every
     // multi-step chain honest (source convert once, dtype/VL continuous).
-    ICHECK_EQ(current.dtype(), VectorDType(cast->dtype, lanes_))
+    ICHECK_EQ(current.dtype(), VectorDType(cast->dtype, width))
         << "[VectorizeParallelToPTO] internal error: Cast plan ended at "
-        << current.dtype() << ", expected " << VectorDType(cast->dtype, lanes_);
+        << current.dtype() << ", expected " << VectorDType(cast->dtype, width);
     return current;
   }
 
-  // A bool with no lanes: a kernel parameter, a value read from a 1-element
-  // buffer, or the result of scalar-only arithmetic. It is a valid scalar
-  // Select condition; a mask consumer lifts it via ScalarBoolToMask.
-  static bool IsScalarBool(const PrimExpr &e) {
-    return e.dtype().is_bool() && e.dtype().lanes() == 1;
+  // Keep each arm's loads, arithmetic and promotions in its lazy callback.
+  PrimExpr EmitLazyChoice(const ValuePlan &plan, Array<Stmt> *pre) {
+    auto cond = EmitValue(plan.args[0], pre);
+    auto arm = [&](const ValuePlan &branch) {
+      Array<Stmt> defs;
+      auto result = EmitValue(branch, &defs);
+      result =
+          Promote(result, branch.result, plan.result.kind, &defs, "choice_brc");
+      for (size_t i = defs.size(); i > 0; --i) {
+        auto bind = Downcast<Bind>(defs[i - 1]);
+        result = Let(bind->var, bind->value, result);
+      }
+      return result;
+    };
+    auto yes = arm(plan.args[1]);
+    auto no = arm(plan.args[2]);
+    return EmitBind("choice",
+                    Call(yes.dtype(), builtin::if_then_else(), {cond, yes, no}),
+                    pre);
   }
 
-  // Materialise a scalar bool as a lane mask that is either all-true or
-  // all-false, which is exactly the semantics of applying one scalar
-  // predicate to a whole vector. A VMI mask must be produced by
-  // pto.vmi.create_mask, so the flag becomes the active-lane count: all lanes
-  // when it is true, none when it is false. The mask therefore stays in the
-  // VMI domain from the start, with no vector operand and no carrier dtype.
-  PrimExpr ScalarBoolToMask(const PrimExpr &flag, Array<Stmt> *pre) {
-    DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
-    PrimExpr active = EmitBind(
-        "pcount",
-        Select(flag, IntImm(DataType::Int(32), static_cast<int>(lanes_)),
-               IntImm(DataType::Int(32), 0)),
-        pre);
+  // Promotion is monotonic. A register never becomes a scalar, even if
+  // its TIR dtype has only one lane. Predicates use a separate expansion.
+  PrimExpr Promote(const PrimExpr &value, ValueInfo from, ValueKind to,
+                   Array<Stmt> *pre, const char *tag = "brc") {
+    if (from.kind == to)
+      return value;
+    ICHECK(to != ValueKind::kScalar && from.kind != ValueKind::kVectorVmi);
+    const int width = to == ValueKind::kOneLaneVmi ? 1 : lanes_;
+    if (from.dtype.is_bool()) {
+      if (from.IsPoint())
+        return ExpandPredicate(value, pre);
+      PrimExpr count =
+          EmitBind("pcount", Select(value, Integer(width), Integer(0)), pre);
+      return EmitBind("cmask",
+                      Call(DataType::Bool(width), VmiOp("create_mask"), {count},
+                           {{"size", Integer(width)}}),
+                      pre);
+    }
+    if (to == ValueKind::kOneLaneVmi)
+      return ToPoint(value, pre);
+    return BroadcastToLanes(tag, value, pre, from.kind);
+  }
+
+  // A predicate has no direct broadcast. Encode its saved bit as FP32
+  // data, broadcast that element, then compare under the consumer's mask.
+  PrimExpr ExpandPredicate(const PrimExpr &predicate, Array<Stmt> *pre) {
+    const auto f32 = DataType::Float(32);
+    PrimExpr one = ToPoint(make_const(f32, 1.0), pre);
+    PrimExpr zero = ToPoint(make_zero(f32), pre);
+    PrimExpr flag =
+        EmitBind("flag", Call(f32, VmiOp("vsel"), {predicate, one, zero}), pre);
+    PrimExpr wide =
+        BroadcastToLanes("flag_vl", flag, pre, ValueKind::kOneLaneVmi);
     return EmitBind(
-        "cmask",
-        Call(mask_ty, VmiOp("create_mask"), {active},
-             {{"size", IntImm(DataType::Int(32), static_cast<int>(lanes_))}}),
+        "predicate",
+        Call(DataType::Bool(lanes_), VmiOp("vcmps"),
+             {wide, make_zero(f32), in_unit_ ? active_mask_ : shared_mask_,
+              StringImm("ne")}),
         pre);
   }
 
-  // Boolean EQ/NE over lane masks (a mask with a scalar bool included):
-  // vcmp/vcmps take vregs and the VMI element type set has no one-bit bool,
-  // so build the truth table out of vand/vor/vnot instead.
-  PrimExpr BoolCompareToMask(const PrimExpr &a, const PrimExpr &b,
-                             const char *cmp, Array<Stmt> *pre) {
-    DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
-    PrimExpr am = AsLaneMask(a, pre);
-    PrimExpr bm = AsLaneMask(b, pre);
+  // Boolean EQ/NE must stay in the mask domain.
+  PrimExpr BoolCompareToMask(const ValuePlan &plan, const PrimExpr &a,
+                             const PrimExpr &b, Array<Stmt> *pre) {
+    DataType mask_ty = DataType::Bool(plan.result.Width(lanes_));
+    PrimExpr am = Promote(a, plan.args[0].result, plan.result.kind, pre);
+    PrimExpr bm = Promote(b, plan.args[1].result, plan.result.kind, pre);
     PrimExpr na = EmitBind("mnot", Call(mask_ty, VmiOp("vnot"), {am}), pre);
     PrimExpr nb = EmitBind("mnot", Call(mask_ty, VmiOp("vnot"), {bm}), pre);
-    if (std::string(cmp) == "eq") {
+    if (std::string_view(plan.cmp) == "eq") {
       PrimExpr keep =
           EmitBind("vand", Call(mask_ty, VmiOp("vand"), {am, bm}), pre);
       PrimExpr drop =
@@ -1475,127 +1666,20 @@ private:
     return EmitBind("vor", Call(mask_ty, VmiOp("vor"), {left, right}), pre);
   }
 
-  // Turn a value that may still be a scalar bool into a lane mask. Anything
-  // that is already a lane vector (a real mask) passes through untouched.
-  PrimExpr AsLaneMask(const PrimExpr &value, Array<Stmt> *pre) {
-    if (value.dtype().lanes() > 1) {
-      return value;
-    }
-    if (IsScalarBool(value)) {
-      return ScalarBoolToMask(value, pre);
-    }
-    return value;
+  // The last two operands are the choice values, including for strict
+  // Min/Max where the predicate is synthesized from the same pair.
+  PrimExpr EmitSelect(const ValuePlan &plan, const PrimExpr &cond, PrimExpr yes,
+                      PrimExpr no, Array<Stmt> *pre) {
+    if (plan.result.IsScalar())
+      return Select(cond, yes, no);
+    auto n = plan.args.size();
+    yes = Promote(yes, plan.args[n - 2].result, plan.result.kind, pre);
+    no = Promote(no, plan.args[n - 1].result, plan.result.kind, pre);
+    return EmitSelectValues(cond, yes, no, pre);
   }
 
-  // One dispatch for every boolean combination, over operands that were each
-  // converted exactly once. Verify admits the scalar domain, so a fully
-  // lane-uniform combination must stay scalar.
-  PrimExpr
-  CombineBool(const PrimExpr &a, const PrimExpr &b,
-              const std::function<PrimExpr(const PrimExpr &, const PrimExpr &)>
-                  &scalar_form,
-              const char *mask_op, Array<Stmt> *pre) {
-    if (a.dtype().lanes() == 1 && b.dtype().lanes() == 1) {
-      return scalar_form(a, b);
-    }
-    PrimExpr am = AsLaneMask(a, pre);
-    PrimExpr bm = AsLaneMask(b, pre);
-    DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
-    ICHECK(am.dtype().lanes() > 1 && bm.dtype().lanes() > 1)
-        << "[VectorizeParallelToPTO] " << mask_op
-        << " expects lane masks (a non-bool scalar operand has no lane mask)";
-    return EmitBind(mask_op, Call(mask_ty, VmiOp(mask_op), {am, bm}), pre);
-  }
-
-  // The unary counterpart of CombineBool (same scalar/mask rule).
-  PrimExpr
-  CombineNot(const PrimExpr &a,
-             const std::function<PrimExpr(const PrimExpr &)> &scalar_form,
-             Array<Stmt> *pre) {
-    if (a.dtype().lanes() == 1) {
-      return scalar_form(a);
-    }
-    PrimExpr am = AsLaneMask(a, pre);
-    DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
-    ICHECK(am.dtype().lanes() > 1)
-        << "[VectorizeParallelToPTO] vnot expects a lane mask";
-    return EmitBind("vnot", Call(mask_ty, VmiOp("vnot"), {am}), pre);
-  }
-
-  // The single compare dispatch over *already converted* operands. Every entry
-  // point (an expression compare, a Select condition, a Min/Max) reaches it, so
-  // the scalar/mask choice cannot diverge: two lane-uniform operands keep the
-  // scalar relation, and only a lane-varying operand becomes vcmp/vcmps. The
-  // vector form is seeded with the current active mask, so a compare inside a
-  // branch only activates the lanes that branch executes.
-  PrimExpr EmitCompareValues(const PrimExpr &a, const PrimExpr &b,
-                             const char *cmp, Array<Stmt> *pre) {
-    const pto::RelationalKind *kind = pto::RelationalByName(cmp);
-    ICHECK(kind != nullptr)
-        << "[VectorizeParallelToPTO] internal error: unknown cmp " << cmp;
-    if (a.dtype().lanes() == 1 && b.dtype().lanes() == 1) {
-      // Two lane-uniform operands: fold to the scalar bool with the shared
-      // relational table's semantics. This is the domain Verify admitted, so a
-      // uniform compare must not be promoted to a one-bit vector.
-      return kind->fold(a, b);
-    }
-    // Boolean EQ/NE over masks (a mask with a scalar bool included):
-    // vcmp/vcmps take vregs and the VMI element set has no one-bit bool, so
-    // build the truth table out of vand/vor/vnot.
-    if ((std::string(cmp) == "eq" || std::string(cmp) == "ne") &&
-        a.dtype().is_bool() && b.dtype().is_bool()) {
-      return BoolCompareToMask(a, b, cmp, pre);
-    }
-    DataType mask_ty = DataType::Bool(static_cast<int>(lanes_));
-    const bool a_vec = a.dtype().lanes() > 1;
-    const bool b_vec = b.dtype().lanes() > 1;
-    if (a_vec && !b_vec) {
-      return EmitBind(
-          "vcmps",
-          Call(mask_ty, VmiOp("vcmps"), {a, b, active_mask_, StringImm(cmp)}),
-          pre);
-    }
-    PrimExpr lhs = a;
-    if (!a_vec && b_vec) {
-      lhs = BroadcastToLanes("brc", lhs, pre);
-    }
-    return EmitBind(
-        "vcmp",
-        Call(mask_ty, VmiOp("vcmp"), {lhs, b, active_mask_, StringImm(cmp)}),
-        pre);
-  }
-
-  // The single value-select dispatch over already converted operands:
-  // lane-uniform inputs keep a scalar Select (the codegen emits pto.select),
-  // otherwise a scalar condition becomes an all-lanes mask (or none), scalar
-  // arms are broadcast and the result is one vsel.
-  PrimExpr EmitSelectValues(const PrimExpr &condition,
-                            const PrimExpr &true_value,
-                            const PrimExpr &false_value, Array<Stmt> *pre) {
-    PrimExpr cond = condition;
-    PrimExpr tval = true_value;
-    PrimExpr fval = false_value;
-    if (IsScalarBool(cond) && tval.dtype().lanes() == 1 &&
-        fval.dtype().lanes() == 1) {
-      // A vector consumer broadcasts this at the combination point.
-      return Select(cond, tval, fval);
-    }
-    if (IsScalarBool(cond)) {
-      cond = ScalarBoolToMask(cond, pre);
-    }
-    if (tval.dtype().lanes() == 1) {
-      tval = BroadcastToLanes("brc", tval, pre);
-    }
-    if (fval.dtype().lanes() == 1) {
-      fval = BroadcastToLanes("brc", fval, pre);
-    }
-    ICHECK(cond.dtype().lanes() > 1)
-        << "[VectorizeParallelToPTO] internal error: Select condition has "
-           "neither a scalar bool nor a lane mask: "
-        << cond.dtype();
-    ICHECK_EQ(tval.dtype(), fval.dtype())
-        << "[VectorizeParallelToPTO] internal error: Select arms disagree: "
-        << tval.dtype() << " vs " << fval.dtype();
+  PrimExpr EmitSelectValues(const PrimExpr &cond, PrimExpr tval, PrimExpr fval,
+                            Array<Stmt> *pre) {
     // A5 selects bytes directly. Use the same bit-preserving path for
     // FP8 expression arms and for masked writes to a local register.
     const DataType elem = tval.dtype().element_of();
@@ -1609,175 +1693,63 @@ private:
     return fp8 ? ReinterpretVector(selected, elem, pre) : selected;
   }
 
-  // Strict floating-point Min/Max compares and selects the same operands.
-  // Integers and relaxed floating-point Min/Max use direct instructions.
-  // The comparison only produces a mask, so false lanes still select `b` and
-  // the enclosing store mask decides which lanes are written; `active_mask_`
-  // is not modified. A converted operand that is neither a Var nor a constant
-  // (a compound scalar expression) is materialised through EmitBind first, so
-  // the compare and the select cannot duplicate its computation.
-  PrimExpr ConvertMinMax(const PrimExpr &lhs, const PrimExpr &rhs,
-                         const char *cmp, Array<Stmt> *pre) {
-    PrimExpr a = ConvertExpr(lhs, pre);
-    if (!IsReusableOperand(a)) {
-      a = EmitBind("minmax_a", a, pre);
-    }
-    PrimExpr b = ConvertExpr(rhs, pre);
-    if (!IsReusableOperand(b)) {
-      b = EmitBind("minmax_b", b, pre);
-    }
-    const bool a_vec = a.dtype().lanes() > 1;
-    const bool b_vec = b.dtype().lanes() > 1;
-    const bool is_min = std::string_view(cmp) == "lt";
-    if (a.dtype().is_int() || a.dtype().is_uint() || relaxed_minmax_) {
-      if (!a_vec && !b_vec) {
-        return is_min ? PrimExpr(Min(a, b)) : PrimExpr(Max(a, b));
-      }
-      if (!a_vec) {
-        std::swap(a, b);
-      }
-      const bool scalar_rhs = b.dtype().lanes() == 1;
-      const std::string op = is_min ? (scalar_rhs ? "vmins" : "vmin")
-                                    : (scalar_rhs ? "vmaxs" : "vmax");
-      return EmitBind(op, Call(a.dtype(), VmiOp(op), {a, b, active_mask_}),
-                      pre);
-    }
-    PrimExpr choice = EmitCompareValues(a, b, cmp, pre);
-    return EmitSelectValues(choice, a, b, pre);
-  }
-
   static bool IsReusableOperand(const PrimExpr &e) {
     return e.as<VarNode>() != nullptr || e.as<IntImmNode>() != nullptr ||
            e.as<FloatImmNode>() != nullptr;
   }
 
-  PrimExpr ReinterpretVector(const PrimExpr &value, DataType dtype,
-                             Array<Stmt> *pre) {
-    return EmitBind("reinterpret",
-                    Call(VectorDType(dtype, lanes_), VmiOp("vinterpret_cast"),
-                         {value},
-                         {{"to_dtype", StringImm(TvmDtypeName(dtype))}}),
-                    pre);
+  static PrimExpr EmitScalarBinary(const ValuePlan &plan, const PrimExpr &a,
+                                   const PrimExpr &b) {
+    const auto &expr = plan.expr;
+    if (const auto *call = expr.as<CallNode>())
+      return Call(expr.dtype(), call->op, {a, b}, call->span);
+    if (plan.cmp)
+      return pto::RelationalByName(plan.cmp)->fold(a, b);
+    if (expr.as<AndNode>())
+      return And(a, b);
+    if (expr.as<OrNode>())
+      return Or(a, b);
+    if (expr.as<MinNode>())
+      return Min(a, b);
+    if (expr.as<MaxNode>())
+      return Max(a, b);
+    if (expr.as<AddNode>())
+      return a + b;
+    if (expr.as<SubNode>())
+      return a - b;
+    if (expr.as<MulNode>())
+      return a * b;
+    if (expr.as<DivNode>())
+      return div(a, b);
+    if (expr.as<FloorDivNode>())
+      return floordiv(a, b);
+    ICHECK(expr.as<FloorModNode>());
+    // Match the Ascend SIMD FloorMod result for a runtime zero divisor.
+    auto dtype = a.dtype();
+    PrimExpr all_ones =
+        dtype.is_uint() ? max_value(dtype) : make_const(dtype, -1);
+    return if_then_else(b == make_zero(dtype), all_ones, floormod(a, b));
   }
 
-  PrimExpr ConvertBitOp(const Call &call, pto_analysis::PtoBitOp op,
-                        Array<Stmt> *pre) {
-    using pto_analysis::PtoBitOp;
-    PrimExpr value = ConvertExpr(call->args[0], pre);
-    const bool vector = value.dtype().lanes() > 1;
-    const DataType dtype = call->dtype;
-    if (op == PtoBitOp::kReinterpret) {
-      if (dtype == call->args[0].dtype()) {
-        return value;
-      }
-      if (!vector) {
-        return Call(dtype, call->op, {value}, call->span);
-      }
-      return ReinterpretVector(value, dtype, pre);
-    }
-    if (op == PtoBitOp::kNot) {
-      if (!vector) {
-        return Call(dtype, call->op, {value}, call->span);
-      }
-      return EmitBind("vnot",
-                      Call(VectorDType(dtype, lanes_), VmiOp("vnot"),
-                           {value, active_mask_}),
+  Var EmitBinary(const ValuePlan &plan, PrimExpr a, PrimExpr b, const char *op,
+                 Array<Stmt> *pre) {
+    auto info = plan.result;
+    a = Promote(a, plan.args[0].result, plan.OperandKind(0), pre);
+    b = Promote(b, plan.args[1].result, plan.OperandKind(1), pre);
+    if (plan.form == ValuePlan::Form::kSwapScalarLeft)
+      std::swap(a, b);
+    if (plan.form == ValuePlan::Form::kScalarShift)
+      b = cast(DataType::Int(16), b);
+    Array<PrimExpr> args{a, b};
+    if (plan.cmp || !info.dtype.is_bool())
+      args.push_back(info.IsPoint() ? PointMask() : active_mask_);
+    if (plan.cmp) {
+      args.push_back(StringImm(plan.cmp));
+      return EmitBind(info.IsPoint() ? "point_cmp" : op,
+                      Call(DataType::Bool(info.Width(lanes_)), VmiOp(op), args),
                       pre);
     }
-    PrimExpr rhs = ConvertExpr(call->args[1], pre);
-    const bool rhs_vector = rhs.dtype().lanes() > 1;
-    if (!vector && !rhs_vector) {
-      return Call(dtype, call->op, {value, rhs}, call->span);
-    }
-    if (op == PtoBitOp::kXor) {
-      return EmitBinary(value, rhs, "vxor", pre);
-    }
-    if (op == PtoBitOp::kAnd || op == PtoBitOp::kOr) {
-      return EmitBinary(value, rhs, op == PtoBitOp::kAnd ? "vand" : "vor", pre);
-    }
-    if (rhs_vector) {
-      return EmitBinary(value, rhs,
-                        op == PtoBitOp::kShiftLeft ? "vshl" : "vshr", pre);
-    }
-    const char *name = op == PtoBitOp::kShiftLeft ? "vshls" : "vshrs";
-    return EmitBind(name,
-                    Call(VectorDType(dtype, lanes_), VmiOp(name),
-                         {value, cast(DataType::Int(16), rhs), active_mask_}),
-                    pre);
-  }
-
-  PrimExpr ConvertFloor(const PrimExpr &lhs, const PrimExpr &rhs, bool is_mod,
-                        Array<Stmt> *pre) {
-    PrimExpr a = ConvertExpr(lhs, pre);
-    PrimExpr b = ConvertExpr(rhs, pre);
-    if (a.dtype().is_scalar() && b.dtype().is_scalar()) {
-      if (!is_mod) {
-        return floordiv(a, b);
-      }
-      // Match the Ascend SIMD FloorMod result for a runtime zero divisor.
-      DataType dtype = a.dtype();
-      PrimExpr all_ones =
-          dtype.is_uint() ? max_value(dtype) : make_const(dtype, -1);
-      return if_then_else(b == make_zero(dtype), all_ones, floormod(a, b));
-    }
-    int shift = 0;
-    if (is_const_power_of_two_integer(b, &shift)) {
-      if (is_mod) {
-        return EmitBinary(
-            a, make_const(a.dtype().element_of(), (int64_t{1} << shift) - 1),
-            "vand", pre);
-      }
-      return EmitBind("floordiv",
-                      Call(a.dtype(), VmiOp("vshrs"),
-                           {a, IntImm(DataType::Int(16), shift), active_mask_}),
-                      pre);
-    }
-    Var result = Downcast<Var>(
-        EmitBinary(a, b, is_mod ? "vfloormod" : "vfloordiv", pre));
-    TrackFloorResult(lhs, rhs, result);
-    return result;
-  }
-
-  PrimExpr ConvertBinary(const PrimExpr &lhs, const PrimExpr &rhs,
-                         const std::string &vmi_name, Array<Stmt> *pre) {
-    PrimExpr a = ConvertExpr(lhs, pre);
-    PrimExpr b = ConvertExpr(rhs, pre);
-    bool a_vec = a.dtype().lanes() > 1;
-    bool b_vec = b.dtype().lanes() > 1;
-    if (!a_vec && !b_vec) {
-      // Lane-uniform folds stay scalar with the TIR semantics of the node.
-      if (vmi_name == "vadd") {
-        return a + b;
-      }
-      if (vmi_name == "vsub") {
-        return a - b;
-      }
-      if (vmi_name == "vmul") {
-        return a * b;
-      }
-      if (vmi_name == "vdiv") {
-        return div(a, b);
-      }
-      ICHECK(false) << "[VectorizeParallelToPTO] internal error: unknown "
-                       "binary op "
-                    << vmi_name;
-    }
-    return EmitBinary(a, b, vmi_name, pre);
-  }
-
-  PrimExpr EmitBinary(PrimExpr a, PrimExpr b, const std::string &vmi_name,
-                      Array<Stmt> *pre) {
-    const bool a_vec = a.dtype().lanes() > 1;
-    const bool b_vec = b.dtype().lanes() > 1;
-    if (a_vec && !b_vec) {
-      b = BroadcastToLanes("brc", b, pre);
-    } else if (!a_vec && b_vec) {
-      a = BroadcastToLanes("brc", a, pre);
-    }
-    return EmitBind(vmi_name,
-                    Call(VectorDType(a.dtype().element_of(), lanes_),
-                         VmiOp(vmi_name), {a, b, active_mask_}),
-                    pre);
+    return EmitBind(op, Call(a.dtype(), VmiOp(op), args), pre);
   }
 
   // TVM dtype name identical to Python str(dtype) (vmi.py ABI):
@@ -1809,6 +1781,15 @@ private:
     return os.str();
   }
 
+  PrimExpr ReinterpretVector(const PrimExpr &value, DataType dtype,
+                             Array<Stmt> *pre) {
+    return EmitBind("reinterpret",
+                    Call(VectorDType(dtype, value.dtype().lanes()),
+                         VmiOp("vinterpret_cast"), {value},
+                         {{"to_dtype", StringImm(TvmDtypeName(dtype))}}),
+                    pre);
+  }
+
   // A5 can lose the sign of BF16 zero when folding two floating broadcasts.
   // It also cannot broadcast a scalar bitcast of a computed integer. In
   // both cases keep the integer bits until after the broadcast.
@@ -1824,9 +1805,12 @@ private:
       if (call->op.same_as(builtin::reinterpret()) && call->args.size() == 1 &&
           call->annotations.empty()) {
         DataType from = call->args[0].dtype();
-        if (from.is_scalar() && (from.is_int() || from.is_uint()) &&
-            from.bits() == dtype.bits())
-          return call->args[0];
+        if (from.is_scalar() && from.bits() == dtype.bits()) {
+          if (from.is_int() || from.is_uint())
+            return call->args[0];
+          // Same-width FP16/BF16 views do not change the saved bits.
+          return BroadcastBits(call->args[0]);
+        }
       }
     }
     if (const auto *var = value.as<VarNode>())
@@ -1840,27 +1824,34 @@ private:
     return std::nullopt;
   }
 
-  // Broadcast a lane-uniform scalar to the current lane count (vbrc).
+  // vbrc accepts both a native scalar and a register. A one-element
+  // register requires group=1 to replicate its only valid element.
   PrimExpr BroadcastToLanes(const char *tag, const PrimExpr &scalar,
-                            Array<Stmt> *pre) {
-    if (auto bits = BroadcastBits(scalar)) {
-      PrimExpr raw = BroadcastToLanes(tag, bits.value(), pre);
-      return ReinterpretVector(raw, scalar.dtype(), pre);
+                            Array<Stmt> *pre,
+                            ValueKind source = ValueKind::kScalar) {
+    if (source == ValueKind::kScalar) {
+      if (auto bits = BroadcastBits(scalar)) {
+        PrimExpr raw = BroadcastToLanes(tag, bits.value(), pre);
+        return ReinterpretVector(raw, scalar.dtype(), pre);
+      }
+      if (pto::IsSupportedFloat8(scalar.dtype())) {
+        const auto *literal = scalar.as<FloatImmNode>();
+        ICHECK(literal) << "Verify must reject runtime FP8 broadcasts";
+        FloatImm fp32(DataType::Float(32), literal->value);
+        Cast cast(scalar.dtype(), fp32);
+        auto conversion = pto::CheckValueCast(
+            cast.get(), {pto::CastValueKind::kVectorVmi, lanes_});
+        return EmitCast(cast.get(), conversion.value(),
+                        BroadcastToLanes(tag, fp32, pre), lanes_, pre);
+      }
     }
-    if (pto::IsSupportedFloat8(scalar.dtype())) {
-      // PTODSL has no scalar FP8 constructor or FP8 vbrc. A folded
-      // literal can use the regular FP32 broadcast and vector cast plan.
-      const auto *literal = scalar.as<FloatImmNode>();
-      ICHECK(literal) << "Verify must reject runtime FP8 broadcasts";
-      FloatImm fp32(DataType::Float(32), literal->value);
-      Cast cast(scalar.dtype(), fp32);
-      return EmitCast(cast.get(), BroadcastToLanes(tag, fp32, pre), pre);
-    }
-    return EmitBind(
-        tag,
-        Call(VectorDType(scalar.dtype(), lanes_), VmiOp("vbrc"), {scalar},
-             {{"size", IntImm(DataType::Int(32), static_cast<int>(lanes_))}}),
-        pre);
+    Map<String, ObjectRef> attrs{{"size", Integer(lanes_)}};
+    if (source == ValueKind::kOneLaneVmi)
+      attrs.Set("group", Integer(1));
+    return EmitBind(tag,
+                    Call(VectorDType(scalar.dtype(), lanes_), VmiOp("vbrc"),
+                         {scalar}, attrs),
+                    pre);
   }
 
   Var EmitBind(const std::string &name, const PrimExpr &value,
@@ -1878,7 +1869,12 @@ private:
   std::unordered_map<For, pto_analysis::PtoInverseMapping, ObjectPtrHash,
                      ObjectPtrEqual>
       unit_mappings_;
-  Var shared_mask_; // one full mask per VF, shared by all units
+  bool in_region_ = false;
+  bool in_unit_ = false;
+  std::optional<Var> point_mask_;
+  pto::ValueScope values_;
+  Optional<Var> region_mask_; // Outer conditional, independent of chunk tails.
+  Var shared_mask_;           // one full mask per VF, shared by all units
 
   // Per-unit state.
   Var loop_var_;

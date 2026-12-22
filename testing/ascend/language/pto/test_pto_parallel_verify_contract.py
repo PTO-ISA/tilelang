@@ -281,7 +281,7 @@ def _k_gather(E, lanes, dtype="float32"):
     return main
 
 
-def _k_mixed_vmi(E, lanes, dtype="float32"):
+def _k_mixed_vmi(E, lanes, vmi_first, dtype="float32"):
     """Hand-written VMI next to a T.Parallel unit in the same SIMD_VF block."""
 
     P = _ceil_to_lanes(E, lanes)
@@ -296,11 +296,15 @@ def _k_mixed_vmi(E, lanes, dtype="float32"):
             b = T.alloc_shared((P,), dtype)
             T.copy(A, a)
             with T.SimdVF(lanes=lanes):
+                if not vmi_first:
+                    for i in T.Parallel(E):
+                        b[i] = a[i] + a[i]
                 mask = T.vmi.create_mask(lanes, size=lanes)
                 value = T.vmi.vload(a[0], size=lanes)
                 T.vmi.vstore(value, b[0], mask)
-                for i in T.Parallel(E):
-                    b[i] = a[i] + a[i]
+                if vmi_first:
+                    for i in T.Parallel(E):
+                        b[i] = a[i] + a[i]
             T.copy(b, B)
 
     return main
@@ -495,9 +499,10 @@ def test_invalid_lane_annotation_is_rejected_by_verify():
 
 
 @pytest.mark.pto
-def test_handwritten_vmi_mixed_with_parallel_is_rejected():
+@pytest.mark.parametrize("vmi_first", [True, False])
+def test_handwritten_vmi_mixed_with_parallel_is_rejected(vmi_first):
     E, lanes = 150, 128
-    _, error = _lower_capture(_k_mixed_vmi(E, lanes), expect_error=True)
+    _, error = _lower_capture(_k_mixed_vmi(E, lanes, vmi_first), expect_error=True)
     assert error is not None, "mixing hand-written VMI with T.Parallel must be rejected"
     message = str(error)
     assert "mixing" in message or "cannot be mixed" in message, f"expected the hand-written VMI mixing diagnostic, got: {message}"

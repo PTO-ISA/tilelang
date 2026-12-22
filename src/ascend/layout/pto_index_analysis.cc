@@ -5,8 +5,10 @@
  */
 
 #include "pto_index_analysis.h"
+#include "ascend/pto_parallel_storage.h"
 
 #include <tvm/ir/op.h>
+#include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include <functional>
@@ -19,6 +21,7 @@ namespace tl {
 namespace pto {
 
 using namespace tirx;
+using ffi::Array;
 using ffi::GetRef;
 using ffi::Map;
 using ffi::ObjectRef;
@@ -161,17 +164,57 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
   return result;
 }
 
-bool IsSupportedAddressExpr(const PrimExpr &expr) {
+Array<PrimExpr> PtoAddressMetadata(const Buffer &buffer,
+                                   const Array<PrimExpr> &indices) {
+  Array<PrimExpr> metadata;
+  if (!is_zero(buffer->elem_offset))
+    metadata.push_back(buffer->elem_offset);
+  bool uses_outer_coordinate = false;
+  for (size_t axis = 0; axis < indices.size(); ++axis) {
+    if (buffer->strides.empty()) {
+      if (uses_outer_coordinate) {
+        metadata.push_back(buffer->shape[axis]);
+      }
+      uses_outer_coordinate |= !is_zero(indices[axis]);
+    } else if (!is_zero(indices[axis])) {
+      metadata.push_back(buffer->strides[axis]);
+    }
+  }
+  return metadata;
+}
+
+bool IsSupportedScalarCall(const CallNode *op) {
+  if (op->op.same_as(builtin::if_then_else())) {
+    // Leave both arms in the original lazy expression, including a division
+    // guarded by a scalar parameter. Layout still proves the access pattern.
+    return op->args.size() == 3 && op->args[0].dtype() == DataType::Bool() &&
+           op->dtype.is_scalar() &&
+           (op->dtype.is_int() || op->dtype.is_uint()) &&
+           op->args[1].dtype() == op->dtype && op->args[2].dtype() == op->dtype;
+  }
+  return op->op.same_as(builtin::reinterpret()) ||
+         op->op.same_as(builtin::bitwise_and()) ||
+         op->op.same_as(builtin::bitwise_or()) ||
+         op->op.same_as(builtin::bitwise_xor()) ||
+         op->op.same_as(builtin::bitwise_not()) ||
+         op->op.same_as(builtin::shift_left()) ||
+         op->op.same_as(builtin::shift_right());
+}
+
+bool IsSupportedAddressExpr(const PrimExpr &expr,
+                            const ParallelStorageQuery *storage) {
   // Addresses may contain coordinate arithmetic, constants, casts
   // and pure intrinsics — anything whose per-chunk evaluation is
   // equivalent. Opaque/extern calls (call_extern is kOpaque in TVM) have
   // no lowering rule; evaluating them once per chunk instead of per
   // logical point changes the program, so they are rejected. A load
-  // inside an index makes the address data-dependent: the alias resolver
-  // already rejects Bind-introduced loaded indices, and a direct load
-  // must follow the same rule.
+  // in an index must be invariant across the unit, including after
+  // expansion of Bind aliases.
   class AddressCheck : public ExprVisitor {
   public:
+    explicit AddressCheck(const ParallelStorageQuery *storage)
+        : storage(storage) {}
+    const ParallelStorageQuery *storage;
     bool supported = true;
     void VisitExpr_(const CallNode *op) final {
       if (!supported) {
@@ -184,16 +227,24 @@ bool IsSupportedAddressExpr(const PrimExpr &expr) {
       // call_extern/call_pure_extern/call_llvm_intrin etc. are rejected:
       // their effect is opaque to this pass.
       if (name == "tir.tvm_access_ptr" || name == "tl.access_ptr" ||
-          name == "tir.address_of") {
+          name == "tir.address_of" || IsSupportedScalarCall(op)) {
         ExprVisitor::VisitExpr_(op);
         return;
       }
       supported = false;
     }
-    void VisitExpr_(const BufferLoadNode *) final { supported = false; }
+    void VisitExpr_(const BufferLoadNode *load) final {
+      // Only an ordinary scalar slot is invariant across this Parallel.
+      // Keep the read at its use so a serial update changes the next base.
+      supported &= storage && storage->IsOrdinary(load->buffer) &&
+                   !storage->IsPrivate(load->buffer->data) &&
+                   (load->dtype.is_int() || load->dtype.is_uint()) &&
+                   !load->predicate.defined() && load->indices.size() == 1 &&
+                   is_zero(load->indices[0]);
+    }
     void VisitExprDefault_(const ffi::Object *) final { /* fine */ }
   };
-  AddressCheck checker;
+  AddressCheck checker(storage);
   checker(expr);
   return checker.supported;
 }

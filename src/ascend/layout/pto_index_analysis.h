@@ -28,6 +28,8 @@ using ffi::Optional;
 using tirx::Var;
 using tirx::VarNode;
 
+class ParallelStorageQuery;
+
 /*! Error type thrown by the shared analysis on unsupported input; both
  * passes translate it into their own diagnostics. */
 class PtoAnalysisError : public std::runtime_error {
@@ -45,13 +47,24 @@ PrimExpr SubstituteVar(const PrimExpr &expr, const VarNode *from, PrimExpr to);
 Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
                                        const Map<Var, PrimExpr> &bind_env);
 
+// Only the view fields used to compute this address. For example, [0, j]
+// does not use stride[0] or the trailing shape of a compact 2D view.
+ffi::Array<PrimExpr> PtoAddressMetadata(const tirx::Buffer &buffer,
+                                        const ffi::Array<PrimExpr> &indices);
+
+// Locally admissible pure calls in scalar indices and loop bounds. Callers
+// still check every operand, its lane use and any underlying memory access.
+bool IsSupportedScalarCall(const tirx::CallNode *op);
+
 /*! Check whether an address/index expression only uses supported
  * nodes: coordinate arithmetic over loop/bound vars, constants,
- * casts and pure intrinsics are allowed; loads inside the index
+ * casts and pure intrinsics are allowed. A verified ordinary integer slot
+ * that is immutable in this unit may supply a uniform offset. Other loads
  * (data-dependent addresses) and opaque or side-effecting calls
  * (call_extern etc.) are rejected because collapsing them to one
  * evaluation per chunk changes the program's evaluation behavior. */
-bool IsSupportedAddressExpr(const PrimExpr &expr);
+bool IsSupportedAddressExpr(const PrimExpr &expr,
+                            const ParallelStorageQuery *storage = nullptr);
 
 /*! Compute the padded fragment-input extent P = ceil(E / lanes) * lanes with
  * the shared overflow guard. The final execution space is int32-bounded

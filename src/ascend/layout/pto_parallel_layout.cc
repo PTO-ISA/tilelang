@@ -182,7 +182,7 @@ int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
         resolved.push_back(opt.value());
       }
       for (const auto &idx : resolved) {
-        if (!IsSupportedAddressExpr(idx)) {
+        if (!IsSupportedAddressExpr(idx, &storage)) {
           std::ostringstream oss;
           oss << "buffer `" << access.buffer->name
               << "`: address expression contains a loaded value or an "

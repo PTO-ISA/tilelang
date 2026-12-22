@@ -5268,6 +5268,13 @@ CodeGenTileLangPTO::PtoValueInfo CodeGenTileLangPTO::AnalyzePtoValueUncached_(
       if (IsVmiOpName(name)) {
         return {ClassifyVmiCallResult_(call, context), false};
       }
+      if (call->op.same_as(tirx::builtin::if_then_else())) {
+        auto yes = ClassifyPtoValue_(call->args[1], context);
+        auto no = ClassifyPtoValue_(call->args[2], context);
+        if (yes == PtoValueKind::kVmiData || no == PtoValueKind::kVmiData ||
+            yes == PtoValueKind::kVmiMask || no == PtoValueKind::kVmiMask)
+          return {yes == no ? yes : PtoValueKind::kUnknown, false};
+      }
       if (call->op.same_as(tirx::builtin::reinterpret())) {
         ICHECK_EQ(call->args.size(), 1U)
             << "tirx.reinterpret expects 1 argument (value)";
@@ -5351,6 +5358,12 @@ CodeGenTileLangPTO::PtoValueKind CodeGenTileLangPTO::ClassifyVmiCallResult_(
   auto opt_call_op = op->op.as<Op>();
   ICHECK(opt_call_op.has_value()) << "tl.vmi call has a non-Op callee";
   const std::string name = opt_call_op.value()->name;
+  // Mask logic and integer bitwise operations share the VMI names.
+  if ((name == "tl.vmi.vand" || name == "tl.vmi.vor" ||
+       name == "tl.vmi.vnot") &&
+      !op->args.empty() &&
+      ClassifyPtoValue_(op->args[0], context) == PtoValueKind::kVmiMask)
+    return PtoValueKind::kVmiMask;
   if (name == "tl.vmi.create_mask" || name == "tl.vmi.vcmp" ||
       name == "tl.vmi.vcmps") {
     return PtoValueKind::kVmiMask;
@@ -5772,7 +5785,12 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
     const bool requires_statement_control_flow =
         RequiresStatementControlFlow(op->args[1]) ||
         RequiresStatementControlFlow(op->args[2]);
+    auto result_kind = ClassifyPtoValue_(GetRef<PrimExpr>(op));
+    const bool register_result = result_kind == PtoValueKind::kVmiData ||
+                                 result_kind == PtoValueKind::kVmiMask;
     auto branch_value = [&](const PrimExpr &expr) {
+      if (register_result)
+        return PrintExpr_(expr);
       const bool scalar_adapted_branch =
           expr.as<IntImmNode>() == nullptr &&
           expr.as<FloatImmNode>() == nullptr &&

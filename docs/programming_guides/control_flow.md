@@ -121,27 +121,48 @@ change of layout does not transpose the saved values.
 - Use `old = tmp[0]` or `old = x` to save the value before an update. This
   binding keeps its value even with `tl.force_let_inline=True`. A later
   direct read sees the updated value.
-- Outside the parallel loops, a VF can initialize a local from a UB value
-  of the same type and branch on an integer condition. Runtime scalar
-  floating-point arithmetic, comparisons, classification predicates such
-  as `T.isnan` and `T.isfinite`, and conversions involving floating-point
-  types are unsupported there. This includes conditions and loop bounds.
-  Compute such predicates outside the VF and pass in an integer flag.
-- To initialize or update a lane-private local, assign a floating-point
-  `T.if_then_else` directly to it. For example, use
-  `x = T.alloc_var("float32", init=T.if_then_else(flag[0] > 0, a[0], 1.0))`
-  when a subsequent `T.Parallel` writes `x`. Each branch broadcasts only
-  its selected value. The arms may contain constants, saved values, UB
-  loads or nested choices. Saving an arm before the call is supported.
-  Saving the entire result in a scalar binding or a local that stays
-  scalar requires an unsupported floating-point scalar selection. The
-  same restriction applies to a runtime scalar floating-point `T.Select`.
-  A statement `if` also needs a lane-private destination when the
-  floating-point value is read after the branches merge.
+- A VF-owned local that no parallel loop writes stays scalar. Serial code
+  can update it between loops. An integer slot can also provide the row
+  of a contiguous UB load. In the example below, all lanes read the same
+  row number, which changes once between the two loops.
+
+  ```python
+  with T.SimdVF(lanes=128):
+      row = T.alloc_var("int32", init=0)
+      for i in T.Parallel(128):
+          y[i] = x[row, i]
+      row += 1
+      for j in T.Parallel(128):
+          y[128 + j] = x[row, j]
+  ```
+
+- Writing a VF-owned local in any automatic loop, even `T.Parallel(1)`,
+  makes it lane-private throughout that VF. It cannot serve as a scalar
+  address or loop bound.
+- Between loops, supported floating-point arithmetic, comparisons,
+  `T.Select` and numeric casts use one-lane VMI instructions. A saved
+  one-lane result can initialize a private slot via a grouped broadcast.
+  It cannot be assigned to a scalar slot or used as a scalar address.
+  For an integer address, store the result to UB and reload the same type.
+  Classification calls such as `T.isnan` and `T.isfinite` are unsupported.
+- A floating-point comparison produces a one-lane mask. It can guard a
+  private update or a parallel loop. Inactive lanes retain their values.
+  A scalar slot cannot be updated under this mask. With an integer guard,
+  reading a scalar floating-point slot after conditional writes can require
+  a scalar float select, including on the next serial iteration. Assign
+  unconditionally before reading or use a lane-private destination.
+- Use a scalar Boolean condition with `T.if_then_else` for lazy evaluation.
+  In `x = T.alloc_var("float32", init=T.if_then_else(flag[0] > 0, a[0], 1.0))`,
+  where `flag` holds integers and a parallel loop writes `x`, each branch
+  broadcasts only its selected value. A previously bound arm keeps the
+  value read at its binding. Saving the whole choice with `T.bind` gives a
+  one-lane result. Use `T.Select` with a mask only when both arms are safe
+  to evaluate.
 - A bit reinterpretation keeps the original encoding. For example,
   `T.reinterpret("float32", a[1] + a[2])` with an int32 input broadcasts
   the integer sum before reinterpreting the vector. The same approach
-  preserves the sign of BF16 zero in either arm of a conditional initializer.
+  preserves the sign of BF16 zero in either arm of a conditional initializer
+  and the original bits through consecutive FP16 and BF16 views.
   To check signed zeros or NaN payloads, compare the output as integers
   of the same width.
 - For FP8, `T.Select` between two vectors preserves the selected bytes.

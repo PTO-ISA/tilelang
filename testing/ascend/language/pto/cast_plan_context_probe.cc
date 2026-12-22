@@ -1,14 +1,6 @@
 /* Direct PlanValueCast context probe.
  *
- * Calls PlanValueCast directly with CastContext combinations that the
- * Verify/Vectorize passes cannot produce end-to-end, and checks both the
- * rejection reasons and the emitted vector/scalar plans.
- *
- * The two passes can only produce the context combinations that their
- * classification yields (scalar lanes=1, VMI lanes=64/128/256).  The planner
- * guards for {kVectorVmi, 1} and {kScalar, 128} are therefore unreachable
- * end-to-end; this local probe calls the planner directly so those contracts
- * are tested without adding a product FFI.
+ * Validate both supported and invalid width/type combinations directly.
  *
  * Build (from the repository root; the library lives in build/lib and the
  * TVM DSOs must be linked explicitly):
@@ -95,11 +87,23 @@ int main() {
   std::string why;
   CastContext vector_lane1{CastValueKind::kVectorVmi, 1};
   auto plan = PlanValueCast(widen.get(), vector_lane1, &why);
-  Check(!plan.has_value() &&
-            why.find("requires logical lanes 64/128/256") != std::string::npos,
-        "kVectorVmi lanes=1 is rejected as VMI, never scalar: " + why);
+  if (const auto *steps = AsVector(plan, "one-lane integer widening")) {
+    Check(steps->steps.size() == 1 &&
+              steps->steps.front().to == DataType::Int(16),
+          "one-lane integer widening");
+  }
 
   why.clear();
+  Var source("source", DataType::Float(32));
+  for (auto target :
+       {DataType::Float(16), DataType::BFloat(16), DataType::Int(32)}) {
+    Cast point_cast(target, source);
+    auto converted = PlanValueCast(point_cast.get(), vector_lane1, &why);
+    if (const auto *steps = AsVector(converted, "one-lane cast")) {
+      Check(steps->steps.size() == 1 && steps->steps.front().to == target,
+            "one-lane float conversion");
+    }
+  }
   CastContext scalar_lanes{CastValueKind::kScalar, 128};
   plan = PlanValueCast(widen.get(), scalar_lanes, &why);
   Check(!plan.has_value() &&
@@ -144,5 +148,30 @@ int main() {
           "same-width cross-sign is one vinterpret_cast");
   }
 
+  // Compare all integer plans and the supported floating types, including
+  // identity, unsupported pairs and multi-step clamp/narrow plans.
+  const DataType types[] = {
+      DataType::Int(8),    DataType::UInt(8),    DataType::Int(16),
+      DataType::UInt(16),  DataType::Int(32),    DataType::UInt(32),
+      DataType::Float(16), DataType::BFloat(16), DataType::Float(32)};
+  for (auto from : types) {
+    for (auto to : types) {
+      Cast c(to, Var("input", from));
+      auto one = PlanValueCast(c.get(), vector_lane1, &why);
+      auto full = PlanValueCast(c.get(), vector128, &why);
+      Check(one.has_value() == full.has_value(),
+            "same admission at both widths");
+      if (!one || !full)
+        continue;
+      const auto &a = std::get<VectorCastPlan>(one.value()).steps;
+      const auto &b = std::get<VectorCastPlan>(full.value()).steps;
+      Check(a.size() == b.size(), "same conversion count at both widths");
+      for (size_t i = 0; i < a.size() && i < b.size(); ++i)
+        Check(a[i].op == b[i].op && a[i].from == b[i].from &&
+                  a[i].to == b[i].to && a[i].rounding == b[i].rounding &&
+                  a[i].saturate == b[i].saturate,
+              "same conversion steps and attributes at both widths");
+    }
+  }
   return failures == 0 ? 0 : 1;
 }
