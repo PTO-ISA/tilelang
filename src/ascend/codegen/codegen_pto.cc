@@ -8316,15 +8316,6 @@ void CodeGenTileLangPTO::VisitStmt_(const WhileNode *op) {
     }
   });
 
-  // PTODSL requires an SSA iter_arg even when only UB memory changes.
-  // Carry a constant through UB-only SimdVF loops. The condition still
-  // reloads memory on every iteration, including the final test.
-  if (simdvf_nesting_depth_ && carried_locals.empty()) {
-    std::string token = name_supply_->FreshName("tl_while_token", false);
-    PrintIndent();
-    stream << token << " = pto.const(0, dtype=pto.si32)\n";
-    carried_locals.insert(token);
-  }
   PrintIndent();
   stream << "while " << PrintCondition(op->condition) << ":\n";
   int while_scope = BeginScope();

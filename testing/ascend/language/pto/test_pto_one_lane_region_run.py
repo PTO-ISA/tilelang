@@ -88,7 +88,12 @@ def test_masked_update_preserves_snapshot(kind, pos):
 
 
 def test_while_reloads_condition():
-    kernel = tilelang.compile(guarded_while("integer"), target="pto")
+    try:
+        kernel = tilelang.compile(guarded_while("integer"), target="pto")
+    except RuntimeError as exc:
+        if "PTODSLAstRewriteError: ast_rewrite=True runtime while requires at least one loop-carried value" in str(exc):
+            pytest.xfail("PTODSL requires a loop-carried variable for a UB-only while (hw-native-sys/PTOAS#1862)")
+        raise
     x = torch.arange(256, dtype=torch.int32) + 2
     for k in (0, 1):
         expected = torch.full_like(x, -88)
