@@ -327,9 +327,8 @@ private:
     // skip/reject/convert decisions cannot drift apart.
     const Stmt &region = op->body;
     pto_analysis::PtoRegionScan scan = pto_analysis::ScanPtoRegion(region);
-    if (!scan.NeedsConversion()) {
-      // Pure hand-written VMI region (possibly with control flow): skipped
-      // by both passes; no lanes annotation needed.
+    if (!scan.has_any_parallel) {
+      // Leave scalar and hand-written VMI regions on their original path.
       return StmtExprMutator::VisitStmt_(op);
     }
     ICHECK(!scan.has_unsupported_wrapper)

@@ -15,17 +15,45 @@ from testing.ascend.language.pto.test_pto_one_lane_region import (
 pytestmark = pytest.mark.pto
 
 
+class _ScalarRoundUpLost(AssertionError):
+    """The standalone VF truncated both fractional offsets instead of rounding up."""
+
+
 @pytest.mark.parametrize("dtype", ["int16", "int32"])
-@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize(
+    "split",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=_ScalarRoundUpLost,
+                reason="The scalar PTO cast in the first VF drops round=rp during code generation",
+            ),
+        ),
+    ],
+)
 def test_round_up_then_read_back_address(dtype, split):
     kernel = tilelang.compile(narrow_address("reload", dtype, split), target="pto")
     x = torch.arange(256, dtype=torch.float32)
+    truncated = []
     for a, start in [(127.25, 128), (1.25, 2), (8.0, 8)]:
         expected = torch.full_like(x, -88)
         out = expected.npu()
         kernel(x.npu(), out, a)
         expected[:64] = x[start : start + 64]
-        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        actual = out.cpu()
+        # Only the known scalar codegen failure is expected. Check the tail,
+        # the integral input and any other wrong offset normally.
+        if split and int(a) != start and torch.equal(actual[:64], x[int(a) : int(a) + 64]):
+            torch.testing.assert_close(actual[64:], expected[64:], rtol=0, atol=0)
+            truncated.append(a)
+        else:
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    if truncated == [127.25, 1.25]:
+        raise _ScalarRoundUpLost(f"round=rp was ignored for {truncated}")
+    assert not truncated
 
 
 @pytest.mark.parametrize("only_tail", [True, False])

@@ -1249,9 +1249,8 @@ private:
     // Shared region scan: same implementation as Vectorize.
     const Stmt &region = op->body;
     pto_analysis::PtoRegionScan scan = pto_analysis::ScanPtoRegion(region);
-    if (!scan.NeedsConversion()) {
-      // Pure hand-written VMI region (possibly with control flow): skipped
-      // entirely; no lanes annotation required.
+    if (!scan.has_any_parallel) {
+      // Leave scalar and hand-written VMI regions on their original path.
       defs_ = std::move(saved);
       return;
     }

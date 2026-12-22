@@ -514,10 +514,10 @@ def test_single_element_float_cast(offset):
 
 
 @pytest.mark.pto
-def test_standalone_float_uses_point_conversion():
-    mod, _ = _lower_capture(_single_element_float_kernel(False, 0, "float32"))
-    (mul,) = _vmi_calls(mod)["tl.vmi.vmul"]
-    assert mul.dtype.lanes == 1
+def test_standalone_float_keeps_scalar_path():
+    with _verify_boundary_capture() as before:
+        mod, _ = _lower_capture(_single_element_float_kernel(False, 0, "float32"))
+    tvm.ir.assert_structural_equal(mod, before["module"])
 
 
 @pytest.mark.pto

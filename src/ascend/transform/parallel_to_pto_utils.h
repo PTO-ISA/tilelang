@@ -404,17 +404,13 @@ std::optional<std::string> FindUnsupportedExprNode(const PrimExpr &expr);
 struct PtoRegionScan {
   /*! Sequential 1D parallel units found (outermost For of each chain). */
   std::vector<For> units;
-  /*! True when a Parallel exists under a wrapper we cannot currently
-   * convert (IfThenElse / While / nested 2D+ parallel). Verify
-   * rejects with \p issue; Vectorize treats it as an internal error. */
+  /*! Verify rejects unsupported wrappers such as While or a third
+   * parallel layer, even if no convertible units were found. */
   bool has_unsupported_wrapper = false;
   std::string issue;
-  /*! True when the region contains a Parallel requiring lane conversion
-   * (directly or under wrappers). Explicit legacy SIMD nests are excluded;
-   * a VF with only ordinary point math is also converted. */
+  /*! Only VFs containing an automatic Parallel need conversion. Explicit
+   * legacy SIMD nests are excluded. */
   bool has_any_parallel = false;
-  bool has_point_math = false;
-  bool NeedsConversion() const { return has_any_parallel || has_point_math; }
 };
 
 /*! Scan a SIMD_VF region body (the SBlock's body, including any scope

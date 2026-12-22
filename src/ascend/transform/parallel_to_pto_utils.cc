@@ -14,7 +14,6 @@
 #include "../../layout/utils.h"
 
 #include <cstring>
-#include <functional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -1046,41 +1045,6 @@ PtoRegionScan ScanPtoRegion(const Stmt &region) {
   std::vector<const ForNode *> all;
   CollectAllParallelDeep(region, all);
   scan.has_any_parallel = !all.empty();
-  // A cast in a loop bound or UB index can be the only floating operation
-  // in a VF. Do not route explicit SIMD or hand-written VMI through this pass.
-  if (!scan.has_any_parallel && !UsesExplicitSIMD(region)) {
-    bool explicit_vmi = false;
-    // TIR visits indices and conditions but skips Buffer fields at the
-    // access site. Follow used metadata, including a load in a stride.
-    std::function<void(const ObjectRef &)> inspect =
-        [&](const ObjectRef &node) {
-          if (const auto *call = node.as<CallNode>()) {
-            if (const auto *op = call->op.as<OpNode>())
-              explicit_vmi |= std::string(op->name).rfind("tl.vmi.", 0) == 0;
-          }
-          if (const auto *e = node.as<PrimExprNode>()) {
-            const auto *cast = node.as<CastNode>();
-            scan.has_point_math |= IsPointArithmetic(GetRef<PrimExpr>(e)) ||
-                                   (cast && IsPointCast(cast));
-          }
-          if (scan.has_point_math || explicit_vmi)
-            return;
-          if (const auto *attr = node.as<AttrStmtNode>()) {
-            if (auto expr = attr->node.try_cast<PrimExpr>())
-              PostOrderVisit(expr.value(), inspect);
-          } else if (const auto *load = node.as<BufferLoadNode>()) {
-            for (const auto &field :
-                 PtoAddressMetadata(load->buffer, load->indices))
-              PostOrderVisit(field, inspect);
-          } else if (const auto *store = node.as<BufferStoreNode>()) {
-            for (const auto &field :
-                 PtoAddressMetadata(store->buffer, store->indices))
-              PostOrderVisit(field, inspect);
-          }
-        };
-    PostOrderVisit(region, inspect);
-    scan.has_point_math &= !explicit_vmi;
-  }
   if (scan.has_any_parallel && scan.units.empty()) {
     // A Parallel exists but only under an unsupported wrapper.
     scan.has_unsupported_wrapper = true;

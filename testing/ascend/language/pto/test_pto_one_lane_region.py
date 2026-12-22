@@ -5,7 +5,7 @@ import tilelang.ascend.language as T
 from tilelang import tvm
 
 from testing.ascend.language.pto.test_pto_one_lane_masks import lower_ops
-from testing.ascend.language.pto.test_pto_parallel_vectorize_structure import _collect, _lower_capture
+from testing.ascend.language.pto.test_pto_parallel_vectorize_structure import _collect, _lower_capture, _verify_boundary_capture, _vmi_calls
 
 pytestmark = pytest.mark.pto
 
@@ -52,11 +52,79 @@ def test_address_requires_scalar(mode, dtype):
         _lower_capture(narrow_address(mode, dtype))
 
 
-@pytest.mark.parametrize("split", [False, True])
-def test_reload_preserves_rounding(split):
-    ops, _ = lower_ops(narrow_address("reload", split=split))
+def test_reload_preserves_rounding():
+    ops, _ = lower_ops(narrow_address("reload"))
     (cvt,) = ops["tl.vmi.vcvt"]
     assert cvt.dtype == "int16" and cvt.annotations["rounding"].value == "C"
+
+
+def test_conversion_scope_is_per_vf():
+    def regions(mod):
+        return _collect(mod, lambda n: isinstance(n, tvm.tirx.SBlock) and n.name_hint == "SIMD_VF")
+
+    with _verify_boundary_capture() as before:
+        after, _ = _lower_capture(narrow_address("reload", split=True))
+    scalar, parallel = regions(before["module"])
+    first, second = regions(after)
+    tvm.ir.assert_structural_equal(first, scalar)
+    assert not tvm.ir.structural_equal(second, parallel)
+    assert "tl.vmi.vload" in _vmi_calls(after)
+
+
+@pytest.mark.parametrize("extra", [False, True])
+@pytest.mark.parametrize("kind", ["var", "local", "branch", "min", "max", "select", "lazy", "index"])
+def test_scalar_vf_keeps_its_original_operations(kind, extra):
+    dtype = "int32" if kind in ("var", "local", "branch", "index") else "float32"
+
+    @T.prim_func
+    def main(Y: T.Tensor((128,), dtype), a: T.float32, b: T.float32, k: T.int32):
+        with T.Kernel(1):
+            y = T.alloc_shared((128,), dtype)
+            T.copy(Y, y)
+            with T.SimdVF(lanes=64):
+                if kind == "var":
+                    v = T.alloc_var(T.int32, init=5)
+                    v += k
+                    y[0] = v
+                elif kind == "local":
+                    slot = T.alloc_local((1,), T.int32)
+                    slot[0] = 5
+                    y[0] = slot[0] + k
+                elif kind == "branch":
+                    if a > 0.5:
+                        y[0] = k
+                elif kind == "min":
+                    y[0] = T.min(a, b)
+                elif kind == "max":
+                    y[0] = T.max(a, b)
+                elif kind == "select":
+                    y[0] = T.Select(k > 0, a, b)
+                elif kind == "lazy":
+                    y[0] = T.if_then_else(k > 0, a, b)
+                else:
+                    y[0] = y[T.cast(a, T.int32)]
+                if extra:
+                    y[1] = T.cast(a, T.int32) if dtype == "int32" else a * b
+            T.copy(y, Y)
+
+    with _verify_boundary_capture() as before:
+        after, _ = _lower_capture(main)
+    tvm.ir.assert_structural_equal(after, before["module"])
+
+
+def test_parallel_only_inside_while_is_still_rejected():
+    @T.prim_func
+    def main(Y: T.Tensor((64,), "float32"), k: T.int32):
+        with T.Kernel(1):
+            y = T.alloc_shared((64,), T.float32)
+            with T.SimdVF(lanes=64):
+                while k > 0:
+                    for i in T.Parallel(64):
+                        y[i] = 1.0
+            T.copy(y, Y)
+
+    with pytest.raises(tvm.error.InternalError, match="VerifyParallelToPTO.*under a while"):
+        _lower_capture(main)
 
 
 def wrapped_units(integer=False, only_tail=False):
