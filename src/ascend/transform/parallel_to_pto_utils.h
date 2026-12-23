@@ -48,6 +48,7 @@ namespace pto {
  * Their containing Parallel nest retains its pre-VMI treatment. */
 bool UsesExplicitSIMD(const Stmt &stmt);
 bool IsExplicitSIMDCall(const PrimExpr &expr);
+bool IsVmiCall(const PrimExpr &expr);
 
 /*!
  * \brief Classification of one buffer access against the lane mapping.
@@ -413,6 +414,62 @@ Optional<CastPlan> PlanValueCast(const CastNode *cast,
                                  const CastContext &context,
                                  std::string *reason = nullptr);
 
+/*! Logical direct-reduction plan, independent of physical register width. */
+struct PtoDirectReducePlan {
+  BufferRegion source;
+  BufferRegion destination;
+  int source_prefix = 0;
+  int destination_prefix = 0;
+  int logical_rank = 0;
+  int reduction_axis = 0;
+  int output_axis = 0;
+  int destination_output_axis = 0;
+  int64_t reduction_extent = 0;
+  int64_t output_extent = 0;
+  bool reduce_across_lanes = false;
+  bool clear = true;
+  std::string operation;
+  DataType accumulator_dtype;
+};
+
+/*! Whether the call denotes a direct tile reduction. */
+bool IsPtoDirectReduce(const Call &call);
+
+/*! Return the checked source and destination for VF address verification.
+ * Throws PtoAnalysisError for unsupported calls; does not change IR. VF lanes
+ * and lexical structure are checked by VerifyParallelToPTO itself. */
+Array<BufferRegion>
+CheckPtoDirectReduce(const Call &call, arith::Analyzer *analyzer,
+                     const Map<Var, int> &buffer_versions = {});
+
+/*! Build a direct-reduce lowering plan for already verified input.
+ * Requires CheckPtoDirectReduce and the VF checks to have succeeded. */
+PtoDirectReducePlan
+PlanPtoDirectReduce(const Call &call, arith::Analyzer *analyzer,
+                    const Map<Var, int> &buffer_versions = {});
+
+/*! Ordinary UB fill plan. Version coordinates remain in destination. */
+struct PtoFillPlan {
+  BufferRegion destination;
+  PrimExpr value;
+  int continuous_axis = 0;
+  int outer_axis = -1;
+  int64_t run_extent = 0;
+  int64_t outer_extent = 1;
+};
+
+bool IsPtoFill(const Call &call);
+
+/*! Check fill/clear region and value-read bounds. Return the value converted
+ * to the destination dtype for ordinary VF expression verification. */
+PrimExpr CheckPtoFill(const Call &call, arith::Analyzer *analyzer,
+                      const Map<Var, int> &buffer_versions = {});
+
+/*! Build a fill/clear lowering plan for already verified input.
+ * Requires CheckPtoFill and the VF checks to have succeeded. */
+PtoFillPlan PlanPtoFill(const Call &call, arith::Analyzer *analyzer,
+                        const Map<Var, int> &buffer_versions = {});
+
 /*! Result of scanning a SIMD_VF region for parallel units. Shared by
  * Verify and Vectorize so both passes agree on skip/reject/convert
  * decisions. */
@@ -423,9 +480,20 @@ struct PtoRegionScan {
    * parallel layer, even if no convertible units were found. */
   bool has_unsupported_wrapper = false;
   std::string issue;
-  /*! Only VFs containing an automatic Parallel need conversion. Explicit
-   * legacy SIMD nests are excluded. */
+  /*! Automatic Parallel loops only. Explicit legacy SIMD nests are excluded. */
   bool has_any_parallel = false;
+  bool has_direct_reduce = false;
+  bool has_fill = false;
+  bool has_vmi_op = false;
+  bool has_tile_op_in_expression = false;
+
+  bool NeedsConversion() const {
+    if (has_any_parallel || has_direct_reduce)
+      return true;
+    // In hand-written VMI regions, leave standalone fill/clear to LowerTileOp.
+    return has_fill && (!has_vmi_op || has_tile_op_in_expression ||
+                        has_unsupported_wrapper);
+  }
 };
 
 /*! Scan a SIMD_VF region body (the SBlock's body, including any scope
