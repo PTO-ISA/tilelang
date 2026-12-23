@@ -6,7 +6,7 @@
  * \brief Read-only input-contract verification for the PTO Parallel
  * vectorize path. Runs on the PTO target only.
  *
- * The pass checks every SIMD_VF block that contains a T.Parallel unit for
+ * The pass checks every SIMD_VF block with T.Parallel, reduce or fill for
  * the *conversion capability* of its structured source TIR: lanes validity,
  * loop structure/ranges, lane fragment presence and invertibility,
  * per-access patterns (continuous / lane-uniform), the value-expression
@@ -20,9 +20,9 @@
  * so the two arms of an If start from their parent environment. The first
  * error terminates compilation with a `[VerifyParallelToPTO]` diagnostic.
  *
- * Pure hand-written VMI regions (no T.Parallel) and SIMT_VF blocks are
- * skipped entirely; a region without T.Parallel does not need the lanes
- * annotation.
+ * Pure hand-written VMI regions without high-level operations and SIMT_VF
+ * blocks are skipped entirely. Direct tile operations use the VF lanes
+ * annotation independently of any neighboring Parallel unit.
  */
 
 #include <tvm/tirx/stmt_functor.h>
@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "../../transform/common/attr.h"
+#include "buffer_version.h"
 #include "parallel_to_pto_utils.h"
 #include "vmi_alloc.h"
 
@@ -116,7 +117,7 @@ private:
   int64_t ReadLanes(const SBlockNode *block) {
     auto anno = block->annotations.Get("tl.simdvf_lanes");
     if (!anno.has_value()) {
-      Fail("lanes", "SIMD_VF block with T.Parallel must carry the "
+      Fail("lanes", "SIMD_VF block with high-level operations must carry the "
                     "tl.simdvf_lanes annotation (written by "
                     "T.SimdVF(lanes=...))");
     }
@@ -139,7 +140,8 @@ private:
   // ------------------------------------------------------------------
   class RegionVisitor : public StmtExprVisitor {
   public:
-    RegionVisitor(VerifyParallelToPTOImpl *parent) : parent_(parent) {}
+    RegionVisitor(VerifyParallelToPTOImpl *parent, bool has_parallel)
+        : parent_(parent), has_parallel_(has_parallel) {}
 
     void VisitStmt_(const BindNode *op) final {
       if (!in_parallel_)
@@ -212,15 +214,6 @@ private:
       }
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
-      }
-      StmtExprVisitor::VisitExpr_(op);
-    }
-    void VisitExpr_(const CallNode *op) final {
-      if (const auto *op_node = op->op.as<OpNode>()) {
-        std::string name = op_node->name;
-        if (name == "tl.tileop.reduce") {
-          parent_->Fail("expression", "cross-lane reduce is not supported");
-        }
       }
       StmtExprVisitor::VisitExpr_(op);
     }
@@ -387,11 +380,15 @@ private:
             << buffer->name << "` has scope global); stage through UB first";
         parent_->Fail("memory access", oss.str());
       }
-      if (!parent_->storage_.IsOrdinary(buffer) && scope != "shared" &&
-          scope != "shared.dyn") {
+      // Direct reduce/fill without automatic Parallel retains its UB-only
+      // contract. Only a Parallel region admits ordinary local storage.
+      if (scope != "shared" && scope != "shared.dyn" &&
+          !(has_parallel_ && parent_->storage_.IsOrdinary(buffer))) {
         std::ostringstream oss;
         oss << "buffer `" << buffer->name << "` has scope `" << scope
-            << "`; expected UB or an ordinary Parallel local";
+            << (has_parallel_
+                    ? "`; expected UB or an ordinary Parallel local"
+                    : "`; only UB (shared/shared.dyn) accesses are supported");
         parent_->Fail("memory access", oss.str());
       }
       if (buffer->dtype.is_bool() && parent_->storage_.IsOrdinary(buffer))
@@ -406,6 +403,7 @@ private:
       }
     }
     VerifyParallelToPTOImpl *parent_;
+    bool has_parallel_;
   };
 
   // ------------------------------------------------------------------
@@ -849,13 +847,41 @@ private:
       VisitStmt(op->else_case.value());
   }
 
+  void VisitStmt_(const ForNode *op) final {
+    With<arith::ConstraintContext> bounds(
+        &analyzer_,
+        op->loop_var >= op->min && op->loop_var < op->min + op->extent);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == tl::attr::kBufferVersion) {
+      auto saved = buffer_versions_;
+      for (const auto &[storage, count] : op->node.cast<BufferVersionMap>()) {
+        buffer_versions_.Set(storage, count);
+      }
+      StmtExprVisitor::VisitStmt_(op);
+      buffer_versions_ = std::move(saved);
+      return;
+    }
+    if (op->attr_key == tirx::attr::thread_extent) {
+      if (const auto *iv = op->node.as<IterVarNode>()) {
+        With<arith::ConstraintContext> bounds(
+            &analyzer_, iv->var >= 0 && iv->var < op->value);
+        StmtExprVisitor::VisitStmt_(op);
+        return;
+      }
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
   void VisitStmt_(const SBlockNode *op) final {
     if (op->name_hint != "SIMD_VF")
       return StmtExprVisitor::VisitStmt_(op);
     // Shared region scan: same implementation as Vectorize.
     const Stmt &region = op->body;
     pto_analysis::PtoRegionScan scan = pto_analysis::ScanPtoRegion(region);
-    if (!scan.has_any_parallel) {
+    if (!scan.NeedsConversion()) {
       // Leave scalar and hand-written VMI regions on their original path.
       return;
     }
@@ -868,6 +894,10 @@ private:
     if (scan.has_unsupported_wrapper) {
       Fail("loop structure", scan.issue);
     }
+    if (scan.has_tile_op_in_expression) {
+      Fail("tileop position", "direct reduce and fill/clear must appear as a "
+                              "direct Evaluate(Call) statement");
+    }
     const std::vector<For> &units = scan.units;
 
     // Only now is the lanes annotation required.
@@ -875,20 +905,16 @@ private:
     current_lanes_ = lanes;
     SetRegionContext(); // refresh the region context with the lane count
 
-    // Reject both kinds of hand-written instructions before analyzing
-    // expressions that may reference their result registers.
-    PostOrderVisit(region, [&](const ObjectRef &node) {
-      const auto *call = node.as<CallNode>();
-      const auto *op = call ? call->op.as<OpNode>() : nullptr;
-      if (!op)
-        return;
-      if (pto::IsExplicitSIMDCall(GetRef<Call>(call)))
-        Fail("mixing", "hand-written tl.simd.* calls cannot be mixed with "
-                       "T.Parallel inside a converting SIMD_VF block");
-      if (std::string(op->name).rfind("tl.vmi.", 0) == 0)
-        Fail("mixing", "hand-written tl.vmi.* calls cannot be mixed with "
-                       "T.Parallel inside a converting SIMD_VF block");
-    });
+    if (scan.has_any_parallel && scan.has_simd_op)
+      Fail("mixing", "hand-written tl.simd.* calls cannot be mixed with "
+                     "T.Parallel inside a converting SIMD_VF block");
+    if (scan.has_vmi_op) {
+      const char *operation =
+          scan.has_any_parallel ? "T.Parallel" : "direct reduce";
+      Fail("mixing",
+           std::string("hand-written tl.vmi.* calls cannot be mixed with ") +
+               operation + " inside a converting SIMD_VF block");
+    }
     try {
       storage_.Infer(op, values_, lanes);
     } catch (const pto::PtoAnalysisError &error) {
@@ -915,7 +941,7 @@ private:
     }
 
     // Region-level checks across the whole converting region.
-    RegionVisitor region_visitor(this);
+    RegionVisitor region_visitor(this, scan.has_any_parallel);
     region_visitor(region);
 
     // Per-unit checks in order (multiple sequential units OK) against the
@@ -1224,6 +1250,10 @@ private:
       RequireScalar(for_node->extent, "serial loop extent", values_);
       if (for_node->step)
         RequireScalar(for_node->step.value(), "serial loop step", values_);
+      With<arith::ConstraintContext> bounds(
+          &analyzer_,
+          for_node->loop_var >= for_node->min &&
+              for_node->loop_var < for_node->min + for_node->extent);
       WalkRegion(for_node->body, units, lanes, next_unit);
       return;
     }
@@ -1294,6 +1324,38 @@ private:
       return;
     }
     if (const auto *eval = stmt.as<EvaluateNode>()) {
+      if (const auto *call_node = eval->value.as<CallNode>()) {
+        auto call = GetRef<Call>(call_node);
+        if (pto_analysis::IsPtoDirectReduce(call)) {
+          SetRegionContext();
+          try {
+            for (const BufferRegion &region :
+                 pto_analysis::CheckPtoDirectReduce(call, &analyzer_,
+                                                    buffer_versions_)) {
+              CheckRegionAddress(region->buffer,
+                                 region->region.Map([](const Range &range) {
+                                   return range->min;
+                                 }));
+            }
+          } catch (const pto_analysis::PtoAnalysisError &error) {
+            Fail("reduce", error.what());
+          }
+          return;
+        }
+        if (pto_analysis::IsPtoFill(call)) {
+          SetRegionContext();
+          PrimExpr value;
+          try {
+            value =
+                pto_analysis::CheckPtoFill(call, &analyzer_, buffer_versions_);
+          } catch (const pto_analysis::PtoAnalysisError &error) {
+            Fail("fill/clear", error.what());
+          }
+          if (CheckRegionValue(value).kind == pto::ValueKind::kVectorVmi)
+            Fail("fill/clear", "fill value must be uniform, got VectorVmi");
+          return;
+        }
+      }
       CheckRegionValue(eval->value);
       return;
     }
@@ -1351,6 +1413,7 @@ private:
   // Lane count of the converting region under check (0 when unknown); part of
   // the region/unit diagnostic context.
   int64_t current_lanes_ = 0;
+  BufferVersionMap buffer_versions_;
 };
 
 } // namespace

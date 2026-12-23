@@ -497,7 +497,11 @@ def test_captured_slot_in_scalar_vf(mode):
                 b[0] = tmp[0]
             T.copy(b, Out)
 
-    _lower(main)
+    if mode == "fill":
+        # Direct T.fill is a UB-only tile operation even without T.Parallel.
+        _assert_verify_rejects(main, "only UB")
+    else:
+        _lower(main)
 
 
 def scalar_overwrite_kernel(dtype):

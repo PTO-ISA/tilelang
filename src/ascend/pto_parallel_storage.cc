@@ -87,7 +87,7 @@ ParallelStorageQuery::Allocations(const SBlockNode *vf) const {
 
 void ParallelStorageQuery::Infer(const SBlockNode *vf, const ValueScope &entry,
                                  int64_t lanes) {
-  if (Allocations(vf).empty())
+  if (!automatic_.count(vf) || Allocations(vf).empty())
     return;
   // Parallel stores were seeded at full width by Build. Revisit only the
   // surrounding statements: a loop back edge can widen an earlier read.

@@ -476,3 +476,35 @@ def test_floor_between_units_is_independent():
     mod = stages["vectorize"]
     for op in ["vfloordiv", "vfloormod", "vfloordivmod"]:
         assert len(_ops(mod, op)) == 1
+
+
+def tile_ops_kernel(vector_fill=False):
+    @T.prim_func
+    def main(B: T.Tensor((64,), "float32"), alpha: T.float32):
+        with T.Kernel(1):
+            a = T.alloc_shared((2, 64), "float32")
+            b = T.alloc_shared((64,), "float32")
+            with T.SimdVF(lanes=64):
+                x = T.alloc_var("float32")
+                s = T.alloc_var("float32", init=alpha * 2)
+                uniform = T.bind(s)
+                T.fill(a, uniform)
+                for i in T.Parallel(64):
+                    x = a[0, i] + 1
+                if vector_fill:
+                    saved = T.bind(x)
+                    T.fill(b, saved)
+                else:
+                    T.reduce_sum(a, b, dim=0)
+                T.clear(a)
+                for j in T.Parallel(64):
+                    b[j] = b[j] + x + a[0, j]
+            T.copy(b, B)
+
+    return main
+
+
+def test_fill_requires_uniform_bind():
+    _reject(tile_ops_kernel(vector_fill=True), "fill value must be uniform")
+    stages, _ = lower_capture(tile_ops_kernel())
+    assert sorted(slot.dtype.lanes for slot in _slots(stages["vectorize"])) == [1, 64]

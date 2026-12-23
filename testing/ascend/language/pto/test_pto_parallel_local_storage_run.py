@@ -17,6 +17,7 @@ from testing.ascend.language.pto.test_pto_parallel_local_storage import (
     point_kernel,
     row_kernel,
     standalone_slot,
+    tile_ops_kernel,
     vector_kernel,
 )
 
@@ -260,3 +261,9 @@ def test_vmi_and_automatic_parallel_in_different_vfs():
     kernel = tilelang.compile(main, target="pto", out_idx=1)
     a = torch.arange(64, dtype=torch.float32)
     assert torch.equal(kernel(a.npu()).cpu(), a + 1)
+
+
+def test_interleaved_fill_reduce_clear_and_locals():
+    kernel = tilelang.compile(tile_ops_kernel(), target="pto", out_idx=0)
+    for alpha in (1.0, -2.0):
+        assert torch.all(kernel(alpha).cpu() == 6 * alpha + 1)
