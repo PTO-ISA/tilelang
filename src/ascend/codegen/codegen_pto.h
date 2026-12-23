@@ -123,7 +123,6 @@ private:
                         int64_t thread_y, int64_t thread_z);
   void ExtractSimtThreadExtents(const SBlockNode *op, int64_t *thread_x,
                                 int64_t *thread_y, int64_t *thread_z) const;
-  std::string ScalarLocalRef(const BufferNode *buffer, const PrimExpr &index);
   std::string ScalarLoad(const BufferNode *buffer, const PrimExpr &index);
   std::string LocalVarStoreValue(const PrimExpr &value, DataType dtype);
   void EmitScalarStore(const BufferNode *buffer, const std::string &value,
@@ -281,7 +280,6 @@ private:
   // annotations. Vector-side allocations and make_tensor binds hold pointers.
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> integer_address_vars_;
   std::unordered_set<const VarNode *> local_var_buffers_;
-  std::unordered_set<const VarNode *> scalar_local_slots_;
   std::unordered_map<Call, int64_t, ObjectPtrHash, ObjectPtrEqual>
       hf32_mode_by_gemm_;
   std::unordered_map<Call, bool, ObjectPtrHash, ObjectPtrEqual>

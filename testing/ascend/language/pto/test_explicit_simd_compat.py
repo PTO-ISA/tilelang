@@ -12,7 +12,7 @@ from tilelang import tvm
 pytestmark = pytest.mark.pto
 
 
-def _kernel(mixed=False, automatic=False):
+def _kernel(mixed=False, automatic=False, separate=False):
     dtype, vec, width = "float32", 64, 2048
 
     @T.prim_func
@@ -28,7 +28,11 @@ def _kernel(mixed=False, automatic=False):
                     S.vsts(temp[h, block * vec], value)
                     if mixed:
                         temp[h, width + block] = 1.0
-                if automatic:
+                if automatic and not separate:
+                    for j in T.Parallel(128):
+                        temp[0, j] = T.cast(125.0, dtype)
+            if automatic and separate:
+                with T.SimdVF(lanes=64):
                     for j in T.Parallel(128):
                         temp[0, j] = T.cast(125.0, dtype)
             T.copy(temp, O)
@@ -77,7 +81,11 @@ def test_explicit_simd_layout_preserves_loop_kind(with_lanes, automatic, serial_
         )
     with normalize_pto_target("pto"):
         result = ascend.AscendLayoutInference()(lowered)
-        ascend.VerifyParallelToPTO()(result)
+        if automatic:
+            with pytest.raises(tvm.error.InternalError, match="hand-written tl.simd"):
+                ascend.VerifyParallelToPTO()(result)
+        else:
+            ascend.VerifyParallelToPTO()(result)
     loops = []
     tvm.tirx.stmt_functor.post_order_visit(
         result["main"].body, lambda n: loops.append(n) if isinstance(n, tvm.tirx.For) and n.kind == tvm.tirx.ForKind.PARALLEL else None
@@ -116,9 +124,9 @@ def test_automatic_parallel_inside_explicit_simd_parallel_rejected(automatic_sib
 
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("mixed", [False, True], ids=["explicit", "mixed"])
-@pytest.mark.parametrize("automatic", [False, True], ids=["alone", "automatic-sibling"])
+@pytest.mark.parametrize("automatic", [False, True], ids=["alone", "separate-vf"])
 def test_explicit_simd_blocks_execute_once(mixed, automatic):
-    output = tilelang.compile(_kernel(mixed, automatic), target="pto", out_idx=-1)()
+    output = tilelang.compile(_kernel(mixed, automatic, separate=True), target="pto", out_idx=-1)()
     expected = torch.full((2, 4096), 123.0)
     expected[:, :2048] = 124.0
     if mixed:
@@ -128,12 +136,14 @@ def test_explicit_simd_blocks_execute_once(mixed, automatic):
     torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 
 
-def test_fp32_explicit_and_automatic_units_keep_both_codegen_paths():
+def test_fp32_explicit_and_automatic_units_in_separate_vfs():
     from tilelang.ascend.target import normalize_pto_target
     from tilelang.engine.lower import lower
 
     with normalize_pto_target("pto") as target:
-        source = lower(_kernel(automatic=True), target=target).kernel_source
+        with pytest.raises(tvm.error.InternalError, match="hand-written tl.simd"):
+            lower(_kernel(automatic=True), target=target)
+        source = lower(_kernel(automatic=True, separate=True), target=target).kernel_source
     assert "pto.vmi." in source
     assert "pto.vlds" in source
     assert "pto.vsts" in source

@@ -171,11 +171,12 @@ private:
       if (!in_parallel_ && parent_->storage_.IsOrdinary(op->buffer)) {
         parent_->storage_.CheckSlot(op->buffer, op->indices,
                                     &parent_->analyzer_, binds_);
-        if (op->predicate.defined() || !op->value.dtype().is_scalar())
+        if (!op->value.dtype().is_scalar())
           parent_->Fail("memory access",
                         "expected scalar initialization of a Parallel local");
-        if (!parent_->storage_.IsPrivate(op->buffer->data) &&
-            pto::IsFloatFamily(op->buffer->dtype)) {
+        if (!parent_->storage_.IsPromoted(op->buffer->data) &&
+            pto::IsFloatFamily(op->buffer->dtype) &&
+            !pto::IsSupportedFloat8(op->buffer->dtype)) {
           StmtExprVisitor::VisitStmt_(op);
           scalar_writes_[op->buffer->data.get()] = op;
           return;
@@ -195,8 +196,9 @@ private:
       if (it != scalar_writes_.end() && !it->second)
         RejectFloatJoin();
       if (pto::IsFloatFamily(op->buffer->dtype) &&
+          !pto::IsSupportedFloat8(op->buffer->dtype) &&
           parent_->storage_.IsOrdinary(op->buffer) &&
-          !parent_->storage_.IsPrivate(op->buffer->data)) {
+          !parent_->storage_.IsPromoted(op->buffer->data)) {
         for (auto &loop : loops_) {
           auto entry = loop.entry.find(data);
           if (it == scalar_writes_.end() ||
@@ -205,10 +207,6 @@ private:
         }
       }
       if (!in_parallel_ && parent_->storage_.IsOrdinary(op->buffer)) {
-        if (parent_->storage_.IsPrivate(op->buffer->data))
-          parent_->Fail("expression",
-                        "lane-private value outside T.Parallel: " +
-                            op->buffer->name);
         parent_->storage_.CheckSlot(op->buffer, op->indices,
                                     &parent_->analyzer_, binds_);
       }
@@ -220,12 +218,6 @@ private:
     void VisitExpr_(const CallNode *op) final {
       if (const auto *op_node = op->op.as<OpNode>()) {
         std::string name = op_node->name;
-        if (name.rfind("tl.vmi.", 0) == 0) {
-          parent_->Fail(
-              "mixing",
-              "hand-written tl.vmi.* calls cannot be mixed with T.Parallel "
-              "inside a converting SIMD_VF block");
-        }
         if (name == "tl.tileop.reduce") {
           parent_->Fail("expression", "cross-lane reduce is not supported");
         }
@@ -402,6 +394,8 @@ private:
             << "`; expected UB or an ordinary Parallel local";
         parent_->Fail("memory access", oss.str());
       }
+      if (buffer->dtype.is_bool() && parent_->storage_.IsOrdinary(buffer))
+        return; // Mutable masks are rejected when checking promoted slots.
       if (!pto_analysis::IsSupportedElementDType(buffer->dtype)) {
         std::ostringstream oss;
         oss << "buffer `" << buffer->name << "` element dtype " << buffer->dtype
@@ -620,7 +614,7 @@ private:
                     "supported");
     }
     void VisitStmt_(const AllocBufferNode *op) final {
-      if (parent_->storage_.IsPrivate(op->buffer->data))
+      if (parent_->storage_.IsPromoted(op->buffer->data))
         return;
       parent_->Fail("loop structure",
                     "buffer allocation inside T.Parallel is not yet "
@@ -663,7 +657,7 @@ private:
     void VisitStmt_(const BufferStoreNode *op) final {
       CheckAddress(op->buffer, op->indices, "store address");
       auto info = CheckComputeValue(op->value, "store value");
-      pto::CheckBroadcastValue(op->value, info, "Parallel store");
+      pto::CheckBroadcastValue(info, "Parallel store");
       VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate);
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
@@ -743,10 +737,11 @@ private:
                                      const std::string &what) {
       PostOrderVisit(value, [&](const ObjectRef &node) {
         if (const auto *load = node.as<BufferLoadNode>()) {
-          // Outside Parallel only FP8 loads become unconditional VMI loads.
-          // Other scalar loads keep their predicates for codegen.
+          // Local reads and one-lane FP8 loads drop proven-true predicates.
+          // Other scalar UB loads keep their predicates for codegen.
           if (mapping_.logical_extent == 0 &&
-              pto::IsSupportedFloat8(load->dtype))
+              (pto::IsSupportedFloat8(load->dtype) ||
+               parent_->storage_.IsOrdinary(load->buffer)))
             VerifyAccessPredicate(load->buffer, load->predicate);
           CheckAddress(load->buffer, load->indices,
                        mapping_.logical_extent == 0
@@ -770,27 +765,8 @@ private:
   private:
     void VerifyAccessPredicate(const Buffer &buffer,
                                const Optional<PrimExpr> &predicate) {
-      if (predicate.defined()) {
-        // Check references before simplification can erase them. Use only
-        // the expression itself, without Bind substitution or loop ranges.
-        PostOrderVisit(predicate.value(), [&](const ObjectRef &node) {
-          const auto *v = node.as<VarNode>();
-          if (v == nullptr || v == loop_var_.get() ||
-              v == mapping_.serial_var() || values_.Lookup(GetRef<Var>(v))) {
-            return;
-          }
-          parent_->Fail("expression",
-                        "variable `" + v->name_hint +
-                            "` is used but never defined in this kernel");
-        });
-        arith::Analyzer probe;
-        if (!is_one(probe.Simplify(predicate.value()))) {
-          parent_->Fail("memory access",
-                        "buffer `" + buffer->name +
-                            "` has a non-trivial access predicate; predicated "
-                            "load/store is not yet supported");
-        }
-      }
+      parent_->CheckPredicate(buffer, predicate, values_, loop_var_.get(),
+                              mapping_.serial_var());
     }
 
     void VerifyAccess(const Buffer &buffer, const Array<PrimExpr> &indices,
@@ -798,7 +774,7 @@ private:
       VerifyAccessPredicate(buffer, predicate);
       if (parent_->storage_.IsOrdinary(buffer)) {
         parent_->storage_.CheckSlot(buffer, indices, &analyzer_, bind_env_);
-        if (is_write && !parent_->storage_.IsPrivate(buffer->data))
+        if (is_write && !parent_->storage_.IsPromoted(buffer->data))
           parent_->Fail("memory access",
                         "external ordinary storage write: " + buffer->name);
         return;
@@ -899,20 +875,43 @@ private:
     current_lanes_ = lanes;
     SetRegionContext(); // refresh the region context with the lane count
 
-    for (const Buffer &buffer : storage_.PrivateAllocations(op)) {
+    // Reject both kinds of hand-written instructions before analyzing
+    // expressions that may reference their result registers.
+    PostOrderVisit(region, [&](const ObjectRef &node) {
+      const auto *call = node.as<CallNode>();
+      const auto *op = call ? call->op.as<OpNode>() : nullptr;
+      if (!op)
+        return;
+      if (pto::IsExplicitSIMDCall(GetRef<Call>(call)))
+        Fail("mixing", "hand-written tl.simd.* calls cannot be mixed with "
+                       "T.Parallel inside a converting SIMD_VF block");
+      if (std::string(op->name).rfind("tl.vmi.", 0) == 0)
+        Fail("mixing", "hand-written tl.vmi.* calls cannot be mixed with "
+                       "T.Parallel inside a converting SIMD_VF block");
+    });
+    try {
+      storage_.Infer(op, values_, lanes);
+    } catch (const pto::PtoAnalysisError &error) {
+      Fail("expression", error.what());
+    }
+    for (const Buffer &buffer : storage_.Allocations(op)) {
+      if (!storage_.IsPromoted(buffer->data))
+        continue;
       storage_.CheckSlot(buffer, {Integer(0)}, &analyzer_);
+      if (buffer->dtype.is_bool())
+        Fail("dtype",
+             "mutable local cannot store Mask1 or MaskVL: " + buffer->name);
       if (buffer.scope() == "local.var")
         pto::CheckBroadcastDType(buffer->dtype,
                                  "default zero initialization of " +
                                      std::string(buffer->name));
-      Buffer promoted = buffer;
-      promoted.CopyOnWrite()->dtype = buffer->dtype.with_lanes(lanes);
-      if (buffer.scope() == "local.var")
-        vmi::ValidateDataSlot(promoted.get(),
-                              "PTO Parallel private allocation");
-      else
-        vmi::ValidateDataArray(promoted.get(),
-                               "PTO Parallel private allocation");
+      auto width = storage_.Kind(buffer->data) == pto::ValueKind::kOneLaneVmi
+                       ? 1
+                       : lanes;
+      Buffer promoted =
+          decl_buffer(buffer->shape, buffer->dtype.with_lanes(width),
+                      buffer->name, "local.var");
+      vmi::ValidateDataSlot(promoted.get(), "PTO Parallel private allocation");
     }
 
     // Region-level checks across the whole converting region.
@@ -1050,6 +1049,32 @@ private:
     unit_visitor(body_to_verify);
   }
 
+  void CheckPredicate(const Buffer &buffer, const Optional<PrimExpr> &predicate,
+                      const pto::ValueScope &values,
+                      const VarNode *axis = nullptr,
+                      const VarNode *serial = nullptr) {
+    if (predicate.defined()) {
+      // Check references before simplification can erase them. Use only
+      // the expression itself, without Bind substitution or loop ranges.
+      PostOrderVisit(predicate.value(), [&](const ObjectRef &node) {
+        const auto *v = node.as<VarNode>();
+        if (v == nullptr || v == axis || v == serial ||
+            values.Lookup(GetRef<Var>(v))) {
+          return;
+        }
+        Fail("expression", "variable `" + v->name_hint +
+                               "` is used but never defined in this kernel");
+      });
+      arith::Analyzer probe;
+      if (!is_one(probe.Simplify(predicate.value()))) {
+        Fail("memory access",
+             "buffer `" + buffer->name +
+                 "` has a non-trivial access predicate; predicated "
+                 "load/store is not yet supported");
+      }
+    }
+  }
+
   // A one-element register has a scalar TIR dtype, but cannot feed a scalar
   // instruction. Check the complete expression, including aliases and casts.
   void RequireScalar(const PrimExpr &expr, const std::string &what,
@@ -1059,9 +1084,15 @@ private:
       // in a condition, loop bound or another view can hide further casts
       // in its own address metadata.
       if (const auto *load = node.as<BufferLoadNode>()) {
-        if (storage_.IsPrivate(load->buffer->data))
-          Fail("expression",
-               what + " requires a scalar, got a lane-private value");
+        if (storage_.IsOrdinary(load->buffer))
+          CheckPredicate(load->buffer, load->predicate, values);
+        if (storage_.IsPromoted(load->buffer->data))
+          Fail("expression", what + " requires a scalar, got " +
+                                 (storage_.Kind(load->buffer->data) ==
+                                          pto::ValueKind::kOneLaneVmi
+                                      ? "OneLaneVmi: "
+                                      : "a lane-private value (VectorVmi): ") +
+                                 load->buffer->name);
         if (pto::IsSupportedFloat8(load->dtype))
           Fail("expression",
                what + " requires a scalar, got a one-lane FP8 register");
@@ -1074,6 +1105,15 @@ private:
         auto info = values.Lookup(GetRef<Var>(v));
         if (!info || info->IsScalar())
           return;
+        if (info->kind == pto::ValueKind::kVectorVmi) {
+          // Coordinate aliases inside a unit are expanded by the address
+          // analyzer. Outer vector bindings are never scalar offsets.
+          if (values_.Lookup(GetRef<Var>(v)))
+            Fail("expression",
+                 what + " requires a scalar, got VectorVmi: " + v->name_hint);
+          if (!shell)
+            return;
+        }
       } else if (const auto *cast = node.as<CastNode>()) {
         if (const auto *load = cast->value.as<BufferLoadNode>();
             load && load->predicate.defined())
@@ -1173,12 +1213,6 @@ private:
                       int64_t lanes, size_t *next_unit) {
     if (const auto *for_node = stmt.as<ForNode>()) {
       if (for_node->kind == ForKind::kParallel) {
-        if (pto::UsesExplicitSIMD(for_node->body)) {
-          if (masked_)
-            Fail("loop structure",
-                 "explicit SIMD cannot execute under a dynamic Mask1");
-          return;
-        }
         ICHECK(*next_unit < units.size() && units[*next_unit].get() == for_node)
             << "[VerifyParallelToPTO] internal error: region walk and "
                "unit scan disagree on unit order";
@@ -1227,23 +1261,24 @@ private:
       return;
     }
     if (const auto *store = stmt.as<BufferStoreNode>()) {
+      if (storage_.IsOrdinary(store->buffer))
+        CheckPredicate(store->buffer, store->predicate, values_);
       CheckRegionAddress(store->buffer, store->indices);
       auto use = CheckRegionValue(store->value);
       if (storage_.IsOrdinary(store->buffer)) {
-        if (storage_.IsPrivate(store->buffer->data)) {
-          pto::CheckBroadcastValue(store->value, use,
-                                   "Parallel local initialization");
+        if (storage_.IsPromoted(store->buffer->data)) {
+          pto::CheckBroadcastValue(use, "Parallel local initialization");
         } else {
-          if (masked_)
-            Fail("memory access", "scalar local write under a dynamic Mask1: " +
-                                      store->buffer->name);
-          if (use.IsPoint() && !pto::CanCopyFP8ToScalar(store))
-            Fail("expression", "cannot store OneLaneVmi in a scalar local: " +
-                                   store->buffer->name +
-                                   ". Use T.bind or write to UB");
+          ICHECK(!masked_ && use.IsScalar())
+              << "PTO Parallel storage inference missed a promoted write: "
+              << store->buffer->name;
         }
         return;
       }
+      if (use.kind == pto::ValueKind::kVectorVmi)
+        Fail("memory access",
+             "single-element UB write cannot consume VectorVmi: " +
+                 store->buffer->name);
       if (masked_ || use.IsPoint()) {
         if (store->buffer->dtype.is_bool())
           RejectBoolAccess(store->buffer, true);
@@ -1265,6 +1300,9 @@ private:
     if (const auto *ite = stmt.as<IfThenElseNode>()) {
       const bool parent = masked_;
       auto condition = CheckRegionValue(ite->condition);
+      if (condition.kind == pto::ValueKind::kVectorVmi)
+        Fail("expression",
+             "region-level if requires Scalar Bool or Mask1, got MaskVL");
       masked_ = parent || condition.IsPoint();
       auto saved = values_;
       WalkRegion(ite->then_case, units, lanes, next_unit);
@@ -1278,10 +1316,14 @@ private:
       if (masked_)
         Fail("loop structure",
              "while cannot execute under an outer dynamic Mask1");
-      if (!CheckRegionValue(while_node->condition).IsScalar())
-        Fail("expression", "region-level While condition requires a scalar "
-                           "(Scalar Bool), got Mask1. Store numeric data to UB "
-                           "and reload it as a scalar of the same type");
+      auto condition = CheckRegionValue(while_node->condition);
+      if (!condition.IsScalar())
+        Fail("expression",
+             "region-level While condition requires a scalar "
+             "(Scalar Bool), got " +
+                 std::string(condition.IsPoint() ? "Mask1" : "MaskVL") +
+                 ". Store numeric data to UB and reload it as a scalar of the "
+                 "same type");
       WalkRegion(while_node->body, units, lanes, next_unit);
       return;
     }

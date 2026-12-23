@@ -2137,7 +2137,6 @@ void CodeGenTileLangPTO::ResetRngState_() {
 void CodeGenTileLangPTO::ResetFunctionState_() {
   integer_address_vars_.clear();
   local_var_buffers_.clear();
-  scalar_local_slots_.clear();
   current_unroll_factor_loop_var_ = Optional<Var>();
   current_unroll_factor_ = 0;
   mixed_captured_local_vars_.clear();
@@ -2736,27 +2735,11 @@ std::string CodeGenTileLangPTO::PrintCondition(const PrimExpr &condition) {
   return "tl.as_logical_bool(" + value + ")";
 }
 
-std::string CodeGenTileLangPTO::ScalarLocalRef(const BufferNode *buffer,
-                                               const PrimExpr &index) {
-  std::string name = GetVarID(buffer->data.get());
-  if (scalar_local_slots_.count(buffer->data.get())) {
-    int64_t slot = 0;
-    ICHECK(TryGetConstInt(index, &slot) && slot == 0)
-        << "PTO scalar local slot expects index 0, got " << index;
-    return name;
-  }
-  return name + "[" + RemoveOutermostParentheses(PrintExpr_(index)) + "]";
-}
-
 std::string CodeGenTileLangPTO::ScalarLoad(const BufferNode *buffer,
                                            const PrimExpr &index) {
   std::string scope = ScopeOfBuffer(buffer);
   if (scope == "local.var") {
     return GetVarID(buffer->data.get());
-  }
-
-  if (!inside_simtvf_body_ && (scope == "local.fragment" || scope == "local")) {
-    return ScalarLocalRef(buffer, index);
   }
 
   std::string index_str = RemoveOutermostParentheses(PrintExpr_(index));
@@ -2783,6 +2766,10 @@ std::string CodeGenTileLangPTO::ScalarLoad(const BufferNode *buffer,
              FP8TypeName(buffer->dtype) + ")";
     }
     return "pto.load(" + base + ", " + index_str + ")";
+  }
+
+  if (scope == "local.fragment" || scope == "local") {
+    return GetVarID(buffer->data.get()) + "[" + index_str + "]";
   }
 
   LOG(FATAL) << "Unsupported PTO scalar load scope: " << scope;
@@ -2815,6 +2802,7 @@ void CodeGenTileLangPTO::EmitScalarStore(const BufferNode *buffer,
                                          const std::string &value,
                                          const PrimExpr &index) {
   std::string scope = ScopeOfBuffer(buffer);
+  std::string index_str = RemoveOutermostParentheses(PrintExpr_(index));
 
   if (scope == "local.var") {
     stream << GetVarID(buffer->data.get()) << " = " << value << "\n";
@@ -2824,7 +2812,6 @@ void CodeGenTileLangPTO::EmitScalarStore(const BufferNode *buffer,
 
   if (scope == "local.fragment" || scope == "local") {
     if (inside_simtvf_body_) {
-      std::string index_str = RemoveOutermostParentheses(PrintExpr_(index));
       // The index addresses scalar storage, including lanes of vector locals.
       DataType dtype = buffer->dtype.element_of();
       ICHECK(IsSupportedSIMTLocalScalarAccessType(dtype))
@@ -2843,13 +2830,13 @@ void CodeGenTileLangPTO::EmitScalarStore(const BufferNode *buffer,
              << GetVarID(buffer->data.get()) << ", " << index_str << ")\n";
       return;
     }
-    stream << ScalarLocalRef(buffer, index) << " = " << value << "\n";
+    stream << GetVarID(buffer->data.get()) << "[" << index_str
+           << "] = " << value << "\n";
     return;
   }
 
   if (scope == "shared" || scope == "shared.dyn" || scope == "global" ||
       scope.empty()) {
-    std::string index_str = RemoveOutermostParentheses(PrintExpr_(index));
     std::string base =
         ScalarPointerBase_(buffer->data.get(), buffer->dtype, scope);
     if (inside_simtvf_body_ && tl::IsAscendVectorizableFP8(buffer->dtype)) {
@@ -2992,23 +2979,12 @@ void CodeGenTileLangPTO::EmitBufferAllocation(const Buffer &buffer) {
       // Keep vector-register slots as independent Python names.  PTOAS's AST
       // liveness analysis tracks Name stores as scf.for iter_args, but cannot
       // treat list subscript assignments as loop-carried SSA values.
-      const std::string initial =
-          IsVmiLocalRegisterBuffer(buffer.get())
-              ? "pto.vmi.vreg(" + std::to_string(buffer->dtype.lanes()) + ", " +
-                    DataTypeName(elem) + ")"
-              : "None";
       for (int64_t i = 0; i < opt_size.value(); ++i) {
-        stream << vid << "_tl_slot_" << i << " = " << initial << "\n";
+        stream << vid << "_tl_slot_" << i << " = None\n";
         if (i + 1 < opt_size.value()) {
           PrintIndent();
         }
       }
-    } else if (scope == "local" && opt_size.value() == 1) {
-      // PTODSL can carry an overwritten name out of a runtime loop, but
-      // not a list subscript. None preserves alloc_local's lack of an initial
-      // value until the first typed store.
-      scalar_local_slots_.insert(buffer->data.get());
-      stream << vid << " = None\n";
     } else {
       stream << vid << " = [None] * " << opt_size.value() << "\n";
     }
@@ -5743,6 +5719,11 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallNode *op,
           os << "pto.cast(" << PrintExpr_(arg) << ", "
              << PtoSignlessIntegerTypeName(arg.dtype()) << ")";
         }
+      } else if (should_wrap_typed_literal &&
+                 tl::IsAscendVectorizableFP8(arg.dtype())) {
+        os << "pto.const(";
+        print_scalar_literal_value(arg);
+        os << ", dtype=" << ScalarType(arg.dtype()) << ")";
       } else if (should_wrap_typed_literal) {
         // PTODSL needs typed literal scalars for these VMI sources; preserve
         // the literal dtype instead of assuming every source is f32.
@@ -7257,14 +7238,14 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
 
 void CodeGenTileLangPTO::VisitExpr_(const FloatImmNode *op,
                                     std::ostream &os) { // NOLINT(*)
-  if (!op->dtype.is_bfloat16()) {
+  if (!op->dtype.is_bfloat16() && !tl::IsAscendVectorizableFP8(op->dtype)) {
     CodeGenTileLangPY::VisitExpr_(op, os);
     return;
   }
 
-  // Python has no bfloat16 scalar constructor.  Keep the literal as a Python
-  // float here; PTODSL operations such as pto.store and pto.const coerce it
-  // to the destination/authored bf16 type at the use site.
+  // Python has no bfloat16 or FP8 scalar constructor.  Keep the literal as a
+  // Python float here; PTODSL operations such as pto.store and pto.const coerce
+  // it to the destination/authored bf16 type at the use site.
   std::ostringstream literal;
   literal << "float.fromhex('" << FlexibleHexFormat(op->value) << "')";
   MarkConst(literal.str());

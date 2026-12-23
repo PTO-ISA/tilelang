@@ -116,14 +116,20 @@ remaining 48 once. The next loop reads `a[64:80]` followed by `a[16:64]`.
 With `T.Parallel(128)`, every lane is updated twice and the next loop
 reads `a[64:128]`.
 
-- A promoted `T.alloc_var` starts at zero once per VF. An explicit `init`
-  runs wherever the declaration executes. Use `init=0` inside the loop to
-  reset active lanes on each chunk.
+- A promoted `T.alloc_var` starts at zero each time its storage is allocated.
+  The frontend normally allocates it once at VF entry, even for a declaration
+  inside a loop. An independent TIR allocation inside a serial loop starts
+  fresh on each trip. An explicit `init` runs at the declaration. Use
+  `init=0` inside a parallel loop to reset active lanes on each chunk.
 - A single-slot `T.alloc_local((1,), dtype)` has no default value. Assign
   `tmp[0]` on every lane that will read it. Only index zero is supported.
-- Declare writable state inside the VF. A local allocated outside the VF
-  is read-only throughout the VF, including through views, between loops
-  and in a VF with no parallel loops.
+- In a VF with automatic parallel loops, declare writable state inside the
+  VF. Ordinary locals allocated outside it are read-only throughout the VF,
+  including through views and between loops. A VF without automatic loops
+  retains its existing scalar and explicit register behavior.
+- Keep hand-written SIMD or VMI operations in a separate VF from automatic
+  loops. This includes instructions outside loops and automatic loops of
+  length one. Use UB to pass data between VFs.
 - Declare a shared name before the loops that use it. A name declared
   inside a loop goes out of scope when the loop ends. A buffer saved in
   an enclosing Python list can still be used in the same VF. It cannot
@@ -134,9 +140,10 @@ reads `a[64:128]`.
 - Use `old = tmp[0]` or `old = x` to save the value before an update. This
   binding keeps its value even with `tl.force_let_inline=True`. A later
   direct read sees the updated value.
-- A VF-owned local that no parallel loop writes stays scalar. Serial code
-  can update it between loops. An integer slot can also provide the row
-  of a contiguous UB load. In the example below, all lanes read the same
+- An ordinary local written only with scalar values under scalar control
+  stays scalar. An integer slot can provide the row of a contiguous UB load,
+  directly or via a binding inside or outside the loop. A binding keeps the
+  row at the time of the read. In the example below, all lanes use the same
   row number, which changes once between the two loops.
 
   ```python
@@ -149,20 +156,37 @@ reads `a[64:128]`.
           y[128 + j] = x[row, j]
   ```
 
+- A one-lane result or an assignment guarded by a one-lane mask (Mask1)
+  promotes the destination to at least a one-lane register. Operations such
+  as `a[0] * alpha` with runtime floating-point operands use this path.
+  A parallel loop broadcasts the result on use. A mutable Boolean slot
+  holds only a scalar Boolean. Use an immutable binding for a mask.
 - Writing a VF-owned local in any automatic loop, even `T.Parallel(1)`,
-  makes it lane-private throughout that VF. It cannot serve as a scalar
-  address or loop bound.
-- Between loops, supported floating-point arithmetic, comparisons,
-  `T.Select` and numeric casts use one-lane VMI instructions. A saved
-  one-lane result can initialize a private slot via a grouped broadcast.
-  It cannot be assigned to a scalar slot or used as a scalar address.
-  For an integer address, store the result to UB and reload the same type.
+  makes it lane-private throughout that VF. A single iteration updates
+  only lane 0. Copying a lane-private value to another local also makes
+  that local lane-private. Classification accounts for loop-carried values.
+- Between loops, read or bind the saved vector, apply arithmetic or supported
+  casts, and assign the result to another local. For example, the inner
+  product below uses one lane. The outer product uses all 64 lanes, including
+  lanes untouched by the last partial chunk.
+
+  ```python
+  with T.SimdVF(lanes=64):
+      x = T.alloc_var("float32")
+      for i in T.Parallel(100):
+          x = a[i]
+      x = x * (alpha * beta)
+      for j in T.Parallel(64):
+          b[j] = x
+  ```
+
+- A Mask1 condition can guard local assignments and entire parallel loops.
+  It combines with each loop's active mask. Test a per-lane condition inside
+  a parallel loop. Scalar addresses, loop bounds and `while` conditions
+  require scalars. A full vector cannot feed a single-element UB store.
   Classification calls such as `T.isnan` and `T.isfinite` are unsupported.
-- A floating-point comparison produces a one-lane mask. It can guard a
-  private update or a parallel loop. Inactive lanes retain their values.
-  A scalar slot cannot be updated under this mask. With an integer guard,
-  reading a scalar floating-point slot after conditional writes can require
-  a scalar float select, including on the next serial iteration. Assign
+- Reading a scalar floating-point slot after conditional updates under an
+  integer guard can require an unsupported scalar float select. Assign
   unconditionally before reading or use a lane-private destination.
 - Use a scalar Boolean condition with `T.if_then_else` for lazy evaluation.
   In `x = T.alloc_var("float32", init=T.if_then_else(flag[0] > 0, a[0], 1.0))`,
@@ -178,15 +202,16 @@ reads `a[64:128]`.
   and the original bits through consecutive FP16 and BF16 views.
   To check signed zeros or NaN payloads, compare the output as integers
   of the same width.
-- For FP8, `T.Select` between two vectors preserves the selected bytes.
-  Folded FP8 literals use an FP32 broadcast followed by a vector cast.
-  Runtime FP8 scalar broadcasts and implicit zero initialization of a
-  lane-private FP8 `T.alloc_var` remain unsupported.
-- A serial loop that runs zero times preserves the incoming value. If it
-  runs, the next read sees the last effective write. Reading a value that
-  the loop overwrites unconditionally, including the 128-iteration case
-  above, requires PTODSL support for [PTOAS #1862](https://github.com/hw-native-sys/PTOAS/issues/1862)
-  as implemented in [PTOAS !648](https://gitcode.com/cann/pto-as/merge_requests/648).
+- FP8 literals, including implicit zero, use typed `pto.const` broadcasts.
+  A one-lane register expands with `group=1`. Partial writes and vector
+  selection use FP8 `vsel`. PTOAS 0.85 can reject this operation and the
+  broadcast of an FP8 scalar selected by a runtime branch.
+- A serial loop that runs zero times preserves the incoming value. Reading
+  the last unconditional overwrite after a dynamic loop requires PTODSL
+  support for [PTOAS #1862](https://github.com/hw-native-sys/PTOAS/issues/1862).
+  [PTOAS !648](https://gitcode.com/cann/pto-as/merge_requests/648) handles
+  ordinary names. Fixed subscripts such as a scalar `row[0] = j` inside
+  a runtime loop still have PTODSL restrictions.
 
 ### Pipelined (software pipelining)
 

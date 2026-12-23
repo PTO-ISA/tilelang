@@ -31,6 +31,7 @@
 #include "../target_utils.h"
 #include "ascend/layout/pto_index_analysis.h"
 #include "ascend/layout/pto_parallel_layout.h"
+#include "ascend/pto_parallel_storage.h"
 
 namespace tvm {
 namespace tl {
@@ -303,7 +304,6 @@ PtoBitOp GetPtoBitOp(const tirx::Call &call);
 // Lane use describes sharing across iterations. A shared value can still
 // live in a VMI register and cannot then feed a scalar instruction.
 enum class LaneUse { kUniform, kVarying };
-enum class ValueKind { kScalar, kOneLaneVmi, kVectorVmi };
 
 struct ValueInfo {
   DataType dtype;
@@ -323,8 +323,7 @@ struct ValueInfo {
 // Validate the scalar input of a vector promotion. Register inputs use
 // their own representation, including group=1 for a one-lane value.
 void CheckBroadcastDType(DataType dtype, const std::string &context);
-void CheckBroadcastValue(const PrimExpr &value, ValueInfo info,
-                         const char *context);
+void CheckBroadcastValue(ValueInfo info, const char *context);
 
 // Source Var identity is the key, including for aliases with the same name.
 // Copies share the persistent map until a definition enters scope.
@@ -382,6 +381,7 @@ struct ValueError : PtoAnalysisError {
 
 // Analyze source TIR, never a converted Var or an instruction name hint.
 // The metadata path permits extra scalar operators and skips the VMI matrix.
+ValueKind InferValueKind(const PrimExpr &expr, const ValueContext &ctx);
 ValuePlan AnalyzeValue(const PrimExpr &expr, const ValueContext &ctx);
 bool IsScalarMetadata(const PrimExpr &expr, const ValueContext &ctx,
                       std::string *reason);
@@ -392,10 +392,6 @@ bool IsPointFloat(DataType type);
 bool IsPointCast(const CastNode *cast);
 bool RequiresPointValue(const PrimExpr &expr);
 bool UsePointLoad(const Buffer &buffer, int64_t extent);
-
-// An unmasked scalar slot can copy the original UB element directly.
-// A computed or bound one-lane register cannot follow this path.
-bool CanCopyFP8ToScalar(const BufferStoreNode *store);
 
 /*! Decide the conversion plan for a value Cast. This is the single admission
  * point for every Cast on the vectorize path; the shared analysis passes

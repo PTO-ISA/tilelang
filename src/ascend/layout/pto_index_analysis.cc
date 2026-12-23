@@ -78,7 +78,8 @@ std::pair<int64_t, int64_t> CheckedPtoPadding(int64_t extent, int64_t lanes) {
 }
 
 Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
-                                       const Map<Var, PrimExpr> &bind_env) {
+                                       const Map<Var, PrimExpr> &bind_env,
+                                       const ParallelStorageQuery *storage) {
   if (bind_env.empty()) {
     return index;
   }
@@ -121,7 +122,12 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
     PostOrderVisit(expr, [&](const ObjectRef &node) {
       if (found == nullptr) {
         if (auto *var_node = node.as<VarNode>()) {
-          if (bind_env.count(GetRef<Var>(var_node))) {
+          if (auto def = bind_env.Get(GetRef<Var>(var_node))) {
+            // Preserve a captured scalar row as an SSA symbol. Expanding it
+            // to a load would observe subsequent writes to the slot.
+            if (storage && def.value().as<BufferLoadNode>() &&
+                IsSupportedAddressExpr(def.value(), storage))
+              return;
             found = var_node;
           }
         }
@@ -236,11 +242,13 @@ bool IsSupportedAddressExpr(const PrimExpr &expr,
     void VisitExpr_(const BufferLoadNode *load) final {
       // Only an ordinary scalar slot is invariant across this Parallel.
       // Keep the read at its use so a serial update changes the next base.
-      supported &= storage && storage->IsOrdinary(load->buffer) &&
-                   !storage->IsPrivate(load->buffer->data) &&
-                   (load->dtype.is_int() || load->dtype.is_uint()) &&
-                   !load->predicate.defined() && load->indices.size() == 1 &&
-                   is_zero(load->indices[0]);
+      supported &=
+          storage && storage->IsOrdinary(load->buffer) &&
+          !storage->IsPromoted(load->buffer->data) &&
+          (load->dtype.is_int() || load->dtype.is_uint()) &&
+          (!load->predicate.defined() ||
+           is_one(arith::Analyzer().Simplify(load->predicate.value()))) &&
+          load->indices.size() == 1 && is_zero(load->indices[0]);
     }
     void VisitExprDefault_(const ffi::Object *) final { /* fine */ }
   };

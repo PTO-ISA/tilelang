@@ -165,7 +165,7 @@ int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
       for (const auto &idx : access.indices) {
         Optional<PrimExpr> opt;
         try {
-          opt = ResolveIndexAliases(idx, access.bind_env);
+          opt = ResolveIndexAliases(idx, access.bind_env, &storage);
         } catch (const PtoAnalysisError &err) {
           *why = err.what();
           return false;

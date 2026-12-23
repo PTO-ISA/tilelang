@@ -97,8 +97,8 @@ def test_private_2d_layout(column):
 @pytest.mark.parametrize("mode", [0, 1, 2])
 def test_external_array_keeps_scalar_type(dtype, mode):
     source = _lower(external_kernel(dtype, mode)).kernel_source
-    assert "bias = None" in source
-    assert "bias = pto." in source
+    assert "bias = [None] * 1" in source
+    assert "bias[0] = pto." in source
     assert {"float32": "pto.f32", "float16": "pto.f16", "bfloat16": "pto.bf16"}[dtype] in source
     assert "pto.vmi.vbrc" in source
 
@@ -140,9 +140,10 @@ def rejected_kernel(kind, dtype="float32", shape=(1,)):
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
-def test_fp8_var_rejected_before_implicit_zero(dtype):
-    with pytest.raises(Exception, match="broadcast dtype.*default zero initialization"):
-        _lower(rejected_kernel("var", dtype))
+def test_fp8_var_typed_zero(dtype):
+    source = _lower(rejected_kernel("var", dtype)).kernel_source
+    assert "pto.vmi.vbrc(pto.const(" in source
+    assert "pto.vmi.vcvt" not in source
 
 
 @pytest.mark.parametrize(
@@ -162,7 +163,7 @@ def test_ordinary_storage_rejects_invalid_access(kind, shape, reason):
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
 def test_fp8_array_copy_and_broadcast_admission(dtype):
     assert "pto.vmi.vload" in _lower(rejected_kernel("local", dtype)).kernel_source
-    _assert_verify_rejects(rejected_kernel("broadcast", dtype), "unsupported scalar-to-vector broadcast dtype")
+    assert "group=1" in _lower(rejected_kernel("broadcast", dtype)).kernel_source
 
 
 def test_singleton_private_store_uses_one_lane_mask():
@@ -184,9 +185,9 @@ def test_direct_scalar_local_codegen_preserves_type():
         f = tx.PrimFunc([value], body).with_attr("global_symbol", "main").with_attr("target", target)
         with target:
             source = build(tvm.IRModule({"main": f}), target).inspect_source()
-        assert "bias = None" in source
-        assert "bias = pto.const(" in source
-        assert "bias = pto.cast(value," in source
+        assert "bias = [None] * 1" in source
+        assert "bias[0] = pto.const(" in source
+        assert "bias[0] = pto.cast(value," in source
 
 
 def cross_kernel(kind, n, branch=False):
@@ -244,16 +245,16 @@ def init_kernel(explicit):
     return main
 
 
-@pytest.mark.parametrize("kind,marker", [("var", "data"), ("array", "data_array")])
+@pytest.mark.parametrize("kind", ["var", "array"])
 @pytest.mark.parametrize("branch", [False, True])
-def test_cross_unit_storage(kind, marker, branch):
+def test_cross_unit_storage(kind, branch):
     stages, _ = lower_capture(cross_kernel(kind, 100, branch))
     mod = stages["vectorize"]
     tx = tvm.tirx
     allocs = [a for a in nodes(mod, tx.AllocBuffer) if "tl.vmi.alloc_kind" in a.annotations]
-    assert len(allocs) == 1 and allocs[0].annotations["tl.vmi.alloc_kind"] == marker
+    assert len(allocs) == 1 and allocs[0].annotations["tl.vmi.alloc_kind"] == "data"
     slot = allocs[0].buffer
-    assert slot.dtype == "float32x64"
+    assert slot.dtype == "float32x64" and slot.scope() == "local.var"
     loops = [loop for loop in nodes(mod, tx.For) if loop.kind == tx.ForKind.SERIAL]
     assert len(loops) == 2
     writes = [s for s in nodes(loops[0], tx.BufferStore) if s.buffer.same_as(slot)]
@@ -318,7 +319,7 @@ def lifecycle_kernel(case):
     return main
 
 
-def fp8_tail_kernel(dtype, use_select=False):
+def fp8_tail_kernel(dtype, use_select=False, separate=False):
     @T.prim_func
     def main(A: T.Tensor((128,), dtype), Out: T.Tensor((64,), dtype)):
         with T.Kernel(1):
@@ -327,7 +328,12 @@ def fp8_tail_kernel(dtype, use_select=False):
             T.copy(A, a)
             with T.SimdVF(lanes=64):
                 slot = T.alloc_local((1,), dtype)
-                if use_select:
+                if separate:
+                    for i in T.Parallel(64):
+                        slot[0] = a[i]
+                    for j in T.Parallel(3):
+                        slot[0] = a[j + 64]
+                elif use_select:
                     for i in T.Parallel(64):
                         slot[0] = a[i]
                         slot[0] = T.Select(i < 36, a[i + 64], slot[0])
@@ -342,17 +348,15 @@ def fp8_tail_kernel(dtype, use_select=False):
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
-@pytest.mark.parametrize("use_select", [False, True])
-def test_fp8_tail_selects_bytes(dtype, use_select):
-    stages, _ = lower_capture(fp8_tail_kernel(dtype, use_select))
+@pytest.mark.parametrize("use_select,separate", [(False, False), (True, False), (False, True)])
+def test_fp8_tail_preserves_type(dtype, use_select, separate):
+    stages, _ = lower_capture(fp8_tail_kernel(dtype, use_select, separate))
     tx = tvm.tirx
     defs = {b.var: b.value for b in nodes(stages["vectorize"], tx.Bind)}
     store = [s for s in nodes(stages["vectorize"], tx.BufferStore) if s.buffer.dtype == dtype + "x64"][-1]
-    cast = defs[store.value]
-    assert cast.op.name == "tl.vmi.vinterpret_cast"
-    merge = defs[cast.args[0]]
-    assert merge.op.name == "tl.vmi.vsel" and merge.dtype == "uint8x64"
-    assert defs[merge.args[2]].args[0].buffer.same_as(store.buffer)
+    merge = defs[store.value]
+    assert merge.op.name == "tl.vmi.vsel" and merge.dtype == dtype + "x64"
+    assert merge.args[2].buffer.same_as(store.buffer)
 
 
 @pytest.mark.parametrize("kind", ["var", "array"])
@@ -493,10 +497,7 @@ def test_captured_slot_in_scalar_vf(mode):
                 b[0] = tmp[0]
             T.copy(b, Out)
 
-    if mode == "read":
-        _lower(main)
-    else:
-        _assert_verify_rejects(main, "external ordinary storage write")
+    _lower(main)
 
 
 def scalar_overwrite_kernel(dtype):
@@ -583,7 +584,7 @@ def test_slot_reference_scope():
 
 @pytest.mark.parametrize("mode", ["condition", "bound"])
 def test_private_slot_cannot_guard_a_parallel(mode):
-    _assert_verify_rejects(slot_reference_kernel(mode), "lane-private value outside T.Parallel")
+    _assert_verify_rejects(slot_reference_kernel(mode), "got MaskVL")
 
 
 def test_external_default_var_is_initialized(capfd):
@@ -748,7 +749,7 @@ def test_inter_unit_float_initializers(case):
     if case == "load":
         _lower(kernel)
     elif case == "array":
-        _assert_verify_rejects(kernel, "cannot store OneLaneVmi in a scalar local: tmp")
+        assert "group=1" in _lower(kernel).kernel_source
     elif case == "tanh":
         _assert_verify_rejects(kernel, "unsupported Call `tirx.tanh`")
     else:
@@ -793,7 +794,7 @@ def test_inter_unit_cast(kind, other, from_fp32):
     src, dst = ("float32", other) if from_fp32 else (other, "float32")
     kernel = inter_unit_init_kernel(kind, src, dst)
     if kind == "read_only":
-        _assert_verify_rejects(kernel, "cannot store OneLaneVmi in a scalar local: tmp")
+        assert "group=1" in _lower(kernel).kernel_source
     else:
         assert_point_initializer(kernel)
 
@@ -1029,7 +1030,7 @@ def test_scalar_float_join(case):
     elif case == "statement":
         _assert_verify_rejects(kernel, "conditional floating-point assignment")
     else:
-        _assert_verify_rejects(kernel, "cannot store OneLaneVmi in a scalar local: x")
+        assert "group=1" in _lower(kernel).kernel_source
 
 
 @pytest.mark.parametrize("predicate", ["isnan", "isfinite"])
@@ -1143,7 +1144,7 @@ def test_direct_inter_unit_float_condition(kind):
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
 @pytest.mark.parametrize("consumer", ["store", "bind", "select"])
-def test_fp8_scalar_broadcast_rejected_at_consumer(dtype, consumer):
+def test_fp8_scalar_broadcast_at_consumer(dtype, consumer):
     @T.prim_func
     def main(A: T.Tensor((64,), dtype), Out: T.Tensor((64,), dtype)):
         with T.Kernel(1):
@@ -1162,15 +1163,14 @@ def test_fp8_scalar_broadcast_rejected_at_consumer(dtype, consumer):
                         b[i] = T.Select(i < 32, a[i], x)
             T.copy(b, Out)
 
-    _assert_verify_rejects(main, "unsupported scalar-to-vector broadcast dtype")
+    assert "pto.vmi.vbrc" in _lower(main).kernel_source
 
 
 @pytest.mark.parametrize(
     "case,diagnostic",
     [
         ("other_vf", "outside its SIMD_VF"),
-        ("bind", "lane-private value outside T.Parallel"),
-        ("condition", "lane-private value outside T.Parallel"),
+        ("condition", "got MaskVL"),
         ("pointer", "private address escape"),
         ("view", "incompatible ordinary access view"),
     ],
@@ -1189,9 +1189,7 @@ def test_private_use_boundaries(case, diagnostic):
         read = tx.BufferLoad(slot, [0])
         if case == "other_vf":
             return tx.SeqStmt([vf, tx.SBlock([], [], [], "SIMD_VF", tx.Evaluate(read))])
-        if case == "bind":
-            use = tx.Bind(tx.Var("alias", "float32"), read)
-        elif case == "condition":
+        if case == "condition":
             use = tx.IfThenElse(read > 0, tx.Evaluate(1), None)
         elif case == "pointer":
             use = tx.Evaluate(tx.address_of(read))
@@ -1235,7 +1233,7 @@ def test_loop_carried_scalar_float_join(reset, dynamic):
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
-def test_fp8_bound_register_cannot_initialize_scalar(dtype):
+def test_fp8_bound_register_initializes_one_lane_slot(dtype):
     @T.prim_func
     def main(A: T.Tensor((64,), dtype), Out: T.Tensor((64,), dtype)):
         with T.Kernel(1):
@@ -1250,4 +1248,4 @@ def test_fp8_bound_register_cannot_initialize_scalar(dtype):
                     b[i] = a[i]
             T.copy(b, Out)
 
-    _assert_verify_rejects(main, "cannot store OneLaneVmi in a scalar local: ext")
+    assert "pto.vmi.vreg(1," in _lower(main).kernel_source

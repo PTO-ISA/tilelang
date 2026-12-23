@@ -765,8 +765,8 @@ def _vmi_array_alias_and_reinterpret():
 @pytest.mark.pto
 def test_vmi_register_array_alias_and_reinterpret_stay_vmi_data():
     source = _compile(_vmi_array_alias_and_reinterpret()).get_kernel_source()
-    assert "regs_tl_slot_0 = pto.vmi.vreg(64, pto.f32)" in source
-    assert "regs_tl_slot_1 = pto.vmi.vreg(64, pto.f32)" in source
+    assert "regs_tl_slot_0 = None" in source
+    assert "regs_tl_slot_1 = None" in source
     assert re.search(r"regs_tl_slot_0 = pto\.vmi\.vload\(", source), source
     assert re.search(r"regs_tl_slot_1 = (regs_tl_slot_0|alias)\b", source), source
     reinterpret_line = _one(source, "pto.vmi.vinterpret_cast(")
@@ -841,7 +841,7 @@ def _vmi_array_multidim_update(dtype):
 def test_vmi_register_array_multidim_unroll_and_runtime_update_compile(dtype, pto_type):
     source = _compile(_vmi_array_multidim_update(dtype)).get_kernel_source()
     for index in range(4):
-        assert f"regs_tl_slot_{index} = pto.vmi.vreg(64, {pto_type})" in source
+        assert f"regs_tl_slot_{index} = None" in source
     # The array is initialized as independent register names, never as one
     # multi-lane vreg allocation.
     assert "pto.vmi.vreg(4" not in source
@@ -1595,3 +1595,21 @@ def test_deep_scalar_expression_chain_is_classified_linearly():
     source = _raw_source(tirx.Evaluate(tirx.call_intrin("int32", _Op("tl.vmi.vci"), expr)), (x,))
     # The scalar bridge proves one classification of the 200-deep chain.
     assert "pto.vmi.vinterpret_cast(pto.vmi.vci(pto.cast(" in source
+
+
+@pytest.mark.parametrize("dtype,pto_type", [("float8_e4m3fn", "f8e4m3"), ("float8_e5m2", "f8e5m2")])
+def test_handwritten_vbrc_fp8_literal(dtype, pto_type):
+    fp8 = getattr(T, dtype)
+
+    @T.prim_func
+    def main(B: T.Tensor((64,), dtype)):
+        with T.Kernel(1):
+            b = T.alloc_shared((64,), dtype)
+            with T.SimdVF(lanes=64):
+                mask = T.vmi.create_mask(64, size=64)
+                value = T.vmi.vbrc(fp8(1.5), size=64)
+                T.vmi.vstore(value, b[0], mask)
+            T.copy(b, B)
+
+    line = _one(_kernel_source(main), "pto.vmi.vbrc(")
+    assert "pto.vmi.vbrc(pto.const(float.fromhex('0x1.8p+0')" in line and f"dtype=pto.{pto_type}" in line

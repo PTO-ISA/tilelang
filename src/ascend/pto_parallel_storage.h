@@ -12,17 +12,25 @@
 
 namespace tvm::tl::pto {
 
-// Compute from the current TIR in each pass. A slot written in any automatic
-// Parallel has a lane value even in units which only read it.
+class ValueScope;
+enum class ValueKind { kScalar, kOneLaneVmi, kVectorVmi };
+
+// Layout needs only ownership. Verify and Vectorize independently refine
+// the same allocation facts using the lexical scope at each VF entry.
 class ParallelStorageQuery {
 public:
   void Build(const tirx::Stmt &body);
-  bool IsPrivate(const tirx::Var &data) const {
-    return written_.count(data.get());
+  void Infer(const tirx::SBlockNode *vf, const ValueScope &entry,
+             int64_t lanes);
+  ValueKind Kind(const tirx::Var &data) const {
+    auto it = locals_.find(data.get());
+    return it == locals_.end() ? ValueKind::kScalar : it->second.kind;
+  }
+  bool IsPromoted(const tirx::Var &data) const {
+    return Kind(data) != ValueKind::kScalar;
   }
   bool IsOrdinary(const tirx::Buffer &buffer) const;
-  const ffi::Array<tirx::Buffer> &
-  PrivateAllocations(const tirx::SBlockNode *vf) const;
+  const ffi::Array<tirx::Buffer> &Allocations(const tirx::SBlockNode *vf) const;
   void CheckSlot(const tirx::Buffer &buffer,
                  const ffi::Array<PrimExpr> &indices, arith::Analyzer *analyzer,
                  const ffi::Map<tirx::Var, PrimExpr> &binds = {}) const;
@@ -32,11 +40,12 @@ private:
   struct Local {
     tirx::Buffer buffer;
     const tirx::SBlockNode *vf;
+    ValueKind kind = ValueKind::kScalar;
   };
   std::unordered_map<const tirx::VarNode *, Local> locals_;
-  std::unordered_set<const tirx::VarNode *> written_;
+  std::unordered_set<const tirx::SBlockNode *> automatic_;
   std::unordered_map<const tirx::SBlockNode *, ffi::Array<tirx::Buffer>>
-      private_;
+      allocations_;
 };
 } // namespace tvm::tl::pto
 #endif

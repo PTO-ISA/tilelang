@@ -311,11 +311,15 @@ private:
   // defensively rejected here too.
   Stmt VisitStmt(const Stmt &stmt) final {
     auto saved = values_;
+    auto saved_slots = promoted_;
+    auto saved_binds = region_binds_;
     bool flat = values_.Enter(stmt);
     const size_t allocation_mark = active_allocations_.size();
     Stmt result = StmtExprMutator::VisitStmt(stmt);
     if (!flat) {
       active_allocations_.resize(allocation_mark);
+      promoted_ = std::move(saved_slots);
+      region_binds_ = std::move(saved_binds);
       values_ = std::move(saved);
     }
     return result;
@@ -326,8 +330,16 @@ private:
       active_allocations_.push_back(buffer);
     }
     if (op->name_hint != "SIMD_VF" || in_region_) {
-      return RemovePromotedAllocations(
-          Downcast<SBlock>(StmtExprMutator::VisitStmt_(op)));
+      Array<Stmt> prologue;
+      if (in_region_)
+        for (const Buffer &old : op->alloc_buffers)
+          AllocatePrivateSlot(old, &prologue);
+      auto block = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
+      if (prologue.empty())
+        return block;
+      auto body = SeqStmt::Flatten(prologue, block->body);
+      block.CopyOnWrite()->body = std::move(body);
+      return RemovePromotedAllocations(block);
     }
     // Shared region scan: the same implementation Verify uses, so
     // skip/reject/convert decisions cannot drift apart.
@@ -355,7 +367,8 @@ private:
 
     // Mask1 can guard a private assignment between two tail-only units.
     // Expand it over the full slot, independently of either unit's tail.
-    const auto &slots = storage_.PrivateAllocations(op);
+    storage_.Infer(op, values_, lanes_);
+    const auto &slots = storage_.Allocations(op);
     Array<Stmt> prologue;
     if (any_divisible || !slots.empty()) {
       shared_mask_ = Var("mask", DataType::Bool(static_cast<int>(lanes_)));
@@ -364,22 +377,22 @@ private:
           Bind(shared_mask_, Call(shared_mask_.dtype(), VmiOp("create_mask"),
                                   {size}, {{"size", size}})));
     }
-    for (const Buffer &old : slots) {
-      Buffer slot = decl_buffer(old->shape, old->dtype.with_lanes(lanes_),
-                                old->name + "_v", old.scope());
-      promoted_.Set(old->data, slot);
-      bool scalar = old.scope() == "local.var";
-      prologue.push_back(
-          AllocBuffer(slot, {{attr::kVmiAllocKind,
-                              String(scalar ? attr::kVmiAllocKindData
-                                            : attr::kVmiAllocKindDataArray)}}));
-      if (scalar) {
-        PrimExpr zero =
-            BroadcastToLanes("zero", make_zero(old->dtype), &prologue);
-        prologue.push_back(BufferStore(slot, zero, {Integer(0)}));
-      }
-    }
+    for (const Buffer &old : op->alloc_buffers)
+      AllocatePrivateSlot(old, &prologue);
     Stmt new_body = VisitStmt(region);
+    // Scalar addresses and loop bounds bypass EmitLoad. Remove only verified
+    // local predicates there, leaving UB and non-converting VFs untouched.
+    new_body = IRTransform(
+        new_body, nullptr,
+        ffi::Function::FromTyped([&](const ObjectRef &node) -> ObjectRef {
+          const auto *load = node.as<BufferLoadNode>();
+          if (!load->predicate.defined() || !storage_.IsOrdinary(load->buffer))
+            return node;
+          ICHECK(is_one(arith::Analyzer().Simplify(load->predicate.value())));
+          return BufferLoad(load->buffer, load->indices, std::nullopt,
+                            load->span);
+        }),
+        Array<String>{"tirx.BufferLoad"});
     if (point_mask_.has_value())
       prologue.push_back(
           Bind(*point_mask_, Call(DataType::Bool(), VmiOp("create_mask"),
@@ -403,10 +416,29 @@ private:
     return RemovePromotedAllocations(block);
   }
 
+  // Preserve the lifetime of the original allocation. In particular a
+  // standalone AllocBuffer inside a serial loop executes on every trip.
+  void AllocatePrivateSlot(const Buffer &old, Array<Stmt> *out) {
+    if (!storage_.IsPromoted(old->data))
+      return;
+    int width = storage_.Kind(old->data) == ValueKind::kOneLaneVmi ? 1 : lanes_;
+    Buffer slot = decl_buffer(old->shape, old->dtype.with_lanes(width),
+                              old->name + "_v", "local.var");
+    promoted_.Set(old->data, slot);
+    out->push_back(AllocBuffer(
+        slot, {{attr::kVmiAllocKind, String(attr::kVmiAllocKindData)}}));
+    if (old.scope() == "local.var") {
+      auto zero = make_zero(old->dtype);
+      PrimExpr initial =
+          width == 1 ? ToPoint(zero, out) : BroadcastToLanes("zero", zero, out);
+      out->push_back(BufferStore(slot, initial, {Integer(0)}));
+    }
+  }
+
   SBlock RemovePromotedAllocations(SBlock block) const {
     Array<Buffer> kept;
     for (const Buffer &b : block->alloc_buffers) {
-      if (!storage_.IsPrivate(b->data))
+      if (!storage_.IsPromoted(b->data))
         kept.push_back(b);
     }
     if (kept.size() != block->alloc_buffers.size()) {
@@ -414,6 +446,10 @@ private:
     }
     return block;
   }
+
+  // Inter-unit vector expressions compute all lanes. Only the subsequent
+  // store merges with a possible outer Mask1.
+  Var ComputeMask() const { return in_unit_ ? active_mask_ : shared_mask_; }
 
   Var PointMask() {
     if (!point_mask_.has_value())
@@ -470,6 +506,11 @@ private:
     auto plan = Plan(op->value);
     PrimExpr value = EmitValue(plan, &pre);
     values_.Define(op->var, plan.result.kind);
+    if (plan.result.kind == ValueKind::kVectorVmi) {
+      Var wide(op->var->name_hint, value.dtype());
+      region_binds_.Set(op->var, wide);
+      return SeqStmt::Flatten(pre, Bind(wide, value));
+    }
     if (plan.result.IsScalar()) {
       if (auto bits = BroadcastBits(value)) {
         // Keep the operand at its original binding before any UB updates.
@@ -502,7 +543,10 @@ private:
     // Two slots initialized from the same one-lane Bind can share the
     // unmasked broadcast. Repeating it can exhaust VPTO's layout search
     // for multi-register values. Never reuse a load or a masked write.
-    if (broadcasts && plan.result.IsPoint() && plan.expr.as<VarNode>()) {
+    const bool point = slot->dtype.lanes() == 1;
+    if (point) {
+      value = Promote(value, plan.result, ValueKind::kOneLaneVmi, &pre);
+    } else if (broadcasts && plan.result.IsPoint() && plan.expr.as<VarNode>()) {
       Var source = Downcast<Var>(plan.expr);
       if (auto previous = broadcasts->Get(source)) {
         value = previous.value();
@@ -521,7 +565,8 @@ private:
       if (unit_mapping_.tail_lanes || !active_mask_.same_as(mask_var_))
         mask = active_mask_;
     } else if (region_mask_) {
-      mask = ExpandPredicate(*region_mask_, &pre);
+      mask = point ? PrimExpr(*region_mask_)
+                   : ExpandPredicate(*region_mask_, &pre);
     }
     if (mask.defined())
       value =
@@ -552,7 +597,8 @@ private:
 
   Stmt VisitRegionStore(const BufferStoreNode *op,
                         Map<Var, PrimExpr> *broadcasts) {
-    if (!in_region_ || op->predicate.defined())
+    if (!in_region_ ||
+        (op->predicate.defined() && !storage_.IsOrdinary(op->buffer)))
       return StmtExprMutator::VisitStmt_(op);
     Array<Stmt> pre;
     auto plan = Plan(op->value);
@@ -560,8 +606,6 @@ private:
       return StorePrivateSlot(slot.value(), plan, broadcasts);
     if (storage_.IsOrdinary(op->buffer)) {
       ICHECK(!region_mask_);
-      if (pto::CanCopyFP8ToScalar(op))
-        return GetRef<Stmt>(op);
       ICHECK(plan.result.IsScalar());
       PrimExpr value = EmitValue(plan, &pre);
       if (BroadcastBits(value).defined())
@@ -653,8 +697,11 @@ private:
   }
 
   Stmt VisitStmt_(const AllocBufferNode *op) final {
-    if (storage_.IsPrivate(op->buffer->data))
-      return Evaluate(0);
+    if (storage_.IsPromoted(op->buffer->data)) {
+      Array<Stmt> allocation;
+      AllocatePrivateSlot(op->buffer, &allocation);
+      return SeqStmt::Flatten(allocation);
+    }
     active_allocations_.push_back(op->buffer);
     return GetRef<Stmt>(op);
   }
@@ -956,7 +1003,12 @@ private:
     private:
       Var lane_;
     };
-    return ZeroLane(lane_var_)(expr);
+    auto index = ZeroLane(lane_var_)(expr);
+    return tirx::Substitute(index, [&](const Var &var) -> Optional<PrimExpr> {
+      if (auto remapped = value_map_.Get(var))
+        return remapped.value();
+      return std::nullopt;
+    });
   }
 
   // ------------------------------------------------------------------
@@ -1135,7 +1187,8 @@ private:
 
   void ConvertBody(const Stmt &body, Array<Stmt> *out) {
     if (const auto *alloc = body.as<AllocBufferNode>()) {
-      ICHECK(storage_.IsPrivate(alloc->buffer->data));
+      ICHECK(storage_.IsPromoted(alloc->buffer->data));
+      AllocatePrivateSlot(alloc->buffer, out);
       return;
     }
     if (const auto *seq = body.as<SeqStmtNode>()) {
@@ -1305,6 +1358,7 @@ private:
   void ConvertScoped(const Stmt &stmt, const Var &mask, Array<Stmt> *out) {
     Map<Var, PrimExpr> saved_env = bind_env_;
     Map<Var, Var> saved_map = value_map_;
+    auto saved_slots = promoted_;
     auto saved_values = values_;
     Var saved_mask = active_mask_;
     // A shared divmod result must dominate both uses under the same mask.
@@ -1315,6 +1369,7 @@ private:
     active_mask_ = saved_mask;
     bind_env_ = std::move(saved_env);
     value_map_ = std::move(saved_map);
+    promoted_ = std::move(saved_slots);
     values_ = std::move(saved_values);
   }
 
@@ -1450,6 +1505,12 @@ private:
   PrimExpr EmitLoad(const BufferLoadNode *load, const ValuePlan &plan,
                     Array<Stmt> *pre) {
     if (storage_.IsOrdinary(load->buffer)) {
+      ICHECK(!load->predicate.defined() ||
+             is_one(arith::Analyzer().Simplify(load->predicate.value())));
+      ICHECK(!storage_.IsPromoted(load->buffer->data) ||
+             promoted_.count(load->buffer->data))
+          << "private local outside its allocation scope: "
+          << load->buffer->name;
       Buffer slot = promoted_.Get(load->buffer->data).value_or(load->buffer);
       return BufferLoad(slot, {Integer(0)});
     }
@@ -1492,12 +1553,14 @@ private:
     if (const auto *load = expr.as<BufferLoadNode>())
       return EmitLoad(load, plan, pre);
     if (const auto *var = expr.as<VarNode>()) {
+      if (in_unit_) {
+        if (auto inner = value_map_.Get(GetRef<Var>(var)))
+          return inner.value();
+      }
+      if (auto outer = region_binds_.Get(GetRef<Var>(var)))
+        return outer.value();
       if (!in_unit_)
         return expr;
-      auto it = value_map_.find(GetRef<Var>(var));
-      if (it != value_map_.end()) {
-        return (*it).second;
-      }
       if (var == loop_var_.get()) {
         // lane_indexed used as a value: explicit vci vector.
         PrimExpr base = analyzer_.Simplify(
@@ -1550,7 +1613,7 @@ private:
       a = Promote(a, lhs, info.kind, pre);
       Array<PrimExpr> args{a};
       if (!info.dtype.is_bool())
-        args.push_back(info.IsPoint() ? PointMask() : active_mask_);
+        args.push_back(info.IsPoint() ? PointMask() : ComputeMask());
       return EmitBind(plan.op, Call(a.dtype(), VmiOp(plan.op), args), pre);
     }
     PrimExpr b = emit(1);
@@ -1574,7 +1637,7 @@ private:
         return EmitBind("floordiv",
                         Call(a.dtype(), VmiOp("vshrs"),
                              {a, IntImm(DataType::Int(16), shift),
-                              info.IsPoint() ? PointMask() : active_mask_}),
+                              info.IsPoint() ? PointMask() : ComputeMask()}),
                         pre);
       b = make_const(rhs.dtype, (int64_t{1} << shift) - 1);
       return EmitBinary(plan, a, b, "vand", pre);
@@ -1584,7 +1647,7 @@ private:
       // Strict Min/Max selects the original right operand on ties and NaNs.
       return EmitSelect(plan, result, a, b, pre);
     }
-    if (floor && info.lane_use() == pto::LaneUse::kVarying)
+    if (in_unit_ && floor && info.lane_use() == pto::LaneUse::kVarying)
       TrackFloorResult(plan.args[0].expr, plan.args[1].expr, result);
     return result;
   }
@@ -1607,7 +1670,7 @@ private:
           return EmitBind(op,
                           Call(current.dtype(), VmiOp(op),
                                {current, IntImm(step.from, value),
-                                width == 1 ? PointMask() : active_mask_}),
+                                width == 1 ? PointMask() : ComputeMask()}),
                           pre);
         };
         current = bound("vmaxs", -128);
@@ -1740,17 +1803,8 @@ private:
 
   PrimExpr EmitSelectValues(const PrimExpr &cond, PrimExpr tval, PrimExpr fval,
                             Array<Stmt> *pre) {
-    // A5 selects bytes directly. Use the same bit-preserving path for
-    // FP8 expression arms and for masked writes to a local register.
-    const DataType elem = tval.dtype().element_of();
-    const bool fp8 = pto::IsSupportedFloat8(elem);
-    if (fp8) {
-      tval = ReinterpretVector(tval, DataType::UInt(8), pre);
-      fval = ReinterpretVector(fval, DataType::UInt(8), pre);
-    }
-    auto selected = EmitBind(
-        "vsel", Call(tval.dtype(), VmiOp("vsel"), {cond, tval, fval}), pre);
-    return fp8 ? ReinterpretVector(selected, elem, pre) : selected;
+    return EmitBind("vsel",
+                    Call(tval.dtype(), VmiOp("vsel"), {cond, tval, fval}), pre);
   }
 
   static bool IsReusableOperand(const PrimExpr &e) {
@@ -1802,7 +1856,7 @@ private:
       b = cast(DataType::Int(16), b);
     Array<PrimExpr> args{a, b};
     if (plan.cmp || !info.dtype.is_bool())
-      args.push_back(info.IsPoint() ? PointMask() : active_mask_);
+      args.push_back(info.IsPoint() ? PointMask() : ComputeMask());
     if (plan.cmp) {
       args.push_back(StringImm(plan.cmp));
       return EmitBind(info.IsPoint() ? "point_cmp" : op,
@@ -1894,16 +1948,6 @@ private:
         PrimExpr raw = BroadcastToLanes(tag, bits.value(), pre);
         return ReinterpretVector(raw, scalar.dtype(), pre);
       }
-      if (pto::IsSupportedFloat8(scalar.dtype())) {
-        const auto *literal = scalar.as<FloatImmNode>();
-        ICHECK(literal) << "Verify must reject runtime FP8 broadcasts";
-        FloatImm fp32(DataType::Float(32), literal->value);
-        Cast cast(scalar.dtype(), fp32);
-        auto conversion = pto::CheckValueCast(
-            cast.get(), {pto::CastValueKind::kVectorVmi, lanes_});
-        return EmitCast(cast.get(), conversion.value(),
-                        BroadcastToLanes(tag, fp32, pre), lanes_, pre);
-      }
     }
     Map<String, ObjectRef> attrs{{"size", Integer(lanes_)}};
     if (source == ValueKind::kOneLaneVmi)
@@ -1923,6 +1967,7 @@ private:
 
   pto::ParallelStorageQuery storage_;
   Map<Var, Buffer> promoted_;
+  Map<Var, Var> region_binds_;
   Map<Var, PrimExpr> saved_bits_;
   std::set<const VarNode *> bit_slots_;
   arith::Analyzer analyzer_;

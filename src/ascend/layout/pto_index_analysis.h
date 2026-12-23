@@ -44,8 +44,9 @@ PrimExpr SubstituteVar(const PrimExpr &expr, const VarNode *from, PrimExpr to);
  * visited set (cycle-safe) and a depth guard that *rejects* instead of
  * silently stopping. Returns nullopt when a chain exceeds the
  * resolution limit; the caller must reject the access. */
-Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
-                                       const Map<Var, PrimExpr> &bind_env);
+Optional<PrimExpr>
+ResolveIndexAliases(const PrimExpr &index, const Map<Var, PrimExpr> &bind_env,
+                    const ParallelStorageQuery *storage = nullptr);
 
 // Only the view fields used to compute this address. For example, [0, j]
 // does not use stride[0] or the trailing shape of a compact 2D view.
