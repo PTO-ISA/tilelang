@@ -799,9 +799,13 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
   // cross a same-point store and wrongly cancel (the loaded value and the
   // current buffer state differ). A point store can already have a
   // verified scalar SSA index, which its caller keeps out of this map.
+  ScalarSlotPredicate is_scalar_slot = [&](const Buffer &slot) {
+    return storage && storage->IsOrdinary(slot) &&
+           !storage->IsPromoted(slot->data);
+  };
   Array<PrimExpr> resolved;
   for (const auto &idx : indices) {
-    auto opt = ResolveIndexAliases(idx, bind_env, storage);
+    auto opt = ResolveIndexAliases(idx, bind_env, is_scalar_slot);
     if (!opt.has_value()) {
       std::ostringstream oss;
       oss << "buffer `" << buffer->name
@@ -816,7 +820,7 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
   // nodes; opaque calls in addresses have no lowering rule and would be
   // silently collapsed to one evaluation per chunk.
   for (const auto &idx : resolved) {
-    if (!IsSupportedAddressExpr(idx, storage)) {
+    if (!IsSupportedAddressExpr(idx, is_scalar_slot)) {
       std::ostringstream oss;
       oss << "buffer `" << buffer->name
           << "`: address expression contains a loaded value or an "

@@ -225,31 +225,3 @@ def test_pto_binary_cache_corrupted_entry_raises(monkeypatch, tmp_path):
     assert len(compile_calls) == 1
     assert cache_file.read_bytes() == corrupted
     assert metadata_path.read_bytes() == original_metadata
-
-
-@pytest.mark.parametrize(
-    "arch,flags,cross_copy,protect",
-    [
-        ("a5", ["--pto-backend=vpto"], True, True),
-        ("a5", ["--pto-backend", "vpto"], True, True),
-        ("a5", ["--pto-backend=vpto"], False, False),
-        ("a5", ["--pto-backend=vpto", "--mllvm=-cce-aicore-loop-unrotate=true"], True, False),
-        ("a5", ["--pto-backend=cpp"], True, False),
-        ("a3", ["--pto-backend=vpto"], True, False),
-    ],
-)
-def test_vf_loop_unrotate_option(arch, flags, cross_copy, protect, monkeypatch):
-    from tilelang.contrib import pto_toolchain
-
-    commands = []
-
-    def record(command, **kwargs):
-        commands.append(command)
-        return pto_toolchain.subprocess.CompletedProcess(command, 0)
-
-    monkeypatch.setattr(pto_toolchain.subprocess, "run", record)
-    original = flags.copy()
-    pto_toolchain.run_ptoas("in.pto", "out.o", arch, flags, cross_iteration_copy=cross_copy)
-    assert flags == original
-    extra = ["--mllvm=-cce-aicore-loop-unrotate=false"] if protect else []
-    assert commands == [["ptoas", f"--pto-arch={arch}", *flags, *extra, "in.pto", "-o", "out.o"]]

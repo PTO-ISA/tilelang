@@ -13,6 +13,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -54,8 +55,6 @@ public:
 // valid candidate is a layout error naming the failing access.
 class PtoAccessCollector : public tirx::StmtExprVisitor {
 public:
-  explicit PtoAccessCollector(const ParallelStorageQuery &storage)
-      : storage_(storage) {}
   struct Access {
     Buffer buffer;
     Array<PrimExpr> indices;
@@ -65,15 +64,26 @@ public:
     Map<Var, PrimExpr> bind_env;
   };
   std::vector<Access> accesses;
+  std::unordered_set<const VarNode *> local_writes;
+
+  // Axis selection sees only the loop. Local slots have no UB stride.
+  // Verify checks their owning allocation, access view and final VF width.
+  static bool IsLocalSlot(const Buffer &buffer) {
+    return (buffer.scope() == "local.var" || buffer.scope() == "local") &&
+           buffer->dtype.is_scalar() && buffer->shape.size() == 1 &&
+           is_one(buffer->shape[0]);
+  }
 
   void VisitStmt_(const BufferStoreNode *op) final {
-    if (!storage_.IsOrdinary(op->buffer))
+    if (IsLocalSlot(op->buffer))
+      local_writes.insert(op->buffer->data.get());
+    else
       accesses.push_back(
           {op->buffer, op->indices, /*is_write=*/true, bind_env_});
     tirx::StmtExprVisitor::VisitStmt_(op);
   }
   void VisitExpr_(const BufferLoadNode *op) final {
-    if (!storage_.IsOrdinary(op->buffer))
+    if (!IsLocalSlot(op->buffer))
       accesses.push_back(
           {op->buffer, op->indices, /*is_write=*/false, bind_env_});
     tirx::StmtExprVisitor::VisitExpr_(op);
@@ -97,7 +107,6 @@ public:
   }
 
 private:
-  const ParallelStorageQuery &storage_;
   Map<Var, PrimExpr> bind_env_;
 };
 
@@ -128,10 +137,14 @@ std::pair<int64_t, int64_t> CheckedPaddingForInference(int64_t extent,
 }
 
 int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
-                         int64_t M, int64_t N, int64_t lanes, std::string *why,
-                         const ParallelStorageQuery &storage) {
-  PtoAccessCollector collector(storage);
+                         int64_t M, int64_t N, int64_t lanes,
+                         std::string *why) {
+  PtoAccessCollector collector;
   collector(root->body);
+  ScalarSlotPredicate is_scalar_slot = [&](const Buffer &buffer) {
+    return PtoAccessCollector::IsLocalSlot(buffer) &&
+           !collector.local_writes.count(buffer->data.get());
+  };
 
   auto candidate_ok = [&](bool select_inner) -> bool {
     const int64_t sel_extent = select_inner ? N : M;
@@ -165,7 +178,7 @@ int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
       for (const auto &idx : access.indices) {
         Optional<PrimExpr> opt;
         try {
-          opt = ResolveIndexAliases(idx, access.bind_env, &storage);
+          opt = ResolveIndexAliases(idx, access.bind_env, is_scalar_slot);
         } catch (const PtoAnalysisError &err) {
           *why = err.what();
           return false;
@@ -182,7 +195,7 @@ int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
         resolved.push_back(opt.value());
       }
       for (const auto &idx : resolved) {
-        if (!IsSupportedAddressExpr(idx, &storage)) {
+        if (!IsSupportedAddressExpr(idx, is_scalar_slot)) {
           std::ostringstream oss;
           oss << "buffer `" << access.buffer->name
               << "`: address expression contains a loaded value or an "
@@ -291,8 +304,7 @@ int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
 // contract (access patterns, dtype, expression whitelist) belongs to
 // VerifyParallelToPTO; the checks below are only the minimal conditions
 // needed to construct a valid layout, reported as layout-inference errors.
-Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds,
-                                const ParallelStorageQuery &storage) {
+Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds) {
   PtoParallelLoopCollector loop_collector;
   loop_collector(root);
   const Array<IterVar> &loop_vars = loop_collector.loop_vars;
@@ -359,8 +371,8 @@ Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds,
     const Var &i_var = loop_vars[0]->var;
     const Var &j_var = loop_vars[1]->var;
     std::string candidate_why;
-    int required = PtoRequiredVectorDim(root, i_var, j_var, M, N, lanes,
-                                        &candidate_why, storage);
+    int required =
+        PtoRequiredVectorDim(root, i_var, j_var, M, N, lanes, &candidate_why);
     if (required < 0) {
       // Both candidates failed (an access that is neither continuous nor a
       // lane-uniform load under the padded domain). Report the concrete

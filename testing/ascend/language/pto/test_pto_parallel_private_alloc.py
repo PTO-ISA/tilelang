@@ -372,12 +372,11 @@ def test_full_chunk_overwrite_needs_no_merge(kind):
 
 
 @pytest.mark.parametrize("kind", ["var", "array"])
-@pytest.mark.parametrize("force_inline", [False, True])
-def test_only_explicitly_saved_local_is_bound(kind, force_inline):
+def test_only_explicitly_saved_local_is_bound(kind):
     # Both kernels save old, overwrite the slot, then use old and the current
     # slot in different operands. Only the source-level save needs a Bind.
     kernel = lifecycle_kernel("snapshot") if kind == "var" else private_kernel()
-    stages, _ = lower_capture(kernel, pass_configs={"tl.force_let_inline": force_inline})
+    stages, _ = lower_capture(kernel)
     tx = tvm.tirx
     (loop,) = nodes(stages["vectorize"], tx.For)
     seq = list(loop.body.seq)
@@ -398,15 +397,18 @@ def test_only_explicitly_saved_local_is_bound(kind, force_inline):
 
 
 @pytest.mark.parametrize("case", ["snapshot", "first_write", "serial", "reset"])
-def test_local_lifetime(case, capfd):
+def test_local_lifetime(case):
     stages, _ = lower_capture(lifecycle_kernel(case))
-    assert "Buffer read before initialization" not in capfd.readouterr().err
     tx = tvm.tirx
     mod = stages["vectorize"]
     slots = [a.buffer for a in nodes(mod, tx.AllocBuffer) if "tl.vmi.alloc_kind" in a.annotations]
     assert len(slots) == 1
     writes = [s for s in nodes(mod, tx.BufferStore) if s.buffer.same_as(slots[0])]
     assert len(writes) == {"snapshot": 5, "first_write": 2, "serial": 2, "reset": 3}[case]
+    if case != "first_write":
+        # Check the actual initialization, not the earlier frontend warning.
+        initial = next(b.value for b in nodes(mod, tx.Bind) if b.var.same_as(writes[0].value))
+        assert initial.op.name == "tl.vmi.vbrc" and float(initial.args[0].value) == 0
 
 
 def test_uninitialized_local_array_still_warns(capfd):
@@ -591,7 +593,7 @@ def test_private_slot_cannot_guard_a_parallel(mode):
     _assert_verify_rejects(slot_reference_kernel(mode), "got MaskVL")
 
 
-def test_external_default_var_is_initialized(capfd):
+def test_external_default_var_is_initialized():
     @T.prim_func
     def main(Out: T.Tensor((64,), "int32")):
         with T.Kernel(1):
@@ -603,7 +605,6 @@ def test_external_default_var_is_initialized(capfd):
             T.copy(b, Out)
 
     source = _lower(main).kernel_source
-    assert "Buffer read before initialization" not in capfd.readouterr().err
     assert "x = pto.const(0, dtype=pto.si32)" in source
 
 
@@ -1253,3 +1254,31 @@ def test_fp8_bound_register_initializes_one_lane_slot(dtype):
             T.copy(b, Out)
 
     assert "pto.vmi.vreg(1," in _lower(main).kernel_source
+
+
+@pytest.mark.parametrize("case", ["var", "array", "saved_bits", "serial", "reset", "first_write"])
+def test_force_inline_rejects_mutable_vf_locals(case):
+    # LetInline precedes the PTO passes and can erase a saved read. Guard
+    # against silently using a later write for both local and UB snapshots.
+    if case == "array":
+        kernel = private_kernel(n=64)
+    elif case == "saved_bits":
+        kernel = private_bits_kernel("array", "float32", "saved")
+    else:
+        kernel = lifecycle_kernel("snapshot" if case == "var" else case)
+    _assert_verify_rejects(kernel, "tl.force_let_inline cannot preserve saved reads", pass_configs={"tl.force_let_inline": True})
+
+
+def test_force_inline_allows_read_only_capture():
+    @T.prim_func
+    def main(B: T.Tensor((64,), "int32"), n: T.int32):
+        with T.Kernel(1):
+            b = T.alloc_shared((64,), "int32")
+            x = T.alloc_var("int32", init=n)
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(64):
+                    b[i] = x + i
+            T.copy(b, B)
+
+    stages, _ = lower_capture(main, pass_configs={"tl.force_let_inline": True})
+    assert "vectorize" in stages

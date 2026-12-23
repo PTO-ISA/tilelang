@@ -65,12 +65,12 @@ class PTOLibraryGenerator(LibraryGenerator):
 
         from tilelang.contrib.pto_toolchain import compile_ptodsl_to_pto, resolve_pto_options, run_ptoas
 
-        cross_copy = compile_ptodsl_to_pto(self.pto_kernel_source, self.pto_kernel_names, ptodsl_path, pto_path, self.verbose)
+        compile_ptodsl_to_pto(self.pto_kernel_source, self.pto_kernel_names, ptodsl_path, pto_path, self.verbose)
         with open(launch_cpp, "w", encoding="utf-8") as file:
             file.write(self.lib_code)
 
         pto_arch, pto_flags = resolve_pto_options()
-        run_ptoas(pto_path, fatobj_path, pto_arch, pto_flags, self.verbose, cross_iteration_copy=cross_copy)
+        run_ptoas(pto_path, fatobj_path, pto_arch, pto_flags, self.verbose)
 
         from tilelang.contrib.bisheng import find_bisheng_path
 

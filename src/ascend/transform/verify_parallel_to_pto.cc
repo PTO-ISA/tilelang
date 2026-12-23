@@ -38,6 +38,7 @@
 
 #include "../../transform/common/attr.h"
 #include "buffer_version.h"
+#include "op/builtin.h"
 #include "parallel_to_pto_utils.h"
 #include "vmi_alloc.h"
 
@@ -52,8 +53,10 @@ namespace {
 
 class VerifyParallelToPTOImpl : public StmtExprVisitor {
 public:
-  VerifyParallelToPTOImpl(const PrimFunc &f, bool relaxed_minmax)
-      : values_(f), relaxed_minmax_(relaxed_minmax) {}
+  VerifyParallelToPTOImpl(const PrimFunc &f, bool relaxed_minmax,
+                          bool force_let_inline)
+      : values_(f), relaxed_minmax_(relaxed_minmax),
+        force_let_inline_(force_let_inline) {}
 
   void Verify(const PrimFunc &f) {
     storage_.Build(f->body);
@@ -168,8 +171,11 @@ private:
       for (const auto &entry : then_writes)
         scalar_writes_.try_emplace(entry.first, nullptr);
     }
+    bool writes_local = false;
+
     void VisitStmt_(const BufferStoreNode *op) final {
       CheckScope(op->buffer);
+      writes_local |= parent_->storage_.IsOrdinary(op->buffer);
       if (!in_parallel_ && parent_->storage_.IsOrdinary(op->buffer)) {
         parent_->storage_.CheckSlot(op->buffer, op->indices,
                                     &parent_->analyzer_, binds_);
@@ -949,6 +955,14 @@ private:
     masked_ = false;
     size_t next_unit = 0;
     WalkRegion(region, units, lanes, &next_unit);
+    // The optional frontend inliner runs before PTO lowering. Once it has
+    // replaced a saved read by a later load we cannot recover the original
+    // read point. Never compile a potentially stale value as a fresh one.
+    if (force_let_inline_ && scan.has_any_parallel &&
+        region_visitor.writes_local)
+      Fail("configuration",
+           "tl.force_let_inline cannot preserve saved reads of mutable "
+           "PTO Parallel locals. Use the default tl.force_let_inline=False");
     ICHECK(next_unit == units.size())
         << "[VerifyParallelToPTO] internal error: region walk and unit "
            "scan disagree on the unit count";
@@ -1395,6 +1409,7 @@ private:
   pto::ParallelStorageQuery storage_;
   pto::ValueScope values_;
   bool relaxed_minmax_;
+  bool force_let_inline_;
   bool masked_ = false;
   // Target Vars of the handle-valued Binds seen anywhere in the function
   // (collected function-wide by CollectHandleBindTargets). A buffer declared
@@ -1428,7 +1443,8 @@ tvm::transform::Pass VerifyParallelToPTO() {
       return f;
     }
     VerifyParallelToPTOImpl verifier(
-        f, ctx->GetConfig<Bool>("tl.pto.relaxed_minmax", Bool(true)).value());
+        f, ctx->GetConfig<Bool>("tl.pto.relaxed_minmax", Bool(true)).value(),
+        ctx->GetConfig<Bool>(kForceLetInline, Bool(false)).value());
     verifier.Verify(f);
     return f;
   };

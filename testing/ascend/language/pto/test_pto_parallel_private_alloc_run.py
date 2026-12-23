@@ -5,7 +5,6 @@ import torch
 import torch_npu  # noqa: F401
 import tilelang
 import tilelang.ascend.language as T
-from pto_parallel_test_utils import compile_loop_overwrite
 from testing.ascend.language.pto.test_pto_parallel_private_alloc import (
     external_kernel,
     float_initializer_kernel,
@@ -49,15 +48,12 @@ def test_fp8_private_array_vector_copy_compiles(dtype):
         (131, 64, 1, False, "float32"),
     ],
 )
-@pytest.mark.parametrize("force_inline", [False, True])
-def test_private_state_snapshot_and_tail(n, lanes, rows, column, dtype, force_inline):
+def test_private_state_snapshot_and_tail(n, lanes, rows, column, dtype):
     # This suite is a device gate: an unavailable runtime is a failure, not a skip.
     assert hasattr(torch, "npu"), "NPU runtime is required for this gate"
     p = (n + lanes - 1) // lanes * lanes
     tdtype = getattr(torch, dtype)
-    kernel = tilelang.compile(
-        private_kernel(n, lanes, rows, column, dtype), target="pto", out_idx=-1, pass_configs={"tl.force_let_inline": force_inline}
-    )
+    kernel = tilelang.compile(private_kernel(n, lanes, rows, column, dtype), target="pto", out_idx=-1)
     for shift in [0, 11]:
         cpu = ((torch.arange(rows * p, dtype=torch.int32) % 37) - 18 + shift).to(tdtype)
         seed = torch.full((rows * p,), -12345, dtype=tdtype)
@@ -153,7 +149,7 @@ def test_slot_reference_with_lane_condition():
 
 @pytest.mark.parametrize("dtype", ["int32", "float32"])
 def test_scalar_array_overwrite_between_units(dtype):
-    kernel = compile_loop_overwrite(scalar_overwrite_kernel(dtype), fixed_subscript=True)
+    kernel = tilelang.compile(scalar_overwrite_kernel(dtype), target="pto", out_idx=-1)
     for count in (0, 1, 3):
         a = torch.full((64,), count, dtype=torch.int32)
         expected = torch.full((128,), 2, dtype=getattr(torch, dtype))
@@ -186,7 +182,7 @@ def test_next_iteration_reads_last_full_overwrite():
                             tmp[0] = a[i] - row * 10 - k
             T.copy(b, Out)
 
-    kernel = compile_loop_overwrite(main)
+    kernel = tilelang.compile(main, target="pto", out_idx=-1)
     for count in (0, 1, 3):
         a = torch.arange(128, dtype=torch.int32)
         a[0] = count
@@ -205,7 +201,7 @@ def test_next_iteration_reads_last_full_overwrite():
 @pytest.mark.parametrize("n,branch", [(36, False), (64, False), (80, False), (100, False), (100, True), (128, False)])
 def test_cross_unit_values(kind, n, branch):
     func = cross_kernel(kind, n, branch)
-    kernel = compile_loop_overwrite(func) if n == 128 else tilelang.compile(func, target="pto", out_idx=-1)
+    kernel = tilelang.compile(func, target="pto", out_idx=-1)
     a = torch.arange(128, dtype=torch.float32)
     if branch:
         a[1::3] *= -1
@@ -324,11 +320,8 @@ def test_private_bf16_signed_zero(case):
         assert torch.equal(kernel(a.npu()).cpu(), expected)
 
 
-@pytest.mark.parametrize("force_inline", [False, True])
-def test_private_saved_bits_before_ub_update(force_inline):
-    kernel = tilelang.compile(
-        private_bits_kernel("array", "float32", "saved"), target="pto", out_idx=-1, pass_configs={"tl.force_let_inline": force_inline}
-    )
+def test_private_saved_bits_before_ub_update():
+    kernel = tilelang.compile(private_bits_kernel("array", "float32", "saved"), target="pto", out_idx=-1)
     for flag in (1, -2):
         a = torch.arange(64, dtype=torch.int32)
         a[0] = flag
@@ -338,9 +331,8 @@ def test_private_saved_bits_before_ub_update(force_inline):
 
 
 @pytest.mark.parametrize("case", ["snapshot", "first_write", "serial", "reset"])
-@pytest.mark.parametrize("force_inline", [False, True])
-def test_local_lifetime_values(case, force_inline):
-    kernel = tilelang.compile(lifecycle_kernel(case), target="pto", out_idx=-1, pass_configs={"tl.force_let_inline": force_inline})
+def test_local_lifetime_values(case):
+    kernel = tilelang.compile(lifecycle_kernel(case), target="pto", out_idx=-1)
     a = torch.arange(128, dtype=torch.float32) % 37 - 18
     expected = a.clone()
     x = a[:100]

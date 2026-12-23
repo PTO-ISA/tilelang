@@ -5,7 +5,7 @@
  */
 
 #include "pto_index_analysis.h"
-#include "ascend/pto_parallel_storage.h"
+#include <tvm/arith/analyzer.h>
 
 #include <tvm/ir/op.h>
 #include <tvm/tirx/op.h>
@@ -77,9 +77,9 @@ std::pair<int64_t, int64_t> CheckedPtoPadding(int64_t extent, int64_t lanes) {
   return {pad, padded};
 }
 
-Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
-                                       const Map<Var, PrimExpr> &bind_env,
-                                       const ParallelStorageQuery *storage) {
+Optional<PrimExpr>
+ResolveIndexAliases(const PrimExpr &index, const Map<Var, PrimExpr> &bind_env,
+                    const ScalarSlotPredicate &is_scalar_slot) {
   if (bind_env.empty()) {
     return index;
   }
@@ -125,8 +125,8 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
           if (auto def = bind_env.Get(GetRef<Var>(var_node))) {
             // Preserve a captured scalar row as an SSA symbol. Expanding it
             // to a load would observe subsequent writes to the slot.
-            if (storage && def.value().as<BufferLoadNode>() &&
-                IsSupportedAddressExpr(def.value(), storage))
+            if (is_scalar_slot && def.value().as<BufferLoadNode>() &&
+                IsSupportedAddressExpr(def.value(), is_scalar_slot))
               return;
             found = var_node;
           }
@@ -208,7 +208,7 @@ bool IsSupportedScalarCall(const CallNode *op) {
 }
 
 bool IsSupportedAddressExpr(const PrimExpr &expr,
-                            const ParallelStorageQuery *storage) {
+                            const ScalarSlotPredicate &is_scalar_slot) {
   // Addresses may contain coordinate arithmetic, constants, casts
   // and pure intrinsics — anything whose per-chunk evaluation is
   // equivalent. Opaque/extern calls (call_extern is kOpaque in TVM) have
@@ -218,9 +218,9 @@ bool IsSupportedAddressExpr(const PrimExpr &expr,
   // expansion of Bind aliases.
   class AddressCheck : public ExprVisitor {
   public:
-    explicit AddressCheck(const ParallelStorageQuery *storage)
-        : storage(storage) {}
-    const ParallelStorageQuery *storage;
+    explicit AddressCheck(const ScalarSlotPredicate &is_scalar_slot)
+        : is_scalar_slot(is_scalar_slot) {}
+    const ScalarSlotPredicate &is_scalar_slot;
     bool supported = true;
     void VisitExpr_(const CallNode *op) final {
       if (!supported) {
@@ -243,8 +243,7 @@ bool IsSupportedAddressExpr(const PrimExpr &expr,
       // Only an ordinary scalar slot is invariant across this Parallel.
       // Keep the read at its use so a serial update changes the next base.
       supported &=
-          storage && storage->IsOrdinary(load->buffer) &&
-          !storage->IsPromoted(load->buffer->data) &&
+          is_scalar_slot && is_scalar_slot(load->buffer) &&
           (load->dtype.is_int() || load->dtype.is_uint()) &&
           (!load->predicate.defined() ||
            is_one(arith::Analyzer().Simplify(load->predicate.value()))) &&
@@ -252,7 +251,7 @@ bool IsSupportedAddressExpr(const PrimExpr &expr,
     }
     void VisitExprDefault_(const ffi::Object *) final { /* fine */ }
   };
-  AddressCheck checker(storage);
+  AddressCheck checker(is_scalar_slot);
   checker(expr);
   return checker.supported;
 }

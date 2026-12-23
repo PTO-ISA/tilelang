@@ -7,7 +7,6 @@ import torch
 import torch_npu  # noqa: F401
 import tilelang
 import tilelang.ascend.language as T
-from pto_parallel_test_utils import compile_loop_overwrite
 from tilelang.ascend.language import simd as S
 from testing.ascend.language.pto.test_pto_parallel_local_storage import (
     bool_kernel,
@@ -56,7 +55,7 @@ def test_point_result(array, single):
 
 
 def test_loop_fixed_point():
-    kernel = compile_loop_overwrite(cycle_kernel(), out_idx=0)
+    kernel = tilelang.compile(cycle_kernel(), target="pto", out_idx=0)
     for count in (0, 1, 3):
         for sign in (-1.0, 1.0):
             expected = max(count - 1, 0) if sign > 0 else 0
@@ -117,7 +116,7 @@ def _counter_kernel(array, loop, add):
 @pytest.mark.parametrize("loop", ["for", "while"])
 @pytest.mark.parametrize("add", [0, 7])
 def test_last_counter_value(array, loop, add):
-    kernel = compile_loop_overwrite(_counter_kernel(array, loop, add), out_idx=0, fixed_subscript=array)
+    kernel = tilelang.compile(_counter_kernel(array, loop, add), target="pto", out_idx=0)
     for n in (0, 1, 3, 4, 5):
         assert torch.all(kernel(n).cpu() == (n - 1 + add if n else 2))
 

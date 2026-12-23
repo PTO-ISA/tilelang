@@ -19,8 +19,6 @@
 #include "../op/gemm.h"
 #include "../op/gemm_sp.h"
 #include "../op/operator.h"
-#include "ascend/target_utils.h"
-#include "ascend/transform/vmi_alloc.h"
 #include "span_utils.h"
 #include <exception>
 #include <sstream>
@@ -236,32 +234,6 @@ struct BufferInitVerifier : public StmtExprVisitor {
   /*! \brief The store whose subexpressions are being visited, if any. */
   const Object *active_store_ = nullptr;
 
-  // PTO initializes ordinary scalar local.var slots to zero. This includes
-  // slots that VectorizeParallelToPTO will promote after this check. Explicit
-  // VMI registers and local arrays have unspecified initial contents.
-  const vmi::AllocMarkers *pto_markers_ = nullptr;
-
-  void SeedPTOScalar(const Buffer &buffer) {
-    if (pto_markers_ && buffer.scope() == "local.var" &&
-        buffer->dtype.is_scalar() && vmi::IsDataElementType(buffer->dtype) &&
-        buffer->shape.size() == 1 && is_one(buffer->shape[0]) &&
-        !pto_markers_->kinds.count(buffer->data)) {
-      written_.insert(buffer->data);
-    }
-  }
-
-  void VisitStmt_(const SBlockNode *op) final {
-    for (const auto &buffer : op->alloc_buffers) {
-      SeedPTOScalar(buffer);
-    }
-    StmtExprVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const AllocBufferNode *op) final {
-    SeedPTOScalar(op->buffer);
-    StmtExprVisitor::VisitStmt_(op);
-  }
-
   /*! \brief Treat every parameter buffer as written by the caller.
    *
    * Recorded separately as well: the caller is not a node in this body, so a
@@ -435,12 +407,6 @@ tvm::transform::Pass VerifyBufferInit() {
       return f;
     }
     BufferInitVerifier verifier;
-    vmi::AllocMarkers markers;
-    if (auto target = f->GetAttr<Target>(tvm::attr::kTarget);
-        target.defined() && TargetIsPTO(target.value())) {
-      vmi::CollectAllocMarkers(f->body, &markers, "VerifyBufferInit");
-      verifier.pto_markers_ = &markers;
-    }
     verifier.SeedParams(f);
     verifier.CollectPotentialWrites(f);
     verifier(f->body);

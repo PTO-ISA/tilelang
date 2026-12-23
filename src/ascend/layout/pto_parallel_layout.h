@@ -15,7 +15,6 @@
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt.h>
 
-#include "ascend/pto_parallel_storage.h"
 #include "layout/layout.h"
 
 namespace tvm {
@@ -36,7 +35,6 @@ namespace pto {
  * \param root       Outermost For of the unit (1D T.Parallel or a two-layer
  *                   Parallel nest).
  * \param lane_bounds Lane range [0, L) of the enclosing SIMD_VF block.
- * \param storage Ordinary locals excluded from UB axis selection.
  * \return Fragment mapping the unit's input coordinates to lanes and per-lane
  *         chunk positions.
  *
@@ -44,8 +42,8 @@ namespace pto {
  * modified; only the Fragment input extent of the vectorized dimension is
  * padded when the logical extent is not a multiple of L.
  */
-Fragment InferPtoParallelLayout(const tirx::For &root, const Range &lane_bounds,
-                                const ParallelStorageQuery &storage);
+Fragment InferPtoParallelLayout(const tirx::For &root,
+                                const Range &lane_bounds);
 
 } // namespace pto
 } // namespace tl
