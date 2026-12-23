@@ -194,7 +194,6 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
  * two dtypes listed in IsSupportedFloat8 take part in the FP8 conversion
  * matrix. */
 bool IsSupportedElementDType(DataType dtype);
-void CheckBroadcastDType(DataType dtype, const std::string &context);
 
 /*! The two FP8 element types the conversion matrix supports: float8_e4m3fn and
  * float8_e5m2. Deliberately narrower than the codegen's FP8 name mapping:
@@ -320,6 +319,12 @@ struct ValueInfo {
     return lane_use() == LaneUse::kVarying ? lanes : 1;
   }
 };
+
+// Validate the scalar input of a vector promotion. Register inputs use
+// their own representation, including group=1 for a one-lane value.
+void CheckBroadcastDType(DataType dtype, const std::string &context);
+void CheckBroadcastValue(const PrimExpr &value, ValueInfo info,
+                         const char *context);
 
 // Source Var identity is the key, including for aliases with the same name.
 // Copies share the persistent map until a definition enters scope.

@@ -95,13 +95,6 @@ private:
     LOG(FATAL) << oss.str();
   }
 
-  static void CheckBroadcastValue(const PrimExpr &value, const char *context) {
-    // Folded FP8 literals use an FP32 splat followed by a vector cast.
-    if (value.as<FloatImmNode>() && pto::IsSupportedFloat8(value.dtype()))
-      return;
-    pto::CheckBroadcastDType(value.dtype(), context);
-  }
-
   // Region-level context — failures between/around units report
   // at least the region (and the lane count once it is known).
   void SetRegionContext() {
@@ -670,8 +663,7 @@ private:
     void VisitStmt_(const BufferStoreNode *op) final {
       CheckAddress(op->buffer, op->indices, "store address");
       auto info = CheckComputeValue(op->value, "store value");
-      if (info.IsScalar())
-        CheckBroadcastValue(op->value, "Parallel store");
+      pto::CheckBroadcastValue(op->value, info, "Parallel store");
       VerifyAccess(op->buffer, op->indices, /*is_write=*/true, op->predicate);
       if (op->predicate.defined()) {
         VisitExpr(op->predicate.value());
@@ -1239,8 +1231,8 @@ private:
       auto use = CheckRegionValue(store->value);
       if (storage_.IsOrdinary(store->buffer)) {
         if (storage_.IsPrivate(store->buffer->data)) {
-          if (use.IsScalar())
-            CheckBroadcastValue(store->value, "Parallel local initialization");
+          pto::CheckBroadcastValue(store->value, use,
+                                   "Parallel local initialization");
         } else {
           if (masked_)
             Fail("memory access", "scalar local write under a dynamic Mask1: " +

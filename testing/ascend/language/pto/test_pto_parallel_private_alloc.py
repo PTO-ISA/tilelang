@@ -97,7 +97,8 @@ def test_private_2d_layout(column):
 @pytest.mark.parametrize("mode", [0, 1, 2])
 def test_external_array_keeps_scalar_type(dtype, mode):
     source = _lower(external_kernel(dtype, mode)).kernel_source
-    assert "bias[0] = pto." in source
+    assert "bias = None" in source
+    assert "bias = pto." in source
     assert {"float32": "pto.f32", "float16": "pto.f16", "bfloat16": "pto.bf16"}[dtype] in source
     assert "pto.vmi.vbrc" in source
 
@@ -183,8 +184,9 @@ def test_direct_scalar_local_codegen_preserves_type():
         f = tx.PrimFunc([value], body).with_attr("global_symbol", "main").with_attr("target", target)
         with target:
             source = build(tvm.IRModule({"main": f}), target).inspect_source()
-        assert "bias[0] = pto.const(" in source
-        assert "bias[0] = pto.cast(value," in source
+        assert "bias = None" in source
+        assert "bias = pto.const(" in source
+        assert "bias = pto.cast(value," in source
 
 
 def cross_kernel(kind, n, branch=False):
@@ -355,7 +357,7 @@ def test_fp8_tail_selects_bytes(dtype, use_select):
 
 @pytest.mark.parametrize("kind", ["var", "array"])
 def test_full_chunk_overwrite_needs_no_merge(kind):
-    # PTODSL still needs PTOAS #1862 to export the last iteration in this case.
+    # PTODSL carries the last write. No synthetic read or merge is needed.
     stages, _ = lower_capture(cross_kernel(kind, 128))
     tx = tvm.tirx
     loops = nodes(stages["vectorize"], tx.For)
@@ -467,6 +469,121 @@ def test_external_ordinary_array_is_read_only_throughout_vf(position):
         _lower(main)
     else:
         _assert_verify_rejects(main, "external ordinary storage write")
+
+
+@pytest.mark.parametrize("mode", ["read", "store", "alias", "copy", "fill"])
+def test_captured_slot_in_scalar_vf(mode):
+    @T.prim_func
+    def main(A: T.Tensor((64,), "int32"), Out: T.Tensor((64,), "int32")):
+        with T.Kernel(1):
+            b = T.alloc_shared((64,), "int32")
+            T.copy(A, b)
+            tmp = T.alloc_local((1,), "int32")
+            tmp[0] = 2
+            with T.SimdVF(lanes=64):
+                if mode == "store":
+                    tmp[0] = 7
+                elif mode == "alias":
+                    view = T.view(tmp)
+                    view[0] = 7
+                elif mode == "copy":
+                    T.copy(b[0:1], tmp)
+                elif mode == "fill":
+                    T.fill(tmp, 7)
+                b[0] = tmp[0]
+            T.copy(b, Out)
+
+    if mode == "read":
+        _lower(main)
+    else:
+        _assert_verify_rejects(main, "external ordinary storage write")
+
+
+def scalar_overwrite_kernel(dtype):
+    @T.prim_func
+    def main(A: T.Tensor((64,), "int32"), Out: T.Tensor((128,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((64,), "int32")
+            b = T.alloc_shared((128,), dtype)
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                slot = T.alloc_local((1,), dtype)
+                slot[0] = T.Cast(dtype, 2)
+                for i in T.Parallel(64):
+                    b[i] = slot[0]
+                for k in T.serial(a[0]):
+                    if dtype == "int32":
+                        slot[0] = k + 7
+                    else:
+                        slot[0] = 4.0
+                for j in T.Parallel(64):
+                    b[j + 64] = slot[0]
+            T.copy(b, Out)
+
+    return main
+
+
+def test_dynamic_overwrite_checks_extent_once():
+    stages, _ = lower_capture(scalar_overwrite_kernel("float32"))
+    tx = tvm.tirx
+    (vf,) = [block for block in nodes(stages["vectorize"], tx.SBlock) if block.name_hint == "SIMD_VF"]
+    (branch,) = nodes(vf, tx.IfThenElse)
+    (loop,) = nodes(branch, tx.For)
+    assert isinstance(branch.condition, tx.GT) and int(branch.condition.b) == 0
+    assert loop.extent.same_as(branch.condition.a)
+    (bound,) = [b for b in nodes(vf, tx.Bind) if b.var.same_as(loop.extent)]
+    assert isinstance(bound.value, tx.BufferLoad)
+    assert len([load for load in nodes(vf, tx.BufferLoad) if load.buffer.same_as(bound.value.buffer)]) == 1
+
+
+def slot_reference_kernel(mode):
+    @T.prim_func
+    def main(A: T.Tensor((64,), "int32"), Out: T.Tensor((64,), "int32")):
+        with T.Kernel(1):
+            b = T.alloc_shared((64,), "int32")
+            T.copy(A, b)
+            refs = []
+            with T.SimdVF(lanes=64):
+                for i in T.Parallel(64):
+                    tmp = T.alloc_local((1,), "int32")
+                    tmp[0] = b[i]
+                    refs.append(tmp)
+                if mode == "direct":
+                    for j in T.Parallel(64):
+                        b[j] = tmp[0]
+                elif mode == "same_vf":
+                    for j in T.Parallel(64):
+                        if refs[0][0] > 0:
+                            b[j] = refs[0][0] + 2
+                elif mode == "condition":
+                    if refs[0][0] > 0:
+                        for j in T.Parallel(64):
+                            b[j] = refs[0][0]
+                elif mode == "bound":
+                    value = refs[0][0]
+                    if value > 0:
+                        for j in T.Parallel(64):
+                            b[j] = value
+            if mode == "other_vf":
+                with T.SimdVF(lanes=64):
+                    for k in T.Parallel(64):
+                        b[k] = refs[0][0]
+            T.copy(b, Out)
+
+    return main
+
+
+def test_slot_reference_scope():
+    _lower(slot_reference_kernel("same_vf"))
+    with pytest.raises(RuntimeError, match="outside its defining region"):
+        slot_reference_kernel("direct")
+    with pytest.raises(ValueError, match="outside its allocation scope"):
+        _lower(slot_reference_kernel("other_vf"))
+
+
+@pytest.mark.parametrize("mode", ["condition", "bound"])
+def test_private_slot_cannot_guard_a_parallel(mode):
+    _assert_verify_rejects(slot_reference_kernel(mode), "lane-private value outside T.Parallel")
 
 
 def test_external_default_var_is_initialized(capfd):

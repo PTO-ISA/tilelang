@@ -3,6 +3,7 @@
 #include "ascend/layout/pto_index_analysis.h"
 #include "ascend/transform/parallel_to_pto_utils.h"
 #include "ascend/transform/vmi_alloc.h"
+#include "op/builtin.h"
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
@@ -52,11 +53,8 @@ void ParallelStorageQuery::Build(const Stmt &body) {
     void VisitStmt_(const ForNode *op) final {
       bool saved = parallel;
       if (vf && !parallel && op->kind == ForKind::kParallel &&
-          !UsesExplicitSIMD(op->body)) {
+          !UsesExplicitSIMD(op->body))
         parallel = true;
-        // Also remember converting regions that only read ordinary locals.
-        query->private_.try_emplace(vf);
-      }
       StmtVisitor::VisitStmt_(op);
       parallel = saved;
     }
@@ -109,10 +107,10 @@ void ParallelStorageQuery::CheckSlot(const Buffer &b,
       << "PTO Parallel ordinary slot must be constant zero: " << b->name;
 }
 
-// Check the entire function, including uses after leaving a converting VF.
+// Capture and lifetime rules apply even in SIMD_VFs without automatic loops.
 // A private address cannot escape the replacement of its scalar allocation.
 void ParallelStorageQuery::ValidateUses(const Stmt &body) const {
-  if (private_.empty() || locals_.empty())
+  if (locals_.empty())
     return;
   class Uses : public StmtExprVisitor {
   public:
@@ -124,42 +122,52 @@ void ParallelStorageQuery::ValidateUses(const Stmt &body) const {
       StmtExprVisitor::VisitStmt_(op);
       vf = saved;
     }
-    void Check(const Buffer &b, bool write) {
-      auto it = query->locals_.find(b->data.get());
+    void Check(const VarNode *data, bool write) {
+      auto it = query->locals_.find(data);
       if (it == query->locals_.end())
         return;
       const auto *owner = it->second.vf;
-      if (write && !owner && query->private_.count(vf)) {
+      if (write && vf && !owner) {
         LOG(FATAL) << "[VerifyParallelToPTO] memory access: "
-                   << "external ordinary storage write: " << b->name;
+                   << "external ordinary storage write: "
+                   << it->second.buffer->name;
       }
-      if (owner &&
-          (query->private_.count(owner) || query->private_.count(vf))) {
-        ICHECK(owner == vf)
-            << "PTO Parallel local used outside its SIMD_VF: " << b->name;
+      if (owner) {
+        ICHECK(owner == vf) << "PTO Parallel local used outside its SIMD_VF: "
+                            << it->second.buffer->name;
       }
     }
     void VisitStmt_(const BufferStoreNode *op) final {
-      Check(op->buffer, /*write=*/true);
+      Check(op->buffer->data.get(), /*write=*/true);
       StmtExprVisitor::VisitStmt_(op);
       if (op->predicate.defined())
         VisitExpr(op->predicate.value());
     }
     void VisitExpr_(const BufferLoadNode *op) final {
-      Check(op->buffer, /*write=*/false);
+      Check(op->buffer->data.get(), /*write=*/false);
       StmtExprVisitor::VisitExpr_(op);
       if (op->predicate.defined())
         VisitExpr(op->predicate.value());
     }
     void VisitExpr_(const CallNode *op) final {
-      // Both intrinsics encode an address as a BufferLoad rather than a raw
-      // data Var. A promoted register no longer has an addressable allocation.
-      if ((op->op.same_as(builtin::address_of()) ||
-           op->op.same_as(tl::access_ptr())) &&
-          !op->args.empty()) {
+      // Region destinations and writable pointers encode a write without
+      // a BufferStore. Their access masks use bit 1 for write permission.
+      auto may_write = [&](size_t index) {
+        const auto *mask = op->args[index].as<IntImmNode>();
+        return !mask || (mask->value & 2);
+      };
+      if (op->op.same_as(builtin::tvm_access_ptr()) && op->args.size() == 5) {
+        Check(op->args[1].as<VarNode>(), may_write(4));
+      } else if (!op->args.empty() && (op->op.same_as(tl::region()) ||
+                                       op->op.same_as(tl::access_ptr()) ||
+                                       op->op.same_as(builtin::address_of()))) {
         if (const auto *load = op->args[0].as<BufferLoadNode>()) {
           ICHECK(!query->IsPrivate(load->buffer->data))
               << "PTO Parallel private address escape: " << load->buffer->name;
+          // address_of has no read-only contract.
+          size_t index = op->op.same_as(tl::region()) ? 1 : 2;
+          Check(load->buffer->data.get(),
+                op->args.size() <= index || may_write(index));
         }
       }
       StmtExprVisitor::VisitExpr_(op);

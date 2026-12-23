@@ -110,14 +110,27 @@ Lane 0 sees `a[0]` and `a[64]`. If both are nonpositive, it keeps 2.
 Lane 40 sees only `a[40]`. Each loop uses its own lane layout, so a
 change of layout does not transpose the saved values.
 
+The loop length counts logical iterations. With 64 lanes and an unconditional
+`x = a[i]`, `T.Parallel(80)` updates the first 16 lanes twice and the
+remaining 48 once. The next loop reads `a[64:80]` followed by `a[16:64]`.
+With `T.Parallel(128)`, every lane is updated twice and the next loop
+reads `a[64:128]`.
+
 - A promoted `T.alloc_var` starts at zero once per VF. An explicit `init`
   runs wherever the declaration executes. Use `init=0` inside the loop to
   reset active lanes on each chunk.
 - A single-slot `T.alloc_local((1,), dtype)` has no default value. Assign
   `tmp[0]` on every lane that will read it. Only index zero is supported.
 - Declare writable state inside the VF. A local allocated outside the VF
-  is read-only throughout the VF, including between loops. Read lane-private
-  values inside a parallel loop, including when computing a condition.
+  is read-only throughout the VF, including through views, between loops
+  and in a VF with no parallel loops.
+- Declare a shared name before the loops that use it. A name declared
+  inside a loop goes out of scope when the loop ends. A buffer saved in
+  an enclosing Python list can still be used in the same VF. It cannot
+  escape to another VF.
+- An `if` enclosing a parallel loop needs a condition shared by all lanes.
+  Test lane-private values inside the loop, even if the test uses a saved
+  binding.
 - Use `old = tmp[0]` or `old = x` to save the value before an update. This
   binding keeps its value even with `tl.force_let_inline=True`. A later
   direct read sees the updated value.
@@ -169,8 +182,11 @@ change of layout does not transpose the saved values.
   Folded FP8 literals use an FP32 broadcast followed by a vector cast.
   Runtime FP8 scalar broadcasts and implicit zero initialization of a
   lane-private FP8 `T.alloc_var` remain unsupported.
-- Exporting a value overwritten on every iteration of a runtime loop can
-  require backend support tracked in [PTOAS #1862](https://github.com/hw-native-sys/PTOAS/issues/1862).
+- A serial loop that runs zero times preserves the incoming value. If it
+  runs, the next read sees the last effective write. Reading a value that
+  the loop overwrites unconditionally, including the 128-iteration case
+  above, requires PTODSL support for [PTOAS #1862](https://github.com/hw-native-sys/PTOAS/issues/1862)
+  as implemented in [PTOAS !648](https://gitcode.com/cann/pto-as/merge_requests/648).
 
 ### Pipelined (software pipelining)
 

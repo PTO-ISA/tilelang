@@ -571,15 +571,20 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
 }
 
 void CheckBroadcastDType(DataType dtype, const std::string &context) {
-  bool supported =
-      dtype.lanes() == 1 &&
-      (((dtype.is_int() || dtype.is_uint()) &&
-        (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32)) ||
-       dtype == DataType::Float(16) || dtype == DataType::Float(32) ||
-       dtype == DataType::BFloat(16));
+  bool supported = IsSupportedElementDType(dtype) &&
+                   (dtype.is_int() || dtype.is_uint() || IsPointFloat(dtype));
   ICHECK(supported)
       << "PTO Parallel unsupported scalar-to-vector broadcast dtype " << dtype
       << " for " << context;
+}
+
+void CheckBroadcastValue(const PrimExpr &value, ValueInfo info,
+                         const char *context) {
+  // Folded FP8 literals use an FP32 splat followed by a vector cast.
+  if (!info.IsScalar() ||
+      (value.as<FloatImmNode>() && IsSupportedFloat8(info.dtype)))
+    return;
+  CheckBroadcastDType(info.dtype, context);
 }
 
 bool IsSupportedElementDType(DataType dtype) {
@@ -1213,8 +1218,7 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
     if (!metadata && !result.IsScalar() && IsSupportedFloat8(dtype)) {
       for (size_t i : {1U, 2U}) {
         const auto &arm = plan.args[i];
-        if (arm.result.IsScalar() && !arm.expr.as<FloatImmNode>())
-          CheckBroadcastDType(dtype, "Parallel Select arm");
+        CheckBroadcastValue(arm.expr, arm.result, "Parallel Select arm");
       }
     }
     return plan;

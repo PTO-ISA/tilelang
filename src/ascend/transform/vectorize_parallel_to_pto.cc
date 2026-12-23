@@ -483,25 +483,34 @@ private:
     return SeqStmt::Flatten(pre, Bind(op->var, value));
   }
 
-  // Keep the scalar guard around lazy loads. Join on the vector slot
-  // so two literal arms cannot fold into an unsupported scalar float select.
-  Stmt InitializePrivateSlot(const Buffer &slot, const ValuePlan &plan) {
+  // Both a region initializer and an in-loop write use the same value
+  // plan. The former has at most a Mask1, the latter a chunk/branch mask.
+  Stmt StorePrivateSlot(const Buffer &slot, const ValuePlan &plan) {
     Array<Stmt> pre;
+    // Keep the scalar guard around lazy loads. Join on the vector slot
+    // so two literal arms cannot fold into an unsupported scalar float select.
     if (const auto *choice = plan.expr.as<CallNode>();
-        choice && choice->op.same_as(builtin::if_then_else()) &&
+        !in_unit_ && choice && choice->op.same_as(builtin::if_then_else()) &&
         pto::IsFloatFamily(plan.result.dtype)) {
       auto cond = EmitValue(plan.args[0], &pre);
-      auto yes = InitializePrivateSlot(slot, plan.args[1]);
-      auto no = InitializePrivateSlot(slot, plan.args[2]);
+      auto yes = StorePrivateSlot(slot, plan.args[1]);
+      auto no = StorePrivateSlot(slot, plan.args[2]);
       return SeqStmt::Flatten(pre, IfThenElse(cond, yes, no));
     }
     auto value = EmitValue(plan, &pre);
-    value = Promote(value, plan.result, ValueKind::kVectorVmi, &pre, "init");
-    if (region_mask_) {
-      auto mask = ExpandPredicate(*region_mask_, &pre);
+    value = Promote(value, plan.result, ValueKind::kVectorVmi, &pre,
+                    in_unit_ ? "brc" : "init");
+    ICHECK_EQ(value.dtype(), slot->dtype);
+    PrimExpr mask;
+    if (in_unit_) {
+      if (unit_mapping_.tail_lanes || !active_mask_.same_as(mask_var_))
+        mask = active_mask_;
+    } else if (region_mask_) {
+      mask = ExpandPredicate(*region_mask_, &pre);
+    }
+    if (mask.defined())
       value =
           EmitSelectValues(mask, value, BufferLoad(slot, {Integer(0)}), &pre);
-    }
     return SeqStmt::Flatten(pre, BufferStore(slot, value, {Integer(0)}));
   }
 
@@ -511,7 +520,7 @@ private:
     Array<Stmt> pre;
     auto plan = Plan(op->value);
     if (auto slot = promoted_.Get(op->buffer->data))
-      return InitializePrivateSlot(slot.value(), plan);
+      return StorePrivateSlot(slot.value(), plan);
     if (storage_.IsOrdinary(op->buffer)) {
       ICHECK(!region_mask_);
       if (pto::CanCopyFP8ToScalar(op))
@@ -621,7 +630,30 @@ private:
     if (it != unit_mappings_.end()) {
       return ConvertUnit(it->first, it->second);
     }
-    return StmtExprMutator::VisitStmt_(op);
+    Stmt result = StmtExprMutator::VisitStmt_(op);
+    if (!in_region_ || op->kind != ForKind::kSerial)
+      return result;
+    return GuardEmptySerial(op, Downcast<For>(result));
+  }
+
+  // Bisheng 9.2.1 can rotate a VF loop that only overwrites a carried
+  // value into a VLOOP with max(extent, 0) + 1 trips. In particular, a
+  // constant overwrite then clobbers the initial value on the empty path.
+  // Guard the source loop, keeping its bound evaluation at loop entry.
+  Stmt GuardEmptySerial(const ForNode *source, For loop) {
+    if (loop->extent.as<IntImmNode>() || analyzer_.CanProve(loop->extent > 0))
+      return loop;
+    bool writes_local = false;
+    PostOrderVisit(source->body, [&](const ObjectRef &node) {
+      if (const auto *store = node.as<BufferStoreNode>())
+        writes_local |= storage_.IsOrdinary(store->buffer);
+    });
+    if (!writes_local)
+      return loop;
+    PrimExpr extent = loop->extent;
+    Var count("serial_extent", extent.dtype());
+    loop.CopyOnWrite()->extent = count;
+    return SeqStmt::Flatten(Bind(count, extent), IfThenElse(count > 0, loop));
   }
 
   // ------------------------------------------------------------------
@@ -1096,23 +1128,12 @@ private:
       // The access is unconditional within the current branch's active mask.
       Array<Stmt> pre;
       auto plan = Plan(store->value);
-      PrimExpr value = EmitValue(plan, &pre);
-      if (promoted_.count(store->buffer->data)) {
-        Buffer slot = promoted_[store->buffer->data];
-        value = Promote(value, plan.result, ValueKind::kVectorVmi, &pre);
-        ICHECK_EQ(value.dtype(), slot->dtype);
-        if (unit_mapping_.tail_lanes || !active_mask_.same_as(mask_var_)) {
-          // A branch or a partial chunk must preserve inactive lanes even
-          // when this is the last assignment in the unit.
-          PrimExpr old = BufferLoad(slot, {Integer(0)});
-          value = EmitSelectValues(active_mask_, value, old, &pre);
-        }
-        for (const auto &s : pre)
-          out->push_back(s);
+      if (auto slot = promoted_.Get(store->buffer->data)) {
+        out->push_back(StorePrivateSlot(slot.value(), plan));
         InvalidateFloorReads(store->buffer->data);
-        out->push_back(BufferStore(slot, value, {Integer(0)}));
         return;
       }
+      PrimExpr value = EmitValue(plan, &pre);
       const bool single = unit_mapping_.logical_extent == 1;
       auto indices = store->indices;
       if (single && !unit_mapping_.is_2d) {
@@ -1148,8 +1169,7 @@ private:
             SeqStmt::Flatten(pre, PointStore(store->buffer, start_idx, value)));
         return;
       }
-      if (info.lane_use() == pto::LaneUse::kUniform)
-        value = BroadcastToLanes("vbrc_val", value, &pre, info.kind);
+      value = Promote(value, info, ValueKind::kVectorVmi, &pre, "vbrc_val");
       Stmt write;
       // Ordinary masked stores require 32-byte alignment. Parallel(1)
       // has a single chunk, hence q == 0 even for a dynamic point address.
@@ -1284,9 +1304,10 @@ private:
     // Keep the shell's step (and annotations): the step only changes the
     // sequence of values the induction variable takes, and the shell stays
     // lane-uniform either way.
-    out->push_back(For(loop->loop_var, loop->min, loop->extent,
-                       ForKind::kSerial, SeqStmt::Flatten(inner), std::nullopt,
-                       loop->annotations, loop->step, loop->span));
+    For converted(loop->loop_var, loop->min, loop->extent, ForKind::kSerial,
+                  SeqStmt::Flatten(inner), std::nullopt, loop->annotations,
+                  loop->step, loop->span);
+    out->push_back(GuardEmptySerial(loop, converted));
   }
 
   // Convert a conditional. The condition is converted once at the original If
@@ -1483,11 +1504,7 @@ private:
         return a;
       if (info.IsScalar())
         return Call(info.dtype, call->op, {a}, call->span);
-      return EmitBind("reinterpret",
-                      Call(VectorDType(info.dtype, info.Width(lanes_)),
-                           VmiOp(plan.op), {a},
-                           {{"to_dtype", StringImm(TvmDtypeName(info.dtype))}}),
-                      pre);
+      return ReinterpretVector(a, info.dtype, pre);
     }
     if (plan.args.size() == 1) {
       if (info.IsScalar())

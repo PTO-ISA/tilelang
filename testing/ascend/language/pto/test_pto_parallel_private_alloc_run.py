@@ -10,6 +10,8 @@ from testing.ascend.language.pto.test_pto_parallel_private_alloc import (
     float_initializer_kernel,
     float_join_kernel,
     scalar_control_kernel,
+    scalar_overwrite_kernel,
+    slot_reference_kernel,
     private_kernel,
     rejected_kernel,
     cross_kernel,
@@ -141,10 +143,76 @@ def test_fp8_private_array_cast_roundtrip(dtype):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+def _compile_overwrite(kernel):
+    try:
+        return tilelang.compile(kernel, target="pto", out_idx=-1)
+    except RuntimeError as exc:
+        if "PTODSLAstRewriteError: ast_rewrite=True runtime for-loops cannot expose last-iteration-only values yet" in str(exc):
+            pytest.xfail("PTODSL lacks runtime loop live-out support (hw-native-sys/PTOAS#1862)")
+        raise
+
+
+def test_slot_reference_with_lane_condition():
+    kernel = tilelang.compile(slot_reference_kernel("same_vf"), target="pto", out_idx=-1)
+    a = torch.arange(-32, 32, dtype=torch.int32)
+    torch.testing.assert_close(kernel(a.npu()).cpu(), torch.where(a > 0, a + 2, a), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", ["int32", "float32"])
+def test_scalar_array_overwrite_between_units(dtype):
+    kernel = _compile_overwrite(scalar_overwrite_kernel(dtype))
+    for count in (0, 1, 3):
+        a = torch.full((64,), count, dtype=torch.int32)
+        expected = torch.full((128,), 2, dtype=getattr(torch, dtype))
+        if count:
+            expected[64:] = count + 6 if dtype == "int32" else 4.0
+        torch.testing.assert_close(kernel(a.npu()).cpu(), expected, rtol=0, atol=0)
+
+
+def test_next_iteration_reads_last_full_overwrite():
+    @T.prim_func
+    def main(A: T.Tensor((128,), "int32"), Out: T.Tensor((3, 128), "int32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "int32")
+            b = T.alloc_shared((3, 128), "int32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                x = T.alloc_var("int32", init=2)
+                tmp = T.alloc_local((1,), "int32")
+                tmp[0] = 3
+                count = a[0]
+                for row in T.serial(3):
+                    # The only consumer of an inner loop's result is at the
+                    # start of the next outer iteration.
+                    for j in T.Parallel(64):
+                        b[row, j] = x
+                        b[row, j + 64] = tmp[0]
+                    for k in T.serial(count):
+                        for i in T.Parallel(128):
+                            x = a[i] + row * 10 + k
+                            tmp[0] = a[i] - row * 10 - k
+            T.copy(b, Out)
+
+    kernel = _compile_overwrite(main)
+    for count in (0, 1, 3):
+        a = torch.arange(128, dtype=torch.int32)
+        a[0] = count
+        expected = torch.empty((3, 128), dtype=torch.int32)
+        expected[:, :64] = 2
+        expected[:, 64:] = 3
+        if count:
+            for row in (1, 2):
+                offset = (row - 1) * 10 + count - 1
+                expected[row, :64] = a[64:] + offset
+                expected[row, 64:] = a[64:] - offset
+        torch.testing.assert_close(kernel(a.npu()).cpu(), expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("kind", ["var", "array"])
-@pytest.mark.parametrize("n,branch", [(36, False), (64, False), (100, False), (100, True)])
+@pytest.mark.parametrize("n,branch", [(36, False), (64, False), (80, False), (100, False), (100, True), (128, False)])
 def test_cross_unit_values(kind, n, branch):
-    kernel = tilelang.compile(cross_kernel(kind, n, branch), target="pto", out_idx=-1)
+    func = cross_kernel(kind, n, branch)
+    kernel = _compile_overwrite(func) if n == 128 else tilelang.compile(func, target="pto", out_idx=-1)
     a = torch.arange(128, dtype=torch.float32)
     if branch:
         a[1::3] *= -1
