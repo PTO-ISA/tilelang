@@ -678,6 +678,54 @@ def float_initializer_kernel(case):
     return main
 
 
+def shared_initializer_kernel(guarded=False):
+    @T.prim_func
+    def main(A: T.Tensor((128,), "float32"), Out: T.Tensor((256,), "float32"), count: T.int32):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            b = T.alloc_shared((256,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=128):
+                seed = T.bind(a[0] + 1.0)
+                x = T.alloc_var("float32")
+                tmp = T.alloc_local((1,), "float32")
+                if guarded:
+                    if count > 0:
+                        x = seed
+                        tmp[0] = seed
+                    else:
+                        tmp[0] = seed
+                        x = seed
+                else:
+                    x = seed
+                    tmp[0] = seed
+                for _ in T.serial(count):
+                    for i in T.Parallel(67):
+                        if a[i] > 0:
+                            x = x + a[i]
+                        else:
+                            tmp[0] = tmp[0] - 1.0
+                for j in T.Parallel(128):
+                    b[j] = x
+                    b[j + 128] = tmp[0]
+            T.copy(b, Out)
+
+    return main
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_shared_one_lane_initializer(guarded):
+    stages, _ = lower_capture(shared_initializer_kernel(guarded))
+    tx = tvm.tirx
+    mod = stages["vectorize"]
+    groups = [b for b in nodes(mod, tx.Bind) if "group" in getattr(b.value, "annotations", {})]
+    assert len(groups) == (2 if guarded else 1)
+    for broadcast in groups:
+        assert broadcast.value.op.name == "tl.vmi.vbrc" and int(broadcast.value.annotations["group"]) == 1
+        slots = [s.buffer.data for s in nodes(mod, tx.BufferStore) if s.value.same_as(broadcast.var)]
+        assert len(slots) == 2 and not slots[0].same_as(slots[1])
+
+
 def assert_point_initializer(kernel):
     # The private slot must receive the single valid element, repeated across
     # its full width. A scalar splat of a VMI register is invalid.

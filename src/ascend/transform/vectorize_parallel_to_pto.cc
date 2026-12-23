@@ -485,7 +485,8 @@ private:
 
   // Both a region initializer and an in-loop write use the same value
   // plan. The former has at most a Mask1, the latter a chunk/branch mask.
-  Stmt StorePrivateSlot(const Buffer &slot, const ValuePlan &plan) {
+  Stmt StorePrivateSlot(const Buffer &slot, const ValuePlan &plan,
+                        Map<Var, PrimExpr> *broadcasts = nullptr) {
     Array<Stmt> pre;
     // Keep the scalar guard around lazy loads. Join on the vector slot
     // so two literal arms cannot fold into an unsupported scalar float select.
@@ -498,8 +499,22 @@ private:
       return SeqStmt::Flatten(pre, IfThenElse(cond, yes, no));
     }
     auto value = EmitValue(plan, &pre);
-    value = Promote(value, plan.result, ValueKind::kVectorVmi, &pre,
-                    in_unit_ ? "brc" : "init");
+    // Two slots initialized from the same one-lane Bind can share the
+    // unmasked broadcast. Repeating it can exhaust VPTO's layout search
+    // for multi-register values. Never reuse a load or a masked write.
+    if (broadcasts && plan.result.IsPoint() && plan.expr.as<VarNode>()) {
+      Var source = Downcast<Var>(plan.expr);
+      if (auto previous = broadcasts->Get(source)) {
+        value = previous.value();
+      } else {
+        value =
+            Promote(value, plan.result, ValueKind::kVectorVmi, &pre, "init");
+        broadcasts->Set(source, value);
+      }
+    } else {
+      value = Promote(value, plan.result, ValueKind::kVectorVmi, &pre,
+                      in_unit_ ? "brc" : "init");
+    }
     ICHECK_EQ(value.dtype(), slot->dtype);
     PrimExpr mask;
     if (in_unit_) {
@@ -514,13 +529,35 @@ private:
     return SeqStmt::Flatten(pre, BufferStore(slot, value, {Integer(0)}));
   }
 
+  Stmt VisitStmt_(const SeqStmtNode *op) final {
+    if (!in_region_)
+      return StmtExprMutator::VisitStmt_(op);
+    // Only sibling stores can share a definition. Branches, loops and
+    // lazy arms never export their temporaries to another scope.
+    Map<Var, PrimExpr> broadcasts;
+    Array<Stmt> result;
+    for (const Stmt &stmt : op->seq) {
+      if (const auto *store = stmt.as<BufferStoreNode>()) {
+        result.push_back(VisitRegionStore(store, &broadcasts));
+      } else {
+        result.push_back(VisitStmt(stmt));
+      }
+    }
+    return SeqStmt::Flatten(result);
+  }
+
   Stmt VisitStmt_(const BufferStoreNode *op) final {
+    return VisitRegionStore(op, nullptr);
+  }
+
+  Stmt VisitRegionStore(const BufferStoreNode *op,
+                        Map<Var, PrimExpr> *broadcasts) {
     if (!in_region_ || op->predicate.defined())
       return StmtExprMutator::VisitStmt_(op);
     Array<Stmt> pre;
     auto plan = Plan(op->value);
     if (auto slot = promoted_.Get(op->buffer->data))
-      return StorePrivateSlot(slot.value(), plan);
+      return StorePrivateSlot(slot.value(), plan, broadcasts);
     if (storage_.IsOrdinary(op->buffer)) {
       ICHECK(!region_mask_);
       if (pto::CanCopyFP8ToScalar(op))
@@ -1647,21 +1684,23 @@ private:
     return BroadcastToLanes(tag, value, pre, from.kind);
   }
 
-  // A predicate has no direct broadcast. Encode its saved bit as FP32
-  // data, broadcast that element, then compare under the consumer's mask.
+  // A predicate has no direct broadcast. FP16 represents both flag values
+  // exactly and fits 128 lanes in one A5 register. An FP32 flag would split
+  // that mask across registers and can exhaust VPTO's layout search when
+  // combined with masked half-width updates. Only the flag uses this type.
   PrimExpr ExpandPredicate(const PrimExpr &predicate, Array<Stmt> *pre) {
-    const auto f32 = DataType::Float(32);
-    PrimExpr one = ToPoint(make_const(f32, 1.0), pre);
-    PrimExpr zero = ToPoint(make_zero(f32), pre);
-    PrimExpr flag =
-        EmitBind("flag", Call(f32, VmiOp("vsel"), {predicate, one, zero}), pre);
+    const auto flag_type = DataType::Float(16);
+    PrimExpr one = ToPoint(make_const(flag_type, 1.0), pre);
+    PrimExpr zero = ToPoint(make_zero(flag_type), pre);
+    PrimExpr flag = EmitBind(
+        "flag", Call(flag_type, VmiOp("vsel"), {predicate, one, zero}), pre);
     PrimExpr wide =
         BroadcastToLanes("flag_vl", flag, pre, ValueKind::kOneLaneVmi);
     return EmitBind(
         "predicate",
         Call(DataType::Bool(lanes_), VmiOp("vcmps"),
-             {wide, make_zero(f32), in_unit_ ? active_mask_ : shared_mask_,
-              StringImm("ne")}),
+             {wide, make_zero(flag_type),
+              in_unit_ ? active_mask_ : shared_mask_, StringImm("ne")}),
         pre);
   }
 

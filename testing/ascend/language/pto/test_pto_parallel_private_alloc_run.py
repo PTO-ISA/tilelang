@@ -10,6 +10,7 @@ from testing.ascend.language.pto.test_pto_parallel_private_alloc import (
     float_initializer_kernel,
     float_join_kernel,
     scalar_control_kernel,
+    shared_initializer_kernel,
     scalar_overwrite_kernel,
     slot_reference_kernel,
     private_kernel,
@@ -501,3 +502,97 @@ def test_one_lane_update(case):
         elif flag > 0:
             expected.fill_(7)
         assert torch.equal(kernel(a.npu()).cpu(), expected)
+
+
+@pytest.mark.parametrize("kind", ["var", "array"])
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
+def test_one_lane_masked_tail(kind, dtype):
+    @T.prim_func
+    def main(A: T.Tensor((256,), dtype), Out: T.Tensor((128,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((256,), dtype)
+            b = T.alloc_shared((128,), dtype)
+            T.copy(A, a)
+            with T.SimdVF(lanes=128):
+                m = T.bind(a[0] + T.Cast(dtype, 1))
+                if kind == "var":
+                    x = T.alloc_var(dtype, init=m)
+                    if m > 0:
+                        for i in T.Parallel(129):
+                            if a[i] > 0:
+                                x = a[i]
+                    else:
+                        x = m + T.Cast(dtype, 2)
+                    for j in T.Parallel(128):
+                        b[j] = x
+                else:
+                    tmp = T.alloc_local((1,), dtype)
+                    tmp[0] = m
+                    if m > 0:
+                        for i in T.Parallel(129):
+                            if a[i] > 0:
+                                tmp[0] = a[i]
+                    else:
+                        tmp[0] = m + T.Cast(dtype, 2)
+                    for j in T.Parallel(128):
+                        b[j] = tmp[0]
+            T.copy(b, Out)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=-1)
+    for first, tail in [(3, 7), (3, -2), (3, 0), (0, -2), (-1, 7), (-3, 7)]:
+        a = (torch.arange(256) % 23 - 11).to(getattr(torch, dtype))
+        a[0], a[128] = first, tail
+        expected = torch.full_like(a[:128], first + 3)
+        if first + 1 > 0:
+            expected = torch.where(a[:128] > 0, a[:128], first + 1)
+            # Only lane zero can be updated by the second iteration.
+            if tail > 0:
+                expected[0] = tail
+        torch.testing.assert_close(kernel(a.npu()).cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_one_lane_independent_slots(guarded):
+    kernel = tilelang.compile(shared_initializer_kernel(guarded), target="pto", out_idx=1)
+    a = torch.arange(128, dtype=torch.float32) - 21
+    for count in (0, 1, 3):
+        x = torch.full_like(a, a[0] + 1)
+        tmp = x.clone()
+        x[:67] += count * a[:67].clamp_min(0)
+        tmp[:67] -= count * (a[:67] <= 0)
+        torch.testing.assert_close(kernel(a.npu(), count).cpu(), torch.cat([x, tmp]), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_one_lane_mask_mixed_slots(dtype):
+    @T.prim_func
+    def main(A: T.Tensor((128,), "float32"), Out: T.Tensor((256,), "float32")):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), "float32")
+            b = T.alloc_shared((256,), "float32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=128):
+                above = T.bind(a[0] > 1.0)
+                x = T.alloc_var("float32", init=a[0])
+                tmp = T.alloc_local((1,), dtype)
+                tmp[0] = T.Cast(dtype, 2)
+                if above:
+                    for i in T.Parallel(67):
+                        x = a[i]
+                        tmp[0] = T.Cast(dtype, 7)
+                for j in T.Parallel(128):
+                    b[j] = x
+                    b[j + 128] = T.Cast("float32", tmp[0])
+            T.copy(b, Out)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=-1)
+    # Both inputs round to 1 in FP16. The comparison and the FP32 slot must
+    # retain the original precision even when the predicate has narrow users.
+    for value in (1.0001, 0.9999):
+        a = torch.arange(128, dtype=torch.float32)
+        a[0] = value
+        expected = torch.cat([torch.full_like(a, value), torch.full_like(a, 2)])
+        if value > 1:
+            expected[:67] = a[:67]
+            expected[128:195] = 7
+        torch.testing.assert_close(kernel(a.npu()).cpu(), expected, rtol=0, atol=0)
