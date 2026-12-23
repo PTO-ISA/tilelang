@@ -49,6 +49,30 @@ except Exception:
     traceback.print_exc()
     sys.exit(2)
 
+
+def _has_cross_iteration_copy(op, in_vf=False):
+    """Find VF loops yielding the induction variable or another carry unchanged.
+
+    Bisheng loop unrotation can replace these values with the next iteration's
+    values, even clobbering the initial value when the loop does not execute.
+    Inspect SSA uses, since both PTODSL and the user can introduce temporaries.
+    """
+    in_vf = in_vf or op.name == "pto.vecscope"
+    if in_vf and op.name in ("scf.for", "scf.while") and len(op.results):
+        is_for = op.name == "scf.for"
+        body = op.regions[0 if is_for else 1].blocks[0]  # for body or while after-region
+        args = list(body.arguments)
+        carried = args[1:] if is_for else args  # induction variable precedes iter_args
+        for dest, value in zip(carried, list(body.operations)[-1].operands):
+            while getattr(value.owner, "name", None) == "builtin.unrealized_conversion_cast" and len(value.owner.operands) == 1:
+                value = value.owner.operands[0]
+            if value in args and value != dest:
+                return True
+    return any(
+        _has_cross_iteration_copy(child.operation, in_vf) for region in op.regions for block in region.blocks for child in block.operations
+    )
+
+
 try:
     kernels = []
     for kernel_name in kernel_names:
@@ -58,14 +82,19 @@ try:
         kernels.append(kernel)
 
     if len(kernels) == 1:
-        pto_text = kernels[0].compile().mlir_text()
+        artifact = kernels[0].compile()
+        pto_text = artifact.mlir_text()
+        mlir_module = artifact.mlir_module() if "scf.for" in pto_text or "scf.while" in pto_text else None
     else:
         from ptodsl import pto
 
         merge_jit_modules = getattr(pto, "merge_jit_modules", None)
         if not callable(merge_jit_modules):
             raise RuntimeError("PTO multi-kernel JIT requires ptodsl.pto.merge_jit_modules from ptoas-vmi 0.1.4 or newer")
-        pto_text = str(merge_jit_modules(*kernels))
+        mlir_module = merge_jit_modules(*kernels)
+        pto_text = str(mlir_module)
+    if mlir_module is not None and _has_cross_iteration_copy(mlir_module.operation):
+        print("tilelang.pto.cross_iteration_copy")
     out_path.write_text(pto_text, encoding="utf-8")
 except Exception:
     traceback.print_exc()

@@ -78,8 +78,8 @@ def compile_ptodsl_to_pto(
     src_path: str | Path,
     out_path: str | Path,
     verbose: bool = False,
-) -> None:
-    """Lower one PTODSL module to MLIR text.
+) -> bool:
+    """Lower PTODSL to MLIR and report whether a VF loop copies a carry or IV.
 
     ptodsl_compile.py runs in a subprocess so the DSL's tracing globals
     (pto.init_core and friends) never enter this interpreter.
@@ -110,6 +110,7 @@ def compile_ptodsl_to_pto(
             f"Command: {' '.join(command)}\n"
             f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         )
+    return "tilelang.pto.cross_iteration_copy" in result.stdout.splitlines()
 
 
 def run_ptoas(
@@ -118,8 +119,17 @@ def run_ptoas(
     pto_arch: str,
     pto_flags: list[str],
     verbose: bool = False,
+    *,
+    cross_iteration_copy: bool = False,
 ) -> None:
     """Assemble the MLIR text into a device fat object."""
+    if cross_iteration_copy and pto_arch == "a5":
+        # Avoid incorrect loop live-outs on A5. Respect explicit compiler options.
+        vpto = "--pto-backend=vpto" in pto_flags or any(
+            flag == "--pto-backend" and value == "vpto" for flag, value in zip(pto_flags, pto_flags[1:])
+        )
+        if vpto and not any("-cce-aicore-loop-unrotate" in flag for flag in pto_flags):
+            pto_flags = [*pto_flags, "--mllvm=-cce-aicore-loop-unrotate=false"]
     command = ["ptoas", f"--pto-arch={pto_arch}", *pto_flags, str(pto_path), "-o", str(fatobj_path)]
     if verbose:
         print(f"PTO compile command: {' '.join(command)}")
@@ -198,6 +208,7 @@ def toolchain_stamp() -> dict[str, str]:
         raise RuntimeError("Cannot find the ptoas assembler. Install ptoas-vmi and make sure `ptoas` is on PATH.")
     return {
         "ptoas": _ptoas_version(ptoas_path),
+        "vf_loop_policy": "disable-unrotate-on-cross-iteration-copy-v1",
         "cann": _cann_identity(),
         "bisheng": bisheng.get_bisheng_version(),
     }
@@ -239,8 +250,8 @@ def compile_ptodsl_to_aibin(
         so_path = work / "lib_kernel.so"
 
         kernel_names = parse_pto_kernel_names(ptodsl_source)
-        compile_ptodsl_to_pto(ptodsl_source, kernel_names, source_path, pto_path, verbose)
-        run_ptoas(pto_path, fatobj_path, pto_arch, pto_flags, verbose)
+        cross_copy = compile_ptodsl_to_pto(ptodsl_source, kernel_names, source_path, pto_path, verbose)
+        run_ptoas(pto_path, fatobj_path, pto_arch, pto_flags, verbose, cross_iteration_copy=cross_copy)
         bisheng_fatobj_link(fatobj_path, so_path, verbose)
         return extract_aicore_binary(so_path)
     except Exception:
