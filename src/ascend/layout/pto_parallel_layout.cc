@@ -7,12 +7,14 @@
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/tirx/analysis.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include <limits>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -63,14 +65,28 @@ public:
     Map<Var, PrimExpr> bind_env;
   };
   std::vector<Access> accesses;
+  std::unordered_set<const VarNode *> local_writes;
+
+  // Axis selection sees only the loop. Local slots have no UB stride.
+  // Verify checks their owning allocation, access view and final VF width.
+  static bool IsLocalSlot(const Buffer &buffer) {
+    return (buffer.scope() == "local.var" || buffer.scope() == "local") &&
+           buffer->dtype.is_scalar() && buffer->shape.size() == 1 &&
+           is_one(buffer->shape[0]);
+  }
 
   void VisitStmt_(const BufferStoreNode *op) final {
-    accesses.push_back({op->buffer, op->indices, /*is_write=*/true, bind_env_});
+    if (IsLocalSlot(op->buffer))
+      local_writes.insert(op->buffer->data.get());
+    else
+      accesses.push_back(
+          {op->buffer, op->indices, /*is_write=*/true, bind_env_});
     tirx::StmtExprVisitor::VisitStmt_(op);
   }
   void VisitExpr_(const BufferLoadNode *op) final {
-    accesses.push_back(
-        {op->buffer, op->indices, /*is_write=*/false, bind_env_});
+    if (!IsLocalSlot(op->buffer))
+      accesses.push_back(
+          {op->buffer, op->indices, /*is_write=*/false, bind_env_});
     tirx::StmtExprVisitor::VisitExpr_(op);
   }
   void VisitStmt_(const BindNode *op) final {
@@ -126,11 +142,20 @@ int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
                          std::string *why) {
   PtoAccessCollector collector;
   collector(root->body);
+  ScalarSlotPredicate is_scalar_slot = [&](const Buffer &buffer) {
+    return PtoAccessCollector::IsLocalSlot(buffer) &&
+           !collector.local_writes.count(buffer->data.get());
+  };
 
   auto candidate_ok = [&](bool select_inner) -> bool {
     const int64_t sel_extent = select_inner ? N : M;
     const Var &sel_var = select_inner ? jv : iv;
     const Var &kept_var = select_inner ? iv : jv;
+    ScalarOffsetPredicate is_scalar_offset = [&](const Var &,
+                                                 const PrimExpr &rhs) {
+      return !UsesVar(rhs,
+                      [&](const VarNode *v) { return v == sel_var.get(); });
+    };
     const int64_t kept_extent = select_inner ? M : N;
     // A non-divisible extent is padded to P = ceil(E/L)*L when the
     // fragment is built; the candidate proof below works over the padded
@@ -159,7 +184,8 @@ int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
       for (const auto &idx : access.indices) {
         Optional<PrimExpr> opt;
         try {
-          opt = ResolveIndexAliases(idx, access.bind_env);
+          opt = ResolveIndexAliases(idx, access.bind_env, is_scalar_slot,
+                                    is_scalar_offset);
         } catch (const PtoAnalysisError &err) {
           *why = err.what();
           return false;
@@ -176,7 +202,7 @@ int PtoRequiredVectorDim(const For &root, const Var &iv, const Var &jv,
         resolved.push_back(opt.value());
       }
       for (const auto &idx : resolved) {
-        if (!IsSupportedAddressExpr(idx)) {
+        if (!IsSupportedAddressExpr(idx, is_scalar_slot)) {
           std::ostringstream oss;
           oss << "buffer `" << access.buffer->name
               << "`: address expression contains a loaded value or an "

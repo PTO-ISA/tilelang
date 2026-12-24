@@ -820,8 +820,8 @@ def test_unsupported_control_flow_is_rejected(kind, diagnostic):
 
 
 @pytest.mark.pto
-def test_per_lane_scalar_inside_a_unit_is_rejected():
-    E, lanes = 150, 64
+def test_per_lane_scalar_inside_a_unit_uses_masked_writeback():
+    E, lanes = 192, 64
 
     @T.prim_func
     def main(S: T.Tensor((E,), "float32"), Y: T.Tensor((E,), "float32")):
@@ -830,15 +830,16 @@ def test_per_lane_scalar_inside_a_unit_is_rejected():
             y = T.alloc_shared((E,), "float32")
             T.copy(S, s)
             with T.SimdVF(lanes=lanes):
-                for i in T.Parallel(E):
+                for i in T.Parallel(150):
                     t = T.alloc_var("float32")
                     t = s[i]
                     y[i] = t
             T.copy(y, Y)
 
-    _, error = _lower_capture(main, expect_error=True)
-    assert error is not None, "a per-lane scalar must be rejected"
-    assert "only UB (shared/shared.dyn) accesses are supported" in str(error), f"expected the scope diagnostic, got: {error}"
+    stages, _ = _lower_capture(main)
+    calls = _vmi_calls(stages["vectorize"])
+    assert len(calls["tl.vmi.vsel"]) == 1
+    assert calls["tl.vmi.vsel"][0].args[0].same_as(calls["tl.vmi.vstore"][0].args[3])
 
 
 def _view_over_bound_pointer(func, tag="alias"):

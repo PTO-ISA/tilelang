@@ -1140,7 +1140,7 @@ def test_vmi_allocation_table_resets_between_functions():
     # The unmarked local.var in the next function reuses the same data Var and
     # must not inherit the register-array category from the first function.
     assert "regs_tl_slot" not in plain_section
-    assert "= 7" in plain_section
+    assert "= pto.const(7, dtype=pto.si32)" in plain_section
 
 
 def _plain_array_buffer(shape=(2,), dtype="int32x64", name="plain_regs"):
@@ -1595,3 +1595,21 @@ def test_deep_scalar_expression_chain_is_classified_linearly():
     source = _raw_source(tirx.Evaluate(tirx.call_intrin("int32", _Op("tl.vmi.vci"), expr)), (x,))
     # The scalar bridge proves one classification of the 200-deep chain.
     assert "pto.vmi.vinterpret_cast(pto.vmi.vci(pto.cast(" in source
+
+
+@pytest.mark.parametrize("dtype,pto_type", [("float8_e4m3fn", "f8e4m3"), ("float8_e5m2", "f8e5m2")])
+def test_handwritten_vbrc_fp8_literal(dtype, pto_type):
+    fp8 = getattr(T, dtype)
+
+    @T.prim_func
+    def main(B: T.Tensor((64,), dtype)):
+        with T.Kernel(1):
+            b = T.alloc_shared((64,), dtype)
+            with T.SimdVF(lanes=64):
+                mask = T.vmi.create_mask(64, size=64)
+                value = T.vmi.vbrc(fp8(1.5), size=64)
+                T.vmi.vstore(value, b[0], mask)
+            T.copy(b, B)
+
+    line = _one(_kernel_source(main), "pto.vmi.vbrc(")
+    assert "pto.vmi.vbrc(pto.const(float.fromhex('0x1.8p+0')" in line and f"dtype=pto.{pto_type}" in line

@@ -36,6 +36,12 @@ def floor_divmod_kernel(dtype, divisor, lanes, operand_mode="repeated", *, exten
                     elif operand_mode == "uniform":
                         y[0, i] = x[0] // d[0]
                         y[1, i] = x[0] % d[0]
+                    elif operand_mode == "private_overwritten":
+                        slot = T.alloc_local((1,), dtype)
+                        slot[0] = x[i]
+                        y[0, i] = slot[0] // d[i]
+                        slot[0] = slot[0] + 1
+                        y[1, i] = slot[0] % d[i]
                     elif operand_mode == "bound":
                         lhs = x[i]
                         rhs = d[i]
@@ -52,10 +58,10 @@ def floor_divmod_kernel(dtype, divisor, lanes, operand_mode="repeated", *, exten
 
 
 @pytest.mark.pto
-@pytest.mark.parametrize("operand_mode", ["repeated", "bound", "overwritten"])
+@pytest.mark.parametrize("operand_mode", ["repeated", "bound", "overwritten", "private_overwritten"])
 def test_floor_divmod_shares_division_for_unchanged_operands(operand_mode):
     mod = vectorized(floor_divmod_kernel("int32", None, 64, operand_mode))
-    if operand_mode == "overwritten":
+    if operand_mode in ("overwritten", "private_overwritten"):
         assert not calls(mod, "tl.vmi.vfloordivmod")
         assert len(calls(mod, "tl.vmi.vfloordiv")) == 1
         assert len(calls(mod, "tl.vmi.vfloormod")) == 1

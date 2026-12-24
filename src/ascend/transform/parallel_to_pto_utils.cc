@@ -776,12 +776,11 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
   return mapping;
 }
 
-MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
-                                 const Array<PrimExpr> &indices, bool is_write,
-                                 const Var &loop_var,
-                                 const PtoInverseMapping &mapping,
-                                 arith::Analyzer *analyzer,
-                                 const Map<Var, PrimExpr> &bind_env) {
+MemoryAccess AnalyzeBufferAccess(
+    const Buffer &buffer, const Array<PrimExpr> &indices, bool is_write,
+    const Var &loop_var, const PtoInverseMapping &mapping,
+    arith::Analyzer *analyzer, const ValueScope &values,
+    const Map<Var, PrimExpr> &bind_env, const ParallelStorageQuery *storage) {
   MemoryAccess access;
   access.buffer = buffer;
   access.elem_dtype = buffer->dtype;
@@ -798,9 +797,19 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
   // cross a same-point store and wrongly cancel (the loaded value and the
   // current buffer state differ). A point store can already have a
   // verified scalar SSA index, which its caller keeps out of this map.
+  ScalarSlotPredicate is_scalar_slot = [&](const Buffer &slot) {
+    return storage && storage->IsOrdinary(slot) &&
+           !storage->IsPromoted(slot->data);
+  };
+  ScalarOffsetPredicate is_scalar_offset = [&](const Var &var,
+                                               const PrimExpr &) {
+    auto info = values.Lookup(var);
+    return info && info->IsScalar();
+  };
   Array<PrimExpr> resolved;
   for (const auto &idx : indices) {
-    auto opt = ResolveIndexAliases(idx, bind_env);
+    auto opt =
+        ResolveIndexAliases(idx, bind_env, is_scalar_slot, is_scalar_offset);
     if (!opt.has_value()) {
       std::ostringstream oss;
       oss << "buffer `" << buffer->name
@@ -815,7 +824,7 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
   // nodes; opaque calls in addresses have no lowering rule and would be
   // silently collapsed to one evaluation per chunk.
   for (const auto &idx : resolved) {
-    if (!IsSupportedAddressExpr(idx)) {
+    if (!IsSupportedAddressExpr(idx, is_scalar_slot)) {
       std::ostringstream oss;
       oss << "buffer `" << buffer->name
           << "`: address expression contains a loaded value or an "
@@ -924,6 +933,21 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
          "(data_offset == start + lane over the full lane range) or "
          "lane-uniform; only these two patterns are supported";
   throw PtoAnalysisError(oss.str());
+}
+
+void CheckBroadcastDType(DataType dtype, const std::string &context) {
+  bool supported = IsSupportedElementDType(dtype) &&
+                   (dtype.is_int() || dtype.is_uint() || IsPointFloat(dtype) ||
+                    IsSupportedFloat8(dtype));
+  ICHECK(supported)
+      << "PTO Parallel unsupported scalar-to-vector broadcast dtype " << dtype
+      << " for " << context;
+}
+
+void CheckBroadcastValue(ValueInfo info, const char *context) {
+  if (!info.IsScalar())
+    return;
+  CheckBroadcastDType(info.dtype, context);
 }
 
 bool IsSupportedElementDType(DataType dtype) {
@@ -1328,6 +1352,7 @@ PtoRegionScan ScanPtoRegion(const Stmt &region) {
     void VisitExpr_(const CallNode *op) final {
       Call call = GetRef<Call>(op);
       scan_->has_vmi_op |= IsVmiCall(call);
+      scan_->has_simd_op |= IsExplicitSIMDCall(call);
       scan_->has_tile_op_in_expression |= RecordTileOp(call);
       StmtExprVisitor::VisitExpr_(op);
     }
@@ -1547,15 +1572,18 @@ void PlanBitOp(ValuePlan &plan, PtoBitOp bit) {
   }
 }
 
+enum class AnalysisMode { kCompute, kMetadata, kInfer };
+
 ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
-                           bool metadata) {
+                           AnalysisMode mode) {
+  const bool compute = mode == AnalysisMode::kCompute;
   ValuePlan plan(expr);
   auto &result = plan.result;
   DataType dtype = expr.dtype();
   if (expr.as<IntImmNode>() || expr.as<FloatImmNode>())
     return plan;
   if (expr.as<StringImmNode>()) {
-    if (!metadata)
+    if (compute)
       throw ValueError("expression", "string constants are metadata-only; they "
                                      "cannot appear in computation values");
     return plan;
@@ -1580,14 +1608,21 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
     return plan;
   }
   if (const auto *load = expr.as<BufferLoadNode>()) {
+    if (ctx.storage && ctx.storage->IsOrdinary(load->buffer)) {
+      if (mode != AnalysisMode::kInfer)
+        ctx.storage->CheckSlot(load->buffer, load->indices, ctx.analyzer,
+                               ctx.bind_env);
+      result.kind = ctx.storage->Kind(load->buffer->data);
+      return plan;
+    }
     // Index arithmetic is analyzed only as an address. A single float
     // load can stay scalar until a VMI consumer needs it. FP8 cannot.
     if (IsSupportedFloat8(dtype))
       result.kind = ValueKind::kOneLaneVmi;
     if (ctx.mapping.logical_extent) {
-      auto access =
-          AnalyzeBufferAccess(load->buffer, load->indices, false, ctx.loop_var,
-                              ctx.mapping, ctx.analyzer, ctx.bind_env);
+      auto access = AnalyzeBufferAccess(load->buffer, load->indices, false,
+                                        ctx.loop_var, ctx.mapping, ctx.analyzer,
+                                        ctx.values, ctx.bind_env, ctx.storage);
       if (!UsePointLoad(load->buffer, ctx.mapping.logical_extent)) {
         if (access.pattern == AccessPattern::kContinuous)
           result.kind = ValueKind::kVectorVmi;
@@ -1605,7 +1640,7 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
   plan.args.reserve(2);
   auto operand = [&](const PrimExpr &arg) {
     const auto &child =
-        plan.args.emplace_back(AnalyzeValueImpl(arg, ctx, metadata));
+        plan.args.emplace_back(AnalyzeValueImpl(arg, ctx, mode));
     if (child.result.lane_use() == LaneUse::kVarying || result.IsScalar())
       result.kind = child.result.kind;
   };
@@ -1616,7 +1651,7 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
   };
   if (const auto *cast = expr.as<CastNode>()) {
     operand(cast->value);
-    if (!metadata) {
+    if (compute) {
       CastContext context{result.IsScalar() ? CastValueKind::kScalar
                                             : CastValueKind::kVectorVmi,
                           result.Width(ctx.mapping.lanes)};
@@ -1628,16 +1663,22 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
     return plan;
   }
   if (const auto *sel = expr.as<SelectNode>()) {
-    if (!metadata && dtype.is_bool())
+    if (compute && dtype.is_bool())
       throw ValueError("type", "a bool-valued Select has no vreg lowering");
     operand(sel->condition);
     binary(sel->true_value, sel->false_value, "vsel");
+    if (compute && !result.IsScalar() && IsSupportedFloat8(dtype)) {
+      for (size_t i : {1U, 2U}) {
+        const auto &arm = plan.args[i];
+        CheckBroadcastValue(arm.result, "Parallel Select arm");
+      }
+    }
     return plan;
   }
   PrimExpr lhs, rhs;
   if (auto *rel = MatchRelational(expr, &lhs, &rhs)) {
     binary(lhs, rhs, nullptr);
-    if (!metadata)
+    if (compute)
       PlanComparison(plan, rel->cmp);
     return plan;
   }
@@ -1648,7 +1689,7 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
       auto *max = expr.as<MaxNode>();
       binary(max->a, max->b, nullptr);
     }
-    if (!metadata)
+    if (compute)
       PlanMinMax(plan, ctx.relaxed_minmax);
     return plan;
   }
@@ -1659,7 +1700,7 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
                          "tirx.if_then_else expects three operands");
       operand(call->args[0]);
       const auto condition = plan.args.front().result;
-      if (!condition.IsScalar())
+      if (mode != AnalysisMode::kInfer && !condition.IsScalar())
         throw PtoAnalysisError(
             std::string("lazy tirx.if_then_else requires Scalar Bool, got ") +
             (condition.IsPoint() ? "Mask1" : "MaskVL") +
@@ -1672,11 +1713,11 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
     const auto *op = call->op.as<OpNode>();
     const std::string name = op ? std::string(op->name) : "call";
     if (bit != PtoBitOp::kNone) {
-      if (!metadata)
+      if (compute)
         CheckPtoBitOp(GetRef<Call>(call), bit);
       for (const auto &arg : call->args)
         operand(arg);
-      if (!metadata)
+      if (compute)
         PlanBitOp(plan, bit);
     } else if (const char *mask = MaskLogicVmiOpName(name)) {
       if (!dtype.is_bool())
@@ -1690,7 +1731,7 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
     } else if (const char *unary = VectorUnaryVmiOpName(name)) {
       if (call->args.size() != 1U)
         throw ValueError("expression", name + " expects exactly one operand");
-      if (!metadata && !IsSupportedVectorUnaryOp(name, call->args[0].dtype())) {
+      if (compute && !IsSupportedVectorUnaryOp(name, call->args[0].dtype())) {
         std::ostringstream msg;
         msg << name << " vectorization does not support "
             << call->args[0].dtype()
@@ -1713,7 +1754,8 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
   else if (const auto *n = expr.as<NotNode>()) {
     operand(n->a);
     plan.op = "vnot";
-  } else if (const auto *n = expr.as<ModNode>(); n && metadata) {
+  } else if (const auto *n = expr.as<ModNode>();
+             n && mode == AnalysisMode::kMetadata) {
     binary(n->a, n->b, nullptr);
   } else {
     if (const auto *n = expr.as<AddNode>())
@@ -1733,7 +1775,7 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
       throw ValueError("expression", "unsupported expression node `" +
                                          key.substr(key.rfind('.') + 1) + "`");
     }
-    if (!metadata)
+    if (compute)
       CheckArithmetic(plan.op, result);
   }
   return plan;
@@ -1741,14 +1783,19 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
 
 } // namespace
 
+ValueKind InferValueKind(const PrimExpr &expr, const ValueContext &ctx) {
+  return AnalyzeValueImpl(expr, ctx, AnalysisMode::kInfer).result.kind;
+}
+
 ValuePlan AnalyzeValue(const PrimExpr &expr, const ValueContext &ctx) {
-  return AnalyzeValueImpl(expr, ctx, false);
+  return AnalyzeValueImpl(expr, ctx, AnalysisMode::kCompute);
 }
 
 bool IsScalarMetadata(const PrimExpr &expr, const ValueContext &ctx,
                       std::string *reason) {
   try {
-    return AnalyzeValueImpl(expr, ctx, true).result.IsScalar();
+    return AnalyzeValueImpl(expr, ctx, AnalysisMode::kMetadata)
+        .result.IsScalar();
   } catch (const PtoAnalysisError &e) {
     *reason = e.what();
     return false;

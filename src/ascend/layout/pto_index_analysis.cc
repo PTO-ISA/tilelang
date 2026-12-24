@@ -5,6 +5,7 @@
  */
 
 #include "pto_index_analysis.h"
+#include <tvm/arith/analyzer.h>
 
 #include <tvm/ir/op.h>
 #include <tvm/tirx/op.h>
@@ -13,6 +14,7 @@
 #include <functional>
 #include <limits>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 
 namespace tvm {
@@ -76,8 +78,10 @@ std::pair<int64_t, int64_t> CheckedPtoPadding(int64_t extent, int64_t lanes) {
   return {pad, padded};
 }
 
-Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
-                                       const Map<Var, PrimExpr> &bind_env) {
+Optional<PrimExpr>
+ResolveIndexAliases(const PrimExpr &index, const Map<Var, PrimExpr> &bind_env,
+                    const ScalarSlotPredicate &is_scalar_slot,
+                    const ScalarOffsetPredicate &is_scalar_offset) {
   if (bind_env.empty()) {
     return index;
   }
@@ -109,32 +113,35 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
     PostOrderVisit(expr, [&](const ObjectRef &) { ++nodes; });
     return nodes;
   };
-  bool exhausted = true;
-  std::function<bool(PrimExpr &, int)> resolve = [&](PrimExpr &expr,
-                                                     int depth) -> bool {
-    if (depth > kMaxDepth) {
-      exhausted = false;
-      return false;
-    }
+  // A captured offset stays an SSA value. Follow its dependencies for
+  // validation only, sharing the alias budget with coordinate expansion.
+  std::unordered_set<const VarNode *> offsets;
+  int steps = 0;
+  std::function<bool(PrimExpr &)> resolve = [&](PrimExpr &expr) -> bool {
     const VarNode *found = nullptr;
     PostOrderVisit(expr, [&](const ObjectRef &node) {
-      if (found == nullptr) {
-        if (auto *var_node = node.as<VarNode>()) {
-          if (bind_env.count(GetRef<Var>(var_node))) {
-            found = var_node;
-          }
-        }
-      }
+      const auto *var = node.as<VarNode>();
+      if (!found && var && !offsets.count(var) &&
+          bind_env.count(GetRef<Var>(var)))
+        found = var;
     });
-    if (found == nullptr) {
+    if (!found)
       return true;
-    }
-    // Check the definition *before* substituting; a load-valued
-    // definition reached through any alias depth is rejected.
-    const PrimExpr &def = bind_env[GetRef<Var>(found)];
-    if (!def_is_pure_coordinate(def)) {
-      exhausted = false;
+    if (++steps > kMaxDepth)
       return false;
+
+    Var var = GetRef<Var>(found);
+    PrimExpr def = bind_env[var];
+    if (!def_is_pure_coordinate(def)) {
+      // Validate every nested source before hiding it behind the saved Var.
+      // An integer scalar computed from a UB read is still an indirect index.
+      if (!is_scalar_offset ||
+          !(var.dtype().is_int() || var.dtype().is_uint()) || !resolve(def) ||
+          !IsSupportedAddressExpr(def, is_scalar_slot) ||
+          !is_scalar_offset(var, def))
+        return false;
+      offsets.insert(found);
+      return resolve(expr);
     }
     expr = SubstituteVar(expr, found, def);
     if (count_nodes(expr) > kMaxNodes) {
@@ -145,11 +152,11 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
              "(e.g. doubling definitions like x = y + y)";
       throw PtoAnalysisError(oss.str());
     }
-    return resolve(expr, depth + 1);
+    return resolve(expr);
   };
   PrimExpr result = index;
   try {
-    if (!resolve(result, 0) || !exhausted) {
+    if (!resolve(result)) {
       return Optional<PrimExpr>();
     }
   } catch (const ffi::Error &err) {
@@ -200,17 +207,20 @@ bool IsSupportedScalarCall(const CallNode *op) {
          op->op.same_as(builtin::shift_right());
 }
 
-bool IsSupportedAddressExpr(const PrimExpr &expr) {
+bool IsSupportedAddressExpr(const PrimExpr &expr,
+                            const ScalarSlotPredicate &is_scalar_slot) {
   // Addresses may contain coordinate arithmetic, constants, casts
   // and pure intrinsics — anything whose per-chunk evaluation is
   // equivalent. Opaque/extern calls (call_extern is kOpaque in TVM) have
   // no lowering rule; evaluating them once per chunk instead of per
   // logical point changes the program, so they are rejected. A load
-  // inside an index makes the address data-dependent: the alias resolver
-  // already rejects Bind-introduced loaded indices, and a direct load
-  // must follow the same rule.
+  // in an index must be invariant across the unit, including after
+  // expansion of Bind aliases.
   class AddressCheck : public ExprVisitor {
   public:
+    explicit AddressCheck(const ScalarSlotPredicate &is_scalar_slot)
+        : is_scalar_slot(is_scalar_slot) {}
+    const ScalarSlotPredicate &is_scalar_slot;
     bool supported = true;
     void VisitExpr_(const CallNode *op) final {
       if (!supported) {
@@ -229,10 +239,19 @@ bool IsSupportedAddressExpr(const PrimExpr &expr) {
       }
       supported = false;
     }
-    void VisitExpr_(const BufferLoadNode *) final { supported = false; }
+    void VisitExpr_(const BufferLoadNode *load) final {
+      // Only an ordinary scalar slot is invariant across this Parallel.
+      // Keep the read at its use so a serial update changes the next base.
+      supported &=
+          is_scalar_slot && is_scalar_slot(load->buffer) &&
+          (load->dtype.is_int() || load->dtype.is_uint()) &&
+          (!load->predicate.defined() ||
+           is_one(arith::Analyzer().Simplify(load->predicate.value()))) &&
+          load->indices.size() == 1 && is_zero(load->indices[0]);
+    }
     void VisitExprDefault_(const ffi::Object *) final { /* fine */ }
   };
-  AddressCheck checker;
+  AddressCheck checker(is_scalar_slot);
   checker(expr);
   return checker.supported;
 }

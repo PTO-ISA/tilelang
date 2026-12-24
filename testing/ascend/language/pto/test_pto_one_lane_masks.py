@@ -151,7 +151,7 @@ def test_point_cast_rejects_unknown_annotation():
         _lower_capture(cast_kernel("inside", "invalid", False))
 
 
-def test_mask_cannot_update_scalar_between_units():
+def test_mask_promotes_scalar_between_units():
     @T.prim_func
     def main(Y: T.Tensor((128,), "int32"), a: T.float32, k: T.int32):
         with T.Kernel(1):
@@ -168,8 +168,9 @@ def test_mask_cannot_update_scalar_between_units():
                     y[64 + j] = counter
             T.copy(y, Y)
 
-    with pytest.raises(tvm.error.InternalError, match="VerifyParallelToPTO.*counter.*only UB"):
-        _lower_capture(main)
+    ops, _ = lower_ops(main)
+    assert [op.dtype.lanes for op in ops["tl.vmi.vsel"]] == [1, 1]
+    assert any("group" in b.annotations for b in ops["tl.vmi.vbrc"])
 
 
 def nested_kernel(mode):

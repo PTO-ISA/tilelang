@@ -15,6 +15,7 @@
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt.h>
 
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -27,6 +28,14 @@ using ffi::Map;
 using ffi::Optional;
 using tirx::Var;
 using tirx::VarNode;
+
+// Layout checks the candidate in its loop. Verify and Vectorize also
+// require a proven ordinary scalar allocation in the enclosing VF.
+using ScalarSlotPredicate = std::function<bool(const tirx::Buffer &)>;
+// Layout checks the resolved RHS against the candidate axis. The consumers
+// check the saved value's representation in their lexical ValueScope.
+using ScalarOffsetPredicate =
+    std::function<bool(const Var &, const PrimExpr &)>;
 
 /*! Error type thrown by the shared analysis on unsupported input; both
  * passes translate it into their own diagnostics. */
@@ -42,8 +51,10 @@ PrimExpr SubstituteVar(const PrimExpr &expr, const VarNode *from, PrimExpr to);
  * visited set (cycle-safe) and a depth guard that *rejects* instead of
  * silently stopping. Returns nullopt when a chain exceeds the
  * resolution limit; the caller must reject the access. */
-Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
-                                       const Map<Var, PrimExpr> &bind_env);
+Optional<PrimExpr>
+ResolveIndexAliases(const PrimExpr &index, const Map<Var, PrimExpr> &bind_env,
+                    const ScalarSlotPredicate &is_scalar_slot = {},
+                    const ScalarOffsetPredicate &is_scalar_offset = {});
 
 // Only the view fields used to compute this address. For example, [0, j]
 // does not use stride[0] or the trailing shape of a compact 2D view.
@@ -56,11 +67,13 @@ bool IsSupportedScalarCall(const tirx::CallNode *op);
 
 /*! Check whether an address/index expression only uses supported
  * nodes: coordinate arithmetic over loop/bound vars, constants,
- * casts and pure intrinsics are allowed; loads inside the index
+ * casts and pure intrinsics are allowed. A verified ordinary integer slot
+ * that is immutable in this unit may supply a uniform offset. Other loads
  * (data-dependent addresses) and opaque or side-effecting calls
  * (call_extern etc.) are rejected because collapsing them to one
  * evaluation per chunk changes the program's evaluation behavior. */
-bool IsSupportedAddressExpr(const PrimExpr &expr);
+bool IsSupportedAddressExpr(const PrimExpr &expr,
+                            const ScalarSlotPredicate &is_scalar_slot = {});
 
 /*! Compute the padded fragment-input extent P = ceil(E / lanes) * lanes with
  * the shared overflow guard. The final execution space is int32-bounded

@@ -31,6 +31,7 @@
 #include "../target_utils.h"
 #include "ascend/layout/pto_index_analysis.h"
 #include "ascend/layout/pto_parallel_layout.h"
+#include "ascend/pto_parallel_storage.h"
 
 namespace tvm {
 namespace tl {
@@ -164,6 +165,8 @@ struct PtoInverseMapping {
  * missing, has an unsupported shape, or cannot be inverted. */
 PtoInverseMapping InvertPtoLaneLayout(const For &loop);
 
+class ValueScope;
+
 /*! Classify one buffer access (load or store indices) against the inverse
  * mapping. \p indices are the buffer indices in the original loop body
  * expressed over the loop variable; \p loop_var is the original parallel
@@ -182,7 +185,9 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
                                  const Var &loop_var,
                                  const PtoInverseMapping &mapping,
                                  arith::Analyzer *analyzer,
-                                 const Map<Var, PrimExpr> &bind_env = {});
+                                 const ValueScope &values,
+                                 const Map<Var, PrimExpr> &bind_env = {},
+                                 const ParallelStorageQuery *storage = nullptr);
 
 /*! Check whether a dtype is supported by the unified element
  * addressing convention: the buffer element dtype itself must not carry
@@ -303,7 +308,6 @@ PtoBitOp GetPtoBitOp(const tirx::Call &call);
 // Lane use describes sharing across iterations. A shared value can still
 // live in a VMI register and cannot then feed a scalar instruction.
 enum class LaneUse { kUniform, kVarying };
-enum class ValueKind { kScalar, kOneLaneVmi, kVectorVmi };
 
 struct ValueInfo {
   DataType dtype;
@@ -319,6 +323,11 @@ struct ValueInfo {
     return lane_use() == LaneUse::kVarying ? lanes : 1;
   }
 };
+
+// Validate the scalar input of a vector promotion. Register inputs use
+// their own representation, including group=1 for a one-lane value.
+void CheckBroadcastDType(DataType dtype, const std::string &context);
+void CheckBroadcastValue(ValueInfo info, const char *context);
 
 // Source Var identity is the key, including for aliases with the same name.
 // Copies share the persistent map until a definition enters scope.
@@ -341,6 +350,7 @@ struct ValueContext {
   arith::Analyzer *analyzer;
   const Map<Var, PrimExpr> &bind_env; // Only expand aliases in addresses.
   bool relaxed_minmax;
+  const ParallelStorageQuery *storage = nullptr;
 };
 
 // A plan covers one source expression. Operand plans are kept separate
@@ -375,6 +385,7 @@ struct ValueError : PtoAnalysisError {
 
 // Analyze source TIR, never a converted Var or an instruction name hint.
 // The metadata path permits extra scalar operators and skips the VMI matrix.
+ValueKind InferValueKind(const PrimExpr &expr, const ValueContext &ctx);
 ValuePlan AnalyzeValue(const PrimExpr &expr, const ValueContext &ctx);
 bool IsScalarMetadata(const PrimExpr &expr, const ValueContext &ctx,
                       std::string *reason);
@@ -485,6 +496,7 @@ struct PtoRegionScan {
   bool has_direct_reduce = false;
   bool has_fill = false;
   bool has_vmi_op = false;
+  bool has_simd_op = false;
   bool has_tile_op_in_expression = false;
 
   bool NeedsConversion() const {

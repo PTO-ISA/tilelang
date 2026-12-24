@@ -5719,6 +5719,13 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallNode *op,
           os << "pto.cast(" << PrintExpr_(arg) << ", "
              << PtoSignlessIntegerTypeName(arg.dtype()) << ")";
         }
+      } else if (op_name == "tl.vmi.vbrc" && i == 0 && arg.as<FloatImmNode>() &&
+                 tl::IsAscendVectorizableFP8(arg.dtype())) {
+        // FP8 broadcasts, including alloc_var's initial zero, require a
+        // typed constant. PTODSL has no eager FP8 scalar constructor.
+        os << "pto.const(";
+        print_scalar_literal_value(arg);
+        os << ", dtype=" << ScalarType(arg.dtype()) << ")";
       } else if (should_wrap_typed_literal) {
         // PTODSL needs typed literal scalars for these VMI sources; preserve
         // the literal dtype instead of assuming every source is f32.
@@ -7233,14 +7240,14 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
 
 void CodeGenTileLangPTO::VisitExpr_(const FloatImmNode *op,
                                     std::ostream &os) { // NOLINT(*)
-  if (!op->dtype.is_bfloat16()) {
+  if (!op->dtype.is_bfloat16() && !tl::IsAscendVectorizableFP8(op->dtype)) {
     CodeGenTileLangPY::VisitExpr_(op, os);
     return;
   }
 
-  // Python has no bfloat16 scalar constructor.  Keep the literal as a Python
-  // float here; PTODSL operations such as pto.store and pto.const coerce it
-  // to the destination/authored bf16 type at the use site.
+  // Python has no bfloat16 or FP8 scalar constructor.  Keep the literal as a
+  // Python float here; PTODSL operations such as pto.store and pto.const coerce
+  // it to the destination/authored bf16 type at the use site.
   std::ostringstream literal;
   literal << "float.fromhex('" << FlexibleHexFormat(op->value) << "')";
   MarkConst(literal.str());
@@ -8927,6 +8934,15 @@ void CodeGenTileLangPTO::VisitStmt_(const BufferStoreNode *op) {
   }
 
   std::string value = RemoveOutermostParentheses(PrintExpr_(op->value));
+  if (!inside_simtvf_body_ && ScopeOfBuffer(op->buffer.get()) == "local" &&
+      op->buffer->dtype.is_scalar()) {
+    // Slots must retain the authored scalar element type, including rounding
+    // at the store. Later VMI broadcasts infer their type from this value.
+    bool literal = op->value.as<IntImmNode>() || op->value.as<FloatImmNode>();
+    value = literal ? WrapTypedConst(value, op->buffer->dtype, true)
+                    : ScalarCastExpr(value, op->buffer->dtype,
+                                     "PTO scalar local array store");
+  }
   PrintIndent();
   EmitScalarStore(op->buffer.get(), value, op->indices[0]);
 }
