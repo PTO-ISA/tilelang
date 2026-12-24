@@ -11,9 +11,10 @@
  * loop structure/ranges, lane fragment presence and invertibility,
  * per-access patterns (continuous / lane-uniform), the value-expression
  * whitelist, element dtype constraints, nested If/Serial structure and
- * region-level rules (no GM access, no mixed hand-written VMI, no threadIdx
- * binding). Only trivial access predicates are admitted in units. TIR legality
- * (defined references, scope correctness) belongs to the frontend/TIR checks;
+ * region-level rules (no GM access or thread binding, and no hand-written VMI
+ * with automatic Parallel). Only trivial access predicates are admitted in
+ * units. TIR legality (defined references, scope correctness) belongs to the
+ * frontend/TIR checks;
  * this pass only tracks the definitions the PTO lane/metadata classification
  * needs. Symbolic analysis environments (bind classification, serial loop
  * variables, metadata lane use) are saved and restored per statement scope
@@ -137,8 +138,21 @@ private:
   // ------------------------------------------------------------------
   class RegionVisitor : public StmtExprVisitor {
   public:
-    RegionVisitor(VerifyParallelToPTOImpl *parent) : parent_(parent) {}
+    RegionVisitor(VerifyParallelToPTOImpl *parent, bool has_parallel)
+        : parent_(parent), has_parallel_(has_parallel) {}
 
+    void VisitExpr_(const CallNode *op) final {
+      if (has_parallel_) {
+        const auto *callee = op->op.as<OpNode>();
+        if (callee && std::string(callee->name).rfind("tl.vmi.", 0) == 0) {
+          parent_->Fail(
+              "mixing",
+              "hand-written tl.vmi.* calls cannot be mixed with T.Parallel "
+              "inside a converting SIMD_VF block");
+        }
+      }
+      StmtExprVisitor::VisitExpr_(op);
+    }
     void VisitStmt_(const BufferStoreNode *op) final {
       CheckScope(op->buffer);
       // The base visitor skips the optional predicate; accesses inside it
@@ -275,6 +289,7 @@ private:
       }
     }
     VerifyParallelToPTOImpl *parent_;
+    bool has_parallel_;
   };
 
   // ------------------------------------------------------------------
@@ -784,14 +799,7 @@ private:
     SetRegionContext(); // refresh the region context with the lane count
 
     // Region-level checks across the whole converting region.
-    if (scan.has_vmi_op) {
-      const char *operation =
-          scan.has_any_parallel ? "T.Parallel" : "direct reduce";
-      Fail("mixing",
-           std::string("hand-written tl.vmi.* calls cannot be mixed with ") +
-               operation + " inside a converting SIMD_VF block");
-    }
-    RegionVisitor region_visitor(this);
+    RegionVisitor region_visitor(this, scan.has_any_parallel);
     region_visitor(region);
 
     // Per-unit checks in order (multiple sequential units OK) against the

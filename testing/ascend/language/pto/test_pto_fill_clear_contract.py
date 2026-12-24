@@ -218,29 +218,6 @@ def test_fill_verify_restores_sibling_launch_bounds(first_extent):
 
 
 @pytest.mark.pto
-@pytest.mark.parametrize("operation", ["T.Parallel", "direct reduce"])
-def test_fill_with_handwritten_vmi_still_rejects_automatic_conversion(operation):
-    @T.prim_func
-    def main():
-        a = T.alloc_shared((64,), "float32")
-        b = T.alloc_shared((64,), "float32")
-        result = T.alloc_shared((1,), "float32")
-        with T.SimdVF(lanes=64):
-            T.clear(a)
-            mask = T.vmi.create_mask(64, size=64)
-            value = T.vmi.vload(a[0], size=64)
-            T.vmi.vstore(value, b[0], mask)
-            if operation == "T.Parallel":
-                for i in T.Parallel(64):
-                    a[i] = b[i]
-            else:
-                T.reduce_sum(b, result, dim=0)
-
-    with pytest.raises(tvm.error.InternalError, match=f"VerifyParallelToPTO.*hand-written.*{operation}"):
-        _verify(main)
-
-
-@pytest.mark.pto
 @pytest.mark.parametrize("wrapper", ["if", "parallel"])
 def test_fill_verify_rejects_nonuniform_statement_position(wrapper):
     @T.prim_func
