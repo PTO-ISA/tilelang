@@ -1043,12 +1043,6 @@ bool IsExplicitSIMDCall(const PrimExpr &expr) {
   return op && std::string(op->name).rfind("tl.simd.", 0) == 0;
 }
 
-bool IsVmiCall(const PrimExpr &expr) {
-  const auto *call = expr.as<CallNode>();
-  const auto *op = call ? call->op.as<OpNode>() : nullptr;
-  return op && std::string(op->name).rfind("tl.vmi.", 0) == 0;
-}
-
 bool UsesExplicitSIMD(const Stmt &stmt) {
   bool found = false;
   PostOrderVisit(stmt, [&](const ObjectRef &node) {
@@ -1326,9 +1320,7 @@ PtoRegionScan ScanPtoRegion(const Stmt &region) {
       StmtExprVisitor::VisitStmt_(op);
     }
     void VisitExpr_(const CallNode *op) final {
-      Call call = GetRef<Call>(op);
-      scan_->has_vmi_op |= IsVmiCall(call);
-      scan_->has_tile_op_in_expression |= RecordTileOp(call);
+      scan_->has_tile_op_in_expression |= RecordTileOp(GetRef<Call>(op));
       StmtExprVisitor::VisitExpr_(op);
     }
 

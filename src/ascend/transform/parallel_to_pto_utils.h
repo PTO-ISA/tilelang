@@ -48,7 +48,6 @@ namespace pto {
  * Their containing Parallel nest retains its pre-VMI treatment. */
 bool UsesExplicitSIMD(const Stmt &stmt);
 bool IsExplicitSIMDCall(const PrimExpr &expr);
-bool IsVmiCall(const PrimExpr &expr);
 
 /*!
  * \brief Classification of one buffer access against the lane mapping.
@@ -484,15 +483,10 @@ struct PtoRegionScan {
   bool has_any_parallel = false;
   bool has_direct_reduce = false;
   bool has_fill = false;
-  bool has_vmi_op = false;
   bool has_tile_op_in_expression = false;
 
   bool NeedsConversion() const {
-    if (has_any_parallel || has_direct_reduce)
-      return true;
-    // In hand-written VMI regions, leave standalone fill/clear to LowerTileOp.
-    return has_fill && (!has_vmi_op || has_tile_op_in_expression ||
-                        has_unsupported_wrapper);
+    return has_any_parallel || has_direct_reduce || has_fill;
   }
 };
 

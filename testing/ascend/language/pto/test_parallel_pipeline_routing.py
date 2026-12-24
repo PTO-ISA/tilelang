@@ -10,7 +10,9 @@ Scope: this file proves routing only.
   the PTO Parallel passes;
 * PTO ``SimtVF`` and hand-written PTO VMI modules without a ``T.Parallel``
   unit enter the same PTO pass entry points, but are bypassed inside
-  those passes and accepted without conversion.
+  those passes and accepted without conversion;
+* hand-written VMI with ``T.clear`` in the same ``T.SimdVF`` uses
+  ``AscendSimdVFLowerParallel``.
 
 This file deliberately asserts routing only: no PTO Parallel semantics, no
 lowering output, and no Fragment/slot, control-flow, or Reduce support. Use
@@ -141,7 +143,7 @@ def _simdvf_parallel_kernel(n: int = 256):
     return main
 
 
-def _handwritten_vmi_kernel(n: int = 64):
+def _handwritten_vmi_kernel(clear_location: str, n: int = 64):
     """SimdVF with hand-written VMI calls and no ``T.Parallel`` unit."""
 
     @T.prim_func
@@ -157,7 +159,12 @@ def _handwritten_vmi_kernel(n: int = 64):
             T.copy(A, a_ub)
             T.copy(B, b_ub)
             T.copy(C, c_ub)
+            if clear_location == "sibling":
+                with T.SimdVF():
+                    T.clear(c_ub)
             with T.SimdVF():
+                if clear_location == "same":
+                    T.clear(c_ub)
                 mask = T.vmi.create_mask(n, size=n)
                 c = T.vmi.vload(c_ub[0], size=n)
                 a = T.vmi.vload(a_ub[0], size=n)
@@ -221,8 +228,13 @@ def test_pto_simt_is_accepted_by_the_pto_route():
 
 
 @pytest.mark.pto
-def test_pto_handwritten_vmi_without_parallel_is_accepted():
-    artifact, names = _lower_with_trace(_handwritten_vmi_kernel(), "pto")
-    for pass_name in _PTO_PARALLEL_PASSES:
-        assert pass_name in names, f"{pass_name} missing on the PTO route; tail: {names[-12:]}"
-    _maybe_dump_artifacts("pto-handwritten-vmi", names, artifact)
+@pytest.mark.parametrize("clear_location", ["none", "sibling", "same"])
+def test_pto_handwritten_vmi_without_parallel_is_accepted(clear_location):
+    artifact, names = _lower_with_trace(_handwritten_vmi_kernel(clear_location), "pto")
+    if clear_location == "same":
+        _assert_ordered(names, (_ASCENDC_SIMDVF_PASS, "tl.AscendLowerTileOp"))
+        assert all(pass_name not in names for pass_name in _PTO_PARALLEL_PASSES)
+    else:
+        _assert_ordered(names, _PTO_PARALLEL_PASSES)
+        assert _ASCENDC_SIMDVF_PASS not in names
+    _maybe_dump_artifacts(f"pto-handwritten-vmi-{clear_location}", names, artifact)

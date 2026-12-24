@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from tvm import IRModule, s_tir, tirx
+from tvm.ir import Op
 from tvm.target import Target
+from tvm.tirx.stmt_functor import pre_order_visit
 
 import tilelang
 from tilelang.backend.pass_pipeline import PassPipeline
@@ -32,6 +34,39 @@ def allow_autoschedule(pass_ctx=None) -> bool:
     if pass_ctx is None:
         pass_ctx = tilelang.transform.get_pass_context()
     return pass_ctx.config.get(tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE, True)
+
+
+def _has_mixed_vmi_tile_ops(mod: IRModule) -> bool:
+    mixed = False
+
+    def visit_block(node):
+        nonlocal mixed
+        if mixed:
+            return False
+        if not isinstance(node, tirx.SBlock) or node.name_hint != "SIMD_VF":
+            return True
+
+        has_vmi = False
+        has_tile_op = False
+
+        def visit_call(node):
+            nonlocal has_vmi, has_tile_op
+            if isinstance(node, tirx.Call) and isinstance(node.op, Op):
+                name = node.op.name
+                has_vmi |= name.startswith("tl.vmi.")
+                has_tile_op |= name in ("tl.tileop.fill", "tl.tileop.reduce")
+            return not (has_vmi and has_tile_op)
+
+        pre_order_visit(node.body, visit_call)
+        mixed = has_vmi and has_tile_op
+        return False
+
+    for func in mod.functions.values():
+        if isinstance(func, tirx.PrimFunc):
+            pre_order_visit(func.body, visit_block)
+            if mixed:
+                return True
+    return False
 
 
 def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
@@ -128,11 +163,9 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.Simplify()(mod)
 
     mod = ascend_transform.NormalizeBufferVersion()(mod)
-    # The PTO target splits here: the PTO Parallel pipeline runs
-    # Verify -> Vectorize. Verify is read-only; Vectorize emits the masks and
-    # VMI code directly. The AscendC SIMD_VF lowering only handles the AscendC
-    # target and must not see PTO regions.
-    if target_is_pto(target):
+    # Keep fill/clear and reduce in hand-written VMI regions on the SIMD
+    # lowering path, where these tile ops lower alongside the existing VMI.
+    if target_is_pto(target) and not _has_mixed_vmi_tile_ops(mod):
         mod = ascend_transform.VerifyParallelToPTO()(mod)
         mod = ascend_transform.VectorizeParallelToPTO()(mod)
     else:

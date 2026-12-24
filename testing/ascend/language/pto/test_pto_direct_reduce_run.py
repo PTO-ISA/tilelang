@@ -140,6 +140,34 @@ def _reference(logical, dim, op, out_dtype):
     return torch.tensor(result, dtype=TORCH_DTYPES[out_dtype])
 
 
+@pytest.mark.pto
+@pytest.mark.parametrize("op", ["sum", "max"])
+def test_direct_reduce_after_handwritten_vmi(npu, op):
+    shape = (16, 128)
+    dtype, lanes = "float32", 64
+    reduce = getattr(T, "reduce_" + op)
+
+    @T.prim_func
+    def main(A: T.Tensor(shape, dtype), B: T.Tensor((shape[0],), dtype)):
+        with T.Kernel(1):
+            source = T.alloc_shared(shape, dtype)
+            result = T.alloc_shared((shape[0],), dtype)
+            T.copy(A, source)
+            with T.SimdVF(lanes=lanes):
+                mask = T.vmi.create_mask(lanes, size=lanes)
+                value = T.vmi.vload(source[1, 0], size=lanes)
+                T.vmi.vstore(value, source[0, 0], mask)
+                reduce(source, result, dim=1)
+            T.copy(result, B)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=-1)
+    values = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    updated = values.clone()
+    updated[0, :lanes] = values[1, :lanes]
+    expected = _reference(updated, 1, op, dtype)
+    torch.testing.assert_close(kernel(values.to(npu)).cpu(), expected, rtol=0, atol=0)
+
+
 def _case_inputs(shape, dim, op, lanes, dtype, out_dtype, transpose, trial, compact=False):
     logical = _logical_values(shape, dtype, trial)
     strides, capacity = _storage(shape, lanes, dtype, transpose, compact)
