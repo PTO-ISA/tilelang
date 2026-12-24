@@ -5719,8 +5719,10 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallNode *op,
           os << "pto.cast(" << PrintExpr_(arg) << ", "
              << PtoSignlessIntegerTypeName(arg.dtype()) << ")";
         }
-      } else if (should_wrap_typed_literal &&
+      } else if (op_name == "tl.vmi.vbrc" && i == 0 && arg.as<FloatImmNode>() &&
                  tl::IsAscendVectorizableFP8(arg.dtype())) {
+        // FP8 broadcasts, including alloc_var's initial zero, require a
+        // typed constant. PTODSL has no eager FP8 scalar constructor.
         os << "pto.const(";
         print_scalar_literal_value(arg);
         os << ", dtype=" << ScalarType(arg.dtype()) << ")";
