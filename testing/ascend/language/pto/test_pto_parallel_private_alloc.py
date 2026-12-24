@@ -1033,7 +1033,12 @@ def test_scalar_float_join(case):
     if case == "bind":
         assert_point_initializer(kernel)
     elif case == "statement":
-        _assert_verify_rejects(kernel, "conditional floating-point assignment")
+        source = _lower(kernel).kernel_source
+        assert source.count("pto.vmi.vbrc(") == 1
+        branch = source.index("if tl.as_logical_bool(")
+        update = source.index("x = pto.const(", branch)
+        assert update < source.index("pto.vmi.vbrc(x, size=64)")
+        assert "pto.vmi.vsel" not in source
     else:
         assert "group=1" in _lower(kernel).kernel_source
 
@@ -1231,10 +1236,14 @@ def test_loop_carried_scalar_float_join(reset, dynamic):
                     b[j] = x
             T.copy(b, Out)
 
-    if reset:
-        _lower(main)
-    else:
-        _assert_verify_rejects(main, "conditional floating-point assignment")
+    source = _lower(main).kernel_source
+    loop = source.index(" in range(")
+    read = source.index("pto.vmi.vbrc(s, size=64)", loop)
+    branch = source.index("if tl.as_logical_bool(", read)
+    update = source.index("s = pto.const(", branch)
+    assert update < source.index("pto.vmi.vstore(")
+    assert ("s = pto.const(" in source[loop:read]) == reset
+    assert "s = pto.const(float.fromhex('0x1p+1')" in source[:loop]
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])

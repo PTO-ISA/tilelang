@@ -776,13 +776,11 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
   return mapping;
 }
 
-MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
-                                 const Array<PrimExpr> &indices, bool is_write,
-                                 const Var &loop_var,
-                                 const PtoInverseMapping &mapping,
-                                 arith::Analyzer *analyzer,
-                                 const Map<Var, PrimExpr> &bind_env,
-                                 const ParallelStorageQuery *storage) {
+MemoryAccess AnalyzeBufferAccess(
+    const Buffer &buffer, const Array<PrimExpr> &indices, bool is_write,
+    const Var &loop_var, const PtoInverseMapping &mapping,
+    arith::Analyzer *analyzer, const ValueScope &values,
+    const Map<Var, PrimExpr> &bind_env, const ParallelStorageQuery *storage) {
   MemoryAccess access;
   access.buffer = buffer;
   access.elem_dtype = buffer->dtype;
@@ -803,9 +801,15 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
     return storage && storage->IsOrdinary(slot) &&
            !storage->IsPromoted(slot->data);
   };
+  ScalarOffsetPredicate is_scalar_offset = [&](const Var &var,
+                                               const PrimExpr &) {
+    auto info = values.Lookup(var);
+    return info && info->IsScalar();
+  };
   Array<PrimExpr> resolved;
   for (const auto &idx : indices) {
-    auto opt = ResolveIndexAliases(idx, bind_env, is_scalar_slot);
+    auto opt =
+        ResolveIndexAliases(idx, bind_env, is_scalar_slot, is_scalar_offset);
     if (!opt.has_value()) {
       std::ostringstream oss;
       oss << "buffer `" << buffer->name
@@ -1618,7 +1622,7 @@ ValuePlan AnalyzeValueImpl(const PrimExpr &expr, const ValueContext &ctx,
     if (ctx.mapping.logical_extent) {
       auto access = AnalyzeBufferAccess(load->buffer, load->indices, false,
                                         ctx.loop_var, ctx.mapping, ctx.analyzer,
-                                        ctx.bind_env, ctx.storage);
+                                        ctx.values, ctx.bind_env, ctx.storage);
       if (!UsePointLoad(load->buffer, ctx.mapping.logical_extent)) {
         if (access.pattern == AccessPattern::kContinuous)
           result.kind = ValueKind::kVectorVmi;

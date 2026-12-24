@@ -32,6 +32,10 @@ using tirx::VarNode;
 // Layout checks the candidate in its loop. Verify and Vectorize also
 // require a proven ordinary scalar allocation in the enclosing VF.
 using ScalarSlotPredicate = std::function<bool(const tirx::Buffer &)>;
+// Layout checks the resolved RHS against the candidate axis. The consumers
+// check the saved value's representation in their lexical ValueScope.
+using ScalarOffsetPredicate =
+    std::function<bool(const Var &, const PrimExpr &)>;
 
 /*! Error type thrown by the shared analysis on unsupported input; both
  * passes translate it into their own diagnostics. */
@@ -49,7 +53,8 @@ PrimExpr SubstituteVar(const PrimExpr &expr, const VarNode *from, PrimExpr to);
  * resolution limit; the caller must reject the access. */
 Optional<PrimExpr>
 ResolveIndexAliases(const PrimExpr &index, const Map<Var, PrimExpr> &bind_env,
-                    const ScalarSlotPredicate &is_scalar_slot = {});
+                    const ScalarSlotPredicate &is_scalar_slot = {},
+                    const ScalarOffsetPredicate &is_scalar_offset = {});
 
 // Only the view fields used to compute this address. For example, [0, j]
 // does not use stride[0] or the trailing shape of a compact 2D view.

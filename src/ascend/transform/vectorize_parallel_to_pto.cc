@@ -1540,7 +1540,7 @@ private:
       }
       auto access = pto_analysis::AnalyzeBufferAccess(
           store->buffer, indices, /*is_write=*/true, loop_var_,
-          CurrentMapping(), &analyzer_, bind_env_, &storage_);
+          CurrentMapping(), &analyzer_, values_, bind_env_, &storage_);
       Array<PrimExpr> start_idx;
       const int bits = store->buffer->dtype.bits();
       for (const auto &idx : access.start_indices)
@@ -1550,7 +1550,7 @@ private:
       // A scalar If still guards a point store. Under a vector branch only
       // the current lane mask can suppress it, even for Parallel(1).
       auto info = plan.result;
-      if (single && value.as<BufferLoadNode>() &&
+      if (single && info.IsScalar() && value.as<BufferLoadNode>() &&
           pto::IsPointFloat(value.dtype())) {
         value = ToPoint(value, &pre);
         info.kind = ValueKind::kOneLaneVmi;

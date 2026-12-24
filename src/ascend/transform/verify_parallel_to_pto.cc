@@ -29,7 +29,6 @@
 #include <tvm/tirx/transform.h>
 
 #include <functional>
-#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -151,26 +150,6 @@ private:
         binds_.Set(op->var, op->value);
       StmtExprVisitor::VisitStmt_(op);
     }
-    void VisitStmt_(const IfThenElseNode *op) final {
-      if (in_parallel_ || !pto::ContainsRuntimeValue(op->condition))
-        return StmtExprVisitor::VisitStmt_(op);
-      VisitExpr(op->condition);
-      auto before = scalar_writes_;
-      VisitStmt(op->then_case);
-      auto then_writes = std::move(scalar_writes_);
-      scalar_writes_ = std::move(before);
-      if (op->else_case.defined())
-        VisitStmt(op->else_case.value());
-      // A read after different scalar float writes can lower to an
-      // unsupported select. Branch-local uses and later resets are safe.
-      for (auto &[data, store] : scalar_writes_) {
-        auto it = then_writes.find(data);
-        if (it == then_writes.end() || it->second != store)
-          store = nullptr;
-      }
-      for (const auto &entry : then_writes)
-        scalar_writes_.try_emplace(entry.first, nullptr);
-    }
     bool writes_local = false;
 
     void VisitStmt_(const BufferStoreNode *op) final {
@@ -182,13 +161,6 @@ private:
         if (!op->value.dtype().is_scalar())
           parent_->Fail("memory access",
                         "expected scalar initialization of a Parallel local");
-        if (!parent_->storage_.IsPromoted(op->buffer->data) &&
-            pto::IsFloatFamily(op->buffer->dtype) &&
-            !pto::IsSupportedFloat8(op->buffer->dtype)) {
-          StmtExprVisitor::VisitStmt_(op);
-          scalar_writes_[op->buffer->data.get()] = op;
-          return;
-        }
       }
       // The base visitor skips the optional predicate; accesses inside it
       // must obey the same region rules.
@@ -199,21 +171,6 @@ private:
     }
     void VisitExpr_(const BufferLoadNode *op) final {
       CheckScope(op->buffer);
-      auto data = op->buffer->data.get();
-      auto it = scalar_writes_.find(data);
-      if (it != scalar_writes_.end() && !it->second)
-        RejectFloatJoin();
-      if (pto::IsFloatFamily(op->buffer->dtype) &&
-          !pto::IsSupportedFloat8(op->buffer->dtype) &&
-          parent_->storage_.IsOrdinary(op->buffer) &&
-          !parent_->storage_.IsPromoted(op->buffer->data)) {
-        for (auto &loop : loops_) {
-          auto entry = loop.entry.find(data);
-          if (it == scalar_writes_.end() ||
-              (entry != loop.entry.end() && entry->second == it->second))
-            loop.read_before_write.insert(data);
-        }
-      }
       if (!in_parallel_ && parent_->storage_.IsOrdinary(op->buffer)) {
         parent_->storage_.CheckSlot(op->buffer, op->indices,
                                     &parent_->analyzer_, binds_);
@@ -285,16 +242,6 @@ private:
         oss << ")";
         parent_->Fail("region", oss.str());
       }
-      if (!in_parallel_ && op->kind == ForKind::kSerial) {
-        VisitExpr(op->min);
-        VisitExpr(op->extent);
-        if (op->step)
-          VisitExpr(op->step.value());
-        const auto *extent = op->extent.as<IntImmNode>();
-        VisitLoop(op->body, !extent || extent->value > 1,
-                  !extent || extent->value == 0);
-        return;
-      }
       bool saved = in_parallel_;
       in_parallel_ |=
           op->kind == ForKind::kParallel && !pto::UsesExplicitSIMD(op->body);
@@ -302,52 +249,8 @@ private:
       in_parallel_ = saved;
     }
 
-    void VisitStmt_(const WhileNode *op) final {
-      if (in_parallel_)
-        return StmtExprVisitor::VisitStmt_(op);
-      VisitExpr(op->condition);
-      VisitLoop(op->body, true, true);
-      VisitExpr(op->condition);
-    }
-
   private:
-    void RejectFloatJoin() {
-      parent_->Fail("dtype", "conditional floating-point assignment "
-                             "outside T.Parallel requires a lane-private "
-                             "local in SIMD_VF");
-    }
-
-    // A null entry denotes a float value merged by scalar control flow.
-    using Writes = std::map<const VarNode *, const BufferStoreNode *>;
-    struct Loop {
-      Writes entry;
-      std::set<const VarNode *> read_before_write;
-    };
-
-    void VisitLoop(const Stmt &body, bool repeats, bool may_skip) {
-      loops_.push_back({scalar_writes_, {}});
-      VisitStmt(body);
-      const auto &loop = loops_.back();
-      // A read of the entry value also sees the previous iteration's
-      // exit on the back edge. An unconditional reset kills that dependency.
-      if (repeats) {
-        for (auto data : loop.read_before_write) {
-          auto it = scalar_writes_.find(data);
-          if (it != scalar_writes_.end() && !it->second)
-            RejectFloatJoin();
-        }
-      }
-      if (may_skip) {
-        for (auto [data, store] : loop.entry)
-          if (!store)
-            scalar_writes_[data] = nullptr;
-      }
-      loops_.pop_back();
-    }
-
     bool in_parallel_ = false;
-    Writes scalar_writes_;
-    std::vector<Loop> loops_;
     Map<Var, PrimExpr> binds_;
 
     void CheckScope(const Buffer &buffer) {
@@ -798,7 +701,7 @@ private:
       }
       try {
         auto access = pto_analysis::AnalyzeBufferAccess(
-            buffer, indices, is_write, loop_var_, mapping_, &analyzer_,
+            buffer, indices, is_write, loop_var_, mapping_, &analyzer_, values_,
             bindings, &parent_->storage_);
         if (buffer->dtype.is_bool() &&
             (is_write || access.pattern != pto::AccessPattern::kLaneUniform))

@@ -465,6 +465,26 @@ def test_one_lane_cast_initializer(kind, other, from_fp32):
     assert torch.equal(kernel(a.npu()).cpu(), expected)
 
 
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
+def test_scalar_float_parameter_branch(dtype):
+    @T.prim_func
+    def main(Out: T.Tensor((64,), dtype), n: T.int32):
+        with T.Kernel(1):
+            b = T.alloc_shared((64,), dtype)
+            with T.SimdVF(lanes=64):
+                x = T.alloc_var(dtype, init=T.Cast(dtype, 2.0))
+                if n > 0:
+                    x = T.Cast(dtype, 3.0)
+                for i in T.Parallel(64):
+                    b[i] = x
+            T.copy(b, Out)
+
+    kernel = tilelang.compile(main, target="pto", out_idx=0)
+    for n in (-1, 0, 1):
+        expected = torch.full((64,), 3.0 if n > 0 else 2.0, dtype=getattr(torch, dtype))
+        assert torch.equal(kernel(n).cpu(), expected)
+
+
 def test_one_lane_lazy_binding():
     kernel = tilelang.compile(float_join_kernel("bind"), target="pto", out_idx=-1)
     for flag in (1, -1):

@@ -9,7 +9,10 @@ import tilelang
 import tilelang.ascend.language as T
 from tilelang.ascend.language import simd as S
 from testing.ascend.language.pto.test_pto_parallel_local_storage import (
+    OFFSET_CASES,
     bool_kernel,
+    offset_kernel,
+    vector_writeback_kernel,
     cycle_kernel,
     fp8_zero_kernel,
     lifetime_kernel,
@@ -42,6 +45,27 @@ def test_row_bind(array, dims, site):
     a = torch.arange(128 * dims, dtype=torch.int32)
     for start in (0, 1):
         assert torch.equal(kernel(a.npu(), start, 1.0).cpu(), a.reshape(2, -1)[start])
+
+
+@pytest.mark.parametrize("array", [False, True])
+@pytest.mark.parametrize("case", OFFSET_CASES)
+def test_bound_scalar_offset(array, case):
+    kernel = tilelang.compile(offset_kernel(array, case), target="pto", out_idx=1)
+    size = 128 if case in ("inner", "outer") else 64
+    a = torch.arange(3 * size, dtype=torch.int32)
+    for start in (0, 1):
+        row = start + int(case in ("add", "compound", "nested"))
+        assert torch.equal(kernel(a.npu(), start, 64).cpu(), a.reshape(3, size)[row])
+
+
+@pytest.mark.parametrize("array", [False, True])
+@pytest.mark.parametrize("dtype, bind", [("bfloat16", False), ("bfloat16", True), ("float16", False), ("float32", False)])
+def test_single_iteration_vector_writeback(array, dtype, bind):
+    kernel = tilelang.compile(vector_writeback_kernel(array, dtype, bind), target="pto", out_idx=1)
+    a = torch.arange(128, dtype=getattr(torch, dtype))
+    expected = a[:64].clone()
+    expected[0] = a[64]
+    assert torch.equal(kernel(a.npu()).cpu(), expected)
 
 
 @pytest.mark.parametrize("array", [False, True])

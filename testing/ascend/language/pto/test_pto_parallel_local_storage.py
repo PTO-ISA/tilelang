@@ -167,6 +167,155 @@ def test_reject_later_promotion_in_address(site, kind):
     _reject(row_kernel(True, 1, site, kind), "requires a scalar")
 
 
+OFFSET_CASES = ["add", "constant", "runtime", "compound", "nested", "before", "inner", "outer"]
+
+
+def offset_kernel(array, case):
+    size = 128 if case in ("inner", "outer") else 64
+
+    @T.prim_func
+    def main(A: T.Tensor((3 * size,), "int32"), B: T.Tensor((size,), "int32"), start: T.int32, stride: T.int32):
+        with T.Kernel(1):
+            a = T.alloc_shared((3 * size,), "int32")
+            b = T.alloc_shared((size,), "int32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                if array:
+                    row = T.alloc_local((1,), "int32")
+                    row[0] = start
+                else:
+                    row = T.alloc_var("int32", init=start)
+                if case == "before":
+                    saved = T.bind((row[0] if array else row) * stride)
+                    if array:
+                        row[0] = 1 - start
+                    else:
+                        row = 1 - start
+                if case == "inner":
+                    for j, i in T.Parallel(2, 64):
+                        offset = T.bind(((row[0] if array else row) * 2 + j) * stride)
+                        b[j * 64 + i] = a[offset + i]
+                elif case == "outer":
+                    for i, j in T.Parallel(64, 2):
+                        offset = T.bind(((row[0] if array else row) * 2 + j) * stride)
+                        b[j * 64 + i] = a[offset + i]
+                else:
+                    for i in T.Parallel(64):
+                        if case == "before":
+                            b[i] = a[saved + i]
+                        elif case == "add":
+                            next_row = T.bind((row[0] if array else row) + 1)
+                            b[i] = a[next_row * 64 + i]
+                        elif case == "nested":
+                            next_row = T.bind((row[0] if array else row) + 1)
+                            offset = T.bind(next_row * stride)
+                            b[i] = a[offset + i]
+                        elif case == "compound":
+                            offset = T.bind(((row[0] if array else row) + 1) * stride)
+                            b[i] = a[offset + i]
+                        else:
+                            offset = T.bind((row[0] if array else row) * (64 if case == "constant" else stride))
+                            b[i] = a[offset + i]
+            T.copy(b, B)
+
+    return main
+
+
+@pytest.mark.parametrize("array", [False, True])
+@pytest.mark.parametrize("case", OFFSET_CASES)
+def test_bound_scalar_offset(array, case):
+    stages, _ = lower_capture(offset_kernel(array, case))
+    mod = stages["vectorize"]
+    assert len(_ops(mod, "vload")) == 1 and not _ops(mod, "vgather")
+    assert not _slots(mod)
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("varying", "loaded value"),
+        ("indirect", "loaded value"),
+        ("stride", "cannot prove"),
+        ("point", "requires a scalar"),
+        ("vector", "requires a scalar"),
+    ],
+)
+def test_invalid_bound_offset(case, reason):
+    @T.prim_func
+    def main(A: T.Tensor((192,), "int32"), B: T.Tensor((64,), "int32"), start: T.int32, alpha: T.float32):
+        with T.Kernel(1):
+            a = T.alloc_shared((192,), "int32")
+            b = T.alloc_shared((64,), "int32")
+            T.copy(A, a)
+            with T.SimdVF(lanes=64):
+                row = T.alloc_var("int32", init=start)
+                for i in T.Parallel(64):
+                    if case == "varying":
+                        offset = T.bind(row * i)
+                    elif case == "indirect":
+                        z = T.bind(a[0])
+                        offset = T.bind(row + z)
+                    else:
+                        offset = T.bind(row * 64)
+                    b[i] = a[offset + (2 * i if case == "stride" else i)]
+                if case == "point":
+                    if alpha > 0:
+                        row = 1
+                elif case == "vector":
+                    for _i in T.Parallel(1):
+                        row = 1
+            T.copy(b, B)
+
+    _reject(main, reason)
+
+
+def vector_writeback_kernel(array, dtype, bind):
+    @T.prim_func
+    def main(A: T.Tensor((128,), dtype), B: T.Tensor((64,), dtype)):
+        with T.Kernel(1):
+            a = T.alloc_shared((128,), dtype)
+            b = T.alloc_shared((64,), dtype)
+            T.copy(A, a)
+            T.copy(A[:64], b)
+            with T.SimdVF(lanes=64):
+                if array:
+                    x = T.alloc_local((1,), dtype)
+                else:
+                    x = T.alloc_var(dtype, init=T.Cast(dtype, 2))
+                for i in T.Parallel(64):
+                    if array:
+                        x[0] = a[64 + i]
+                    else:
+                        x = a[64 + i]
+                for j in T.Parallel(1):
+                    if bind:
+                        saved = T.bind(x[0] if array else x)
+                        b[j] = saved
+                    else:
+                        b[j] = x[0] if array else x
+            T.copy(b, B)
+
+    return main
+
+
+@pytest.mark.parametrize("array", [False, True])
+@pytest.mark.parametrize("bind", [False, True])
+def test_single_iteration_vector_writeback(array, bind):
+    stages, _ = lower_capture(vector_writeback_kernel(array, "bfloat16", bind))
+    mod = stages["vectorize"]
+    (store,) = _ops(mod, "vstore")
+    assert store.args[0].dtype.lanes == 64
+    definitions = {b.var: b.value for b in nodes(mod, tx.Bind)}
+    value = store.args[0]
+    if bind:
+        value = definitions[value]
+    assert value.buffer.same_as(_slots(mod)[0])
+    mask = definitions[store.args[3]]
+    assert mask.op.name == "tl.vmi.create_mask" and mask.dtype.lanes == 64
+    (init,) = [s for s in nodes(mod, tx.BufferStore) if s.buffer.same_as(mask.args[0].buffer) and isinstance(s.value, tx.IntImm)]
+    assert int(init.value) == 1
+
+
 def point_kernel(array, single):
     @T.prim_func
     def main(A: T.Tensor((64,), "float32"), B: T.Tensor((64,), "float32"), alpha: T.float32):

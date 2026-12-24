@@ -14,6 +14,7 @@
 #include <functional>
 #include <limits>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 
 namespace tvm {
@@ -79,7 +80,8 @@ std::pair<int64_t, int64_t> CheckedPtoPadding(int64_t extent, int64_t lanes) {
 
 Optional<PrimExpr>
 ResolveIndexAliases(const PrimExpr &index, const Map<Var, PrimExpr> &bind_env,
-                    const ScalarSlotPredicate &is_scalar_slot) {
+                    const ScalarSlotPredicate &is_scalar_slot,
+                    const ScalarOffsetPredicate &is_scalar_offset) {
   if (bind_env.empty()) {
     return index;
   }
@@ -111,37 +113,35 @@ ResolveIndexAliases(const PrimExpr &index, const Map<Var, PrimExpr> &bind_env,
     PostOrderVisit(expr, [&](const ObjectRef &) { ++nodes; });
     return nodes;
   };
-  bool exhausted = true;
-  std::function<bool(PrimExpr &, int)> resolve = [&](PrimExpr &expr,
-                                                     int depth) -> bool {
-    if (depth > kMaxDepth) {
-      exhausted = false;
-      return false;
-    }
+  // A captured offset stays an SSA value. Follow its dependencies for
+  // validation only, sharing the alias budget with coordinate expansion.
+  std::unordered_set<const VarNode *> offsets;
+  int steps = 0;
+  std::function<bool(PrimExpr &)> resolve = [&](PrimExpr &expr) -> bool {
     const VarNode *found = nullptr;
     PostOrderVisit(expr, [&](const ObjectRef &node) {
-      if (found == nullptr) {
-        if (auto *var_node = node.as<VarNode>()) {
-          if (auto def = bind_env.Get(GetRef<Var>(var_node))) {
-            // Preserve a captured scalar row as an SSA symbol. Expanding it
-            // to a load would observe subsequent writes to the slot.
-            if (is_scalar_slot && def.value().as<BufferLoadNode>() &&
-                IsSupportedAddressExpr(def.value(), is_scalar_slot))
-              return;
-            found = var_node;
-          }
-        }
-      }
+      const auto *var = node.as<VarNode>();
+      if (!found && var && !offsets.count(var) &&
+          bind_env.count(GetRef<Var>(var)))
+        found = var;
     });
-    if (found == nullptr) {
+    if (!found)
       return true;
-    }
-    // Check the definition *before* substituting; a load-valued
-    // definition reached through any alias depth is rejected.
-    const PrimExpr &def = bind_env[GetRef<Var>(found)];
-    if (!def_is_pure_coordinate(def)) {
-      exhausted = false;
+    if (++steps > kMaxDepth)
       return false;
+
+    Var var = GetRef<Var>(found);
+    PrimExpr def = bind_env[var];
+    if (!def_is_pure_coordinate(def)) {
+      // Validate every nested source before hiding it behind the saved Var.
+      // An integer scalar computed from a UB read is still an indirect index.
+      if (!is_scalar_offset ||
+          !(var.dtype().is_int() || var.dtype().is_uint()) || !resolve(def) ||
+          !IsSupportedAddressExpr(def, is_scalar_slot) ||
+          !is_scalar_offset(var, def))
+        return false;
+      offsets.insert(found);
+      return resolve(expr);
     }
     expr = SubstituteVar(expr, found, def);
     if (count_nodes(expr) > kMaxNodes) {
@@ -152,11 +152,11 @@ ResolveIndexAliases(const PrimExpr &index, const Map<Var, PrimExpr> &bind_env,
              "(e.g. doubling definitions like x = y + y)";
       throw PtoAnalysisError(oss.str());
     }
-    return resolve(expr, depth + 1);
+    return resolve(expr);
   };
   PrimExpr result = index;
   try {
-    if (!resolve(result, 0) || !exhausted) {
+    if (!resolve(result)) {
       return Optional<PrimExpr>();
     }
   } catch (const ffi::Error &err) {

@@ -165,6 +165,8 @@ struct PtoInverseMapping {
  * missing, has an unsupported shape, or cannot be inverted. */
 PtoInverseMapping InvertPtoLaneLayout(const For &loop);
 
+class ValueScope;
+
 /*! Classify one buffer access (load or store indices) against the inverse
  * mapping. \p indices are the buffer indices in the original loop body
  * expressed over the loop variable; \p loop_var is the original parallel
@@ -183,6 +185,7 @@ MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
                                  const Var &loop_var,
                                  const PtoInverseMapping &mapping,
                                  arith::Analyzer *analyzer,
+                                 const ValueScope &values,
                                  const Map<Var, PrimExpr> &bind_env = {},
                                  const ParallelStorageQuery *storage = nullptr);
 
