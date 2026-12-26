@@ -6,6 +6,7 @@ import tilelang
 from testing.ascend.language.pto.test_pto_simd_reducer import (
     _assert_multi_output_stages,
     _watch_stages,
+    bf16_row_reducer,
     grouped_coefficient_kernel,
     integer_reducer_kernel,
     reducer_2d_consumer,
@@ -282,6 +283,78 @@ def test_grouped_reducer(groups, lanes, op, monkeypatch):
     kernel(cpu.flatten().npu(), out)
     expected = {"max": cpu.amax(1).clamp_min(7), "min": cpu.amin(1).clamp_max(7), "sum": cpu.sum(1) + 7}[op]
     torch.testing.assert_close(out.cpu(), 2 * expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("op", ["min", "max"])
+@pytest.mark.parametrize(
+    "groups,width,lanes,expr,rounds,seed",
+    [
+        (8, 32, 256, "abs", 1, 0),
+        (8, 16, 128, "plain", 1, None),
+        (8, 16, 128, "abs", 1, None),
+        (8, 16, 128, "cast", 1, None),
+        (8, 8, 64, "affine", 1, 3),
+        (16, 32, 128, "plain", 2, None),
+        (4, 64, 128, "plain", 1, -3),
+    ],
+)
+def test_bf16_grouped_extrema(op, groups, width, lanes, expr, rounds, seed):
+    func = bf16_row_reducer(groups, width, lanes, op, expr=expr, seed=seed, rounds=rounds)
+    kernel = tilelang.compile(func, target="pto", out_idx=-1)
+    gen = torch.Generator().manual_seed(128)
+    x = torch.randint(-40, 41, (rounds, groups, width), generator=gen).bfloat16()
+    x[:, 0].fill_(-9)
+    x[:, 0, 0] = -1
+    x[:, 1].fill_(9)
+    x[:, 1, -1] = 1
+    x[0, 2, 0] = -100
+    x[0, 2, -1] = 100
+    if expr == "cast":
+        x = x.float() + 0.03125
+    actual = kernel(x.flatten().npu()).cpu()
+    values = x.bfloat16()
+    if expr == "abs":
+        values = x.abs()
+    elif expr == "affine":
+        values = x * -2 + 1
+    expected = (torch.amax if op == "max" else torch.amin)(values, dim=(0, 2))
+    if seed is not None:
+        expected = expected.clamp_min(seed) if op == "max" else expected.clamp_max(seed)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("op", ["min", "max"])
+def test_bf16_extrema_special_values(op):
+    kernel = tilelang.compile(bf16_row_reducer(8, 16, 128, op), target="pto", out_idx=-1)
+    x = torch.zeros((8, 16), dtype=torch.bfloat16)
+    x[0, 0] = -0.0
+    x[1, :2] = torch.tensor([-float("inf"), float("inf")])
+    x[2, :2] = torch.tensor([-torch.finfo(x.dtype).max, torch.finfo(x.dtype).max])
+    x[3, :2] = torch.tensor([-32767, 1], dtype=torch.int16).view(torch.bfloat16)  # signed subnormals
+    x[4].fill_(-float("inf"))
+    x[5].fill_(float("inf"))
+    x[6:, 0] = torch.tensor([0x7FC0, -64], dtype=torch.int16).view(torch.bfloat16)  # both NaN signs
+    actual = kernel(x.flatten().npu()).cpu()
+    expected = (torch.amax if op == "max" else torch.amin)(x.float(), dim=1).bfloat16()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    assert actual[0].signbit().item() == (op == "min")
+
+
+@pytest.mark.parametrize("op", ["min", "max"])
+def test_bf16_conditional_extrema_with_tail(op):
+    kernel = tilelang.compile(reducer_kernel(257, 128, "bfloat16", op, seed=True, conditional=True), target="pto")
+    for all_false in (False, True):
+        x = torch.full((384,), -5, dtype=torch.bfloat16)
+        if not all_false:
+            x[0] = 6
+            x[256] = 11 if op == "max" else 2
+        x[257:] = 99 if op == "max" else 1
+        out = torch.empty_like(x).npu()
+        result = torch.empty(128, dtype=x.dtype).npu()
+        kernel(x.npu(), out, result)
+        expected = 7 if all_false else (11 if op == "max" else 2)
+        assert result.cpu()[0].item() == expected
+        torch.testing.assert_close(out.cpu()[:257], x[:257] * expected, rtol=0, atol=0)
 
 
 def _assert_grouped_coefficient_read(source, lanes, batch):
