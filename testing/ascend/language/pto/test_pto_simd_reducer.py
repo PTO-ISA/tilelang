@@ -794,6 +794,115 @@ def row_reducer(groups, width, lanes=128, op="sum", seed=7):
     return main
 
 
+def bf16_row_reducer(groups, width, lanes, op, *, expr="plain", seed=None, rounds=1):
+    size = groups * width
+    outer = groups >= lanes
+    src_dtype = T.float32 if expr == "cast" else T.bfloat16
+
+    @T.prim_func
+    def main(X: T.Tensor((rounds * size,), src_dtype), Y: T.Tensor((groups,), T.bfloat16)):
+        with T.Kernel(1):
+            src = T.alloc_shared((rounds * size,), src_dtype)
+            dst = T.alloc_shared((groups,), T.bfloat16)
+            T.copy(X, src)
+            with T.SimdVF(lanes=lanes):
+                acc = T.alloc_reducer((groups,), T.bfloat16, op=op)
+                if seed is None:
+                    T.reducer_init(acc)
+                else:
+                    T.reducer_init(acc, T.bfloat16(seed))
+                for t in T.serial(rounds):
+                    for g, i in T.Parallel(groups, width):
+                        x = src[t * size + (i * groups + g if outer else g * width + i)]
+                        if expr == "abs":
+                            T.reducer_update(acc[g], T.abs(x))
+                        elif expr == "cast":
+                            T.reducer_update(acc[g], T.Cast("bfloat16", x))
+                        elif expr == "affine":
+                            y = x * T.bfloat16(-2) + T.bfloat16(1)
+                            T.reducer_update(acc[g], y)
+                        else:
+                            T.reducer_update(acc[g], x)
+                T.finalize_reducer(acc, dst[:])
+            T.copy(dst, Y)
+
+    return main
+
+
+@pytest.mark.parametrize("op", ["min", "max"])
+@pytest.mark.parametrize(
+    "groups,width,lanes,expr",
+    [
+        (8, 32, 256, "abs"),
+        (8, 16, 128, "plain"),
+        (8, 16, 128, "cast"),
+        (8, 8, 64, "affine"),
+        (16, 32, 128, "plain"),
+        (4, 64, 128, "plain"),
+    ],
+)
+def test_bf16_extrema_codegen(op, groups, width, lanes, expr, monkeypatch):
+    from tilelang import tvm
+    from testing.ascend._ir import calls, nodes
+
+    stages = _watch_stages(monkeypatch)
+    f = bf16_row_reducer(groups, width, lanes, op, expr=expr, seed=3)
+    source = _lower(f).kernel_source
+    after = stages["VectorizeParallelToPTO"]
+    batch = lanes // width
+    (horizontal,) = calls(after, f"tl.vmi.vc{op}")
+    assert int(horizontal.annotations["group"]) == batch
+    assert str(horizontal.args[0].dtype) == f"int16x{lanes}"
+    assert str(horizontal.dtype) == f"int16x{batch}"
+    (store,) = calls(after, "tl.vmi.vstore")
+    assert int(store.annotations["group"]) == batch and int(store.annotations["stride"]) == 1
+    binds = {b.var: b.value for b in nodes(after, tvm.tirx.Bind)}
+    combine = binds[store.args[0]]
+    assert combine.op.name == f"tl.vmi.v{op}" and str(combine.dtype) == f"bfloat16x{batch}"
+    # The same signed transform must bracket the collective, with NaN
+    # adjustment only on the input side. Follow the actual operand chain.
+    def transform_input(result):
+        xor = binds[result]
+        assert xor.op.name == "tl.vmi.vxor"
+        bits, flip, mask = xor.args
+        select = binds[flip]
+        assert select.op.name == "tl.vmi.vsel"
+        negative, low15, zero = select.args
+        compare = binds[negative]
+        assert compare.op.name == "tl.vmi.vcmp" and compare.args[3].value == "lt"
+        assert compare.args[0].same_as(bits) and compare.args[1].same_as(zero) and compare.args[2].same_as(mask)
+        assert binds[low15].op.name == "tl.vmi.vbrc" and int(binds[low15].args[0]) == 0x7FFF
+        assert binds[zero].op.name == "tl.vmi.vbrc" and int(binds[zero].args[0]) == 0
+        return binds[bits]
+
+    adjusted = binds[horizontal.args[0]]
+    assert adjusted.op.name == "tl.vmi.vsel"
+    assert transform_input(adjusted.args[2]).op.name == "tl.vmi.vinterpret_cast"
+    restored = binds[combine.args[0]]
+    assert restored.op.name == "tl.vmi.vinterpret_cast"
+    assert transform_input(restored.args[0]).same_as(horizontal)
+    casts = calls(after, "tl.vmi.vcvt")
+    if expr == "cast":
+        assert casts and all(str(c.dtype) == f"bfloat16x{lanes}" for c in casts)
+    else:
+        assert not casts and "pto.f32" not in source
+
+
+@pytest.mark.parametrize("op", ["min", "max"])
+def test_bf16_extrema_layouts(op):
+    # Tail + conditional update into a single local result.
+    source = _lower(reducer_kernel(n=257, dtype="bfloat16", op=op, conditional=True, seed=True)).kernel_source
+    assert f"pto.vmi.vc{op}(" in source and "group=1" in source
+    # Outer-axis reduction has no horizontal collective and needs no encoding.
+    source = _lower(bf16_row_reducer(128, 3, 128, op, seed=3)).kernel_source
+    assert f"pto.vmi.vc{op}(" not in source and "pto.vmi.vinterpret_cast(" not in source
+
+
+def test_bf16_grouped_sum_rejected():
+    with pytest.raises(Exception, match="Unsupported PTO reducer accumulator dtype bfloat16"):
+        _lower(bf16_row_reducer(8, 32, 256, "sum"))
+
+
 def grouped_coefficient_kernel(dtype, lanes, batch, out_dtype=None, tail=0):
     out_dtype = out_dtype or dtype
     width = lanes // batch

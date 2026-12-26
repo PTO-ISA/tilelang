@@ -726,7 +726,7 @@ public:
                epoch.op == ReducerV2OpType::kMax ||
                epoch.op == ReducerV2OpType::kMin)
             << "PTO reducer requires sum/max/min";
-        ICHECK(IsSupportedPtoReducerDType(epoch.buffer->dtype))
+        ICHECK(IsSupportedPtoReducerDType(epoch.buffer->dtype, epoch.op))
             << "Unsupported PTO reducer accumulator dtype "
             << epoch.buffer->dtype;
         auto steps = partial.value()->CombineSteps();
