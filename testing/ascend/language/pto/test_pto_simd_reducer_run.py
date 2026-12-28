@@ -285,17 +285,23 @@ def test_grouped_reducer(groups, lanes, op, monkeypatch):
     torch.testing.assert_close(out.cpu(), 2 * expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("op", ["min", "max"])
 @pytest.mark.parametrize(
-    "groups,width,lanes,expr,rounds,seed",
+    "op,groups,width,lanes,expr,rounds,seed",
     [
-        (8, 32, 256, "abs", 1, 0),
-        (8, 16, 128, "plain", 1, None),
-        (8, 16, 128, "abs", 1, None),
-        (8, 16, 128, "cast", 1, None),
-        (8, 8, 64, "affine", 1, 3),
-        (16, 32, 128, "plain", 2, None),
-        (4, 64, 128, "plain", 1, -3),
+        ("min", 8, 32, 256, "abs", 1, None),
+        ("max", 8, 32, 256, "abs", 1, 0),
+        *[
+            (op, *case)
+            for case in [
+                (8, 16, 128, "plain", 1, None),
+                (8, 16, 128, "abs", 1, None),
+                (8, 16, 128, "cast", 1, None),
+                (8, 8, 64, "affine", 1, 3),
+                (16, 32, 128, "plain", 2, None),
+                (4, 64, 128, "plain", 1, -3),
+            ]
+            for op in ("min", "max")
+        ],
     ],
 )
 def test_bf16_grouped_extrema(op, groups, width, lanes, expr, rounds, seed):
