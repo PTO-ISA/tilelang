@@ -116,9 +116,30 @@ broadcast dtype rules, and external ordinary storage stays read-only.
 
 ## SIMD reducer results
 
-PTO SIMD reducers support FP16 and FP32 for sum, max and min, and int32
-and uint32 for max and min. Integer comparisons follow the accumulator
+PTO SIMD reducers support FP16 and FP32 for sum, max and min, and BF16,
+int32 and uint32 for max and min. Integer comparisons follow the accumulator
 signedness and preserve the selected value in the result slot.
+
+A BF16 min/max reducer accepts any otherwise legal BF16 contribution, not
+just absolute values. For example, with BF16 UB buffers `src` and `dst`:
+
+```python
+with T.SimdVF(lanes=256):
+    acc = T.alloc_reducer((8,), T.bfloat16, op="max")
+    T.reducer_init(acc, T.bfloat16(0))
+    for g, i in T.Parallel(8, 32):
+        T.reducer_update(acc[g], T.abs(src[g * 32 + i]))
+    T.finalize_reducer(acc, dst[:])
+```
+
+Local updates and seed combination use the usual BF16 operations. Only a
+horizontal min/max reinterprets the partials as `int16` and flips the low
+15 bits of negative values. The sign bit is preserved, so the same transform
+decodes the reduced keys before reinterpreting them as BF16. No FP32 widening
+is required. Among the partials, -0 sorts before +0 and either sign of NaN
+wins the horizontal reduction (payload unspecified). This does not change
+how earlier lane-local comparisons or the final seed combine handle ties
+or NaNs. BF16 sum and direct BF16 `T.vmi.vcmax`/`vcmin` are not supported.
 
 For a single-output PTO SIMD reducer, each active logical iteration contributes
 once to `acc[0]`, including when the contribution comes from a lane-private
@@ -146,7 +167,8 @@ alignment can be proven for every iteration. The destination follows the
 usual UB initialization rules. Previously initialized elements can be read
 before finalize overwrites the slice.
 
-Grouped FP32 reduction supports 2, 4 or 8 complete groups per vector.
+Grouped FP32 reductions and BF16 min/max support 2, 4 or 8 complete groups
+per vector. A single reducer may span multiple such vectors.
 After `T.finalize_reducer(acc, dst_ub)`, a subsequent `T.Parallel` can
 read `dst_ub[g]` using its own layout. A single-output reducer can also
 publish to a local buffer.

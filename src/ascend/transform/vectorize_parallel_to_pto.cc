@@ -708,6 +708,53 @@ private:
     return ReadRegionValue(expr, pre);
   }
 
+  PrimExpr EmitVmiBitcast(PrimExpr value, DataType elem, Array<Stmt> *out) {
+    return EmitBind("bitcast",
+                    Call(elem.with_lanes(value.dtype().lanes()),
+                         VmiOp("vinterpret_cast"), {value},
+                         {{"to_dtype", StringImm(TvmDtypeName(elem))}}),
+                    out);
+  }
+
+  // Signed comparison already orders the two sign ranges. Reverse only the
+  // low 15 bits of negative BF16 values, including -0. The sign stays intact,
+  // so exactly the same transform decodes the compact result (even VL=1).
+  PrimExpr TransformBf16Order(PrimExpr bits, Array<Stmt> *out) {
+    const DataType vec = bits.dtype();
+    ICHECK_EQ(vec.element_of(), DataType::Int(16));
+    const int width = vec.lanes();
+    auto mask = GetFullMask(width);
+    auto zero = ToVmiWidth(make_zero(vec.element_of()), width, out);
+    auto low15 = ToVmiWidth(make_const(vec.element_of(), 0x7fff), width, out);
+    auto negative = EmitBind("negative",
+                             Call(DataType::Bool(width), VmiOp("vcmp"),
+                                  {bits, zero, mask, StringImm("lt")}),
+                             out);
+    auto flip = EmitBind(
+        "flip", Call(vec, VmiOp("vsel"), {negative, low15, zero}), out);
+    return EmitBind("ordered", Call(vec, VmiOp("vxor"), {bits, flip, mask}),
+                    out);
+  }
+
+  // Map NaNs on the losing side of the signed key space to the winning end.
+  // The keys of -inf and +inf are 0x807f (-32641) and 0x7f80 (32640).
+  PrimExpr AdjustBf16NaNKeys(PrimExpr key, ReducerV2OpType op,
+                             Array<Stmt> *out) {
+    const bool maximum = op == ReducerV2OpType::kMax;
+    const int width = key.dtype().lanes();
+    const DataType i16 = DataType::Int(16);
+    auto infinity = make_const(i16, maximum ? -32641 : 32640);
+    auto nan = EmitBind("nan",
+                        Call(DataType::Bool(width), VmiOp("vcmps"),
+                             {key, infinity, GetFullMask(width),
+                              StringImm(maximum ? "lt" : "gt")}),
+                        out);
+    auto extreme =
+        ToVmiWidth(make_const(i16, maximum ? 32767 : -32768), width, out);
+    return EmitBind("key",
+                    Call(key.dtype(), VmiOp("vsel"), {nan, extreme, key}), out);
+  }
+
   Stmt ConvertPtoFinalize(const PtoFinalizeReducerOp &op) {
     pto::CheckPtoFinalizeDestination(op, reducers_, storage_, buffer_versions_,
                                      analyzer_);
@@ -721,11 +768,16 @@ private:
     PrimExpr value =
         EmitBind("partial_snapshot", BufferLoad(acc, {slot}), &out);
     const DataType elem = acc->dtype.element_of();
-    // The VMI collectives take 16- or 32-bit integer operands. Extend byte
-    // partials with their original signedness and return the low byte below.
     PrimExpr result = value;
     if (!op->plan_steps.empty()) {
-      if (elem.bits() == 8) {
+      // Adapt only the horizontal collective. Keep local updates, seed and
+      // output in the logical accumulator dtype.
+      if (elem.is_bfloat16()) {
+        auto bits = EmitVmiBitcast(value, DataType::Int(16), &out);
+        auto key = TransformBf16Order(bits, &out);
+        value = AdjustBf16NaNKeys(key, op->op, &out);
+      } else if (elem.bits() == 8) {
+        // Extend byte partials with their original signedness.
         DataType wide = elem.with_bits(16);
         value = EmitBind("wide_partials",
                          Call(wide.with_lanes(lanes_), VmiOp("vcvt"), {value},
@@ -741,7 +793,10 @@ private:
                              VmiOp(names[static_cast<int>(op->op)]),
                              {value, GetFullMask(lanes_)}, attrs),
                         &out);
-      if (elem.bits() == 8) {
+      if (elem.is_bfloat16()) {
+        auto bits = TransformBf16Order(result, &out);
+        result = EmitVmiBitcast(bits, elem, &out);
+      } else if (elem.bits() == 8) {
         result = EmitBind("narrow_result",
                           Call(elem, VmiOp("vcvt"), {result},
                                {{"to_dtype", StringImm(TvmDtypeName(elem))},

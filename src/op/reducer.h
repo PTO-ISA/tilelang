@@ -53,8 +53,10 @@ enum class ReducerV2OpType : int {
   kBitXor = 5,
 };
 
-/*! \brief Supported accumulator types for PTO SIMD reducers. */
-inline bool IsSupportedPtoReducerDType(DataType dtype) {
+/*! \brief Supported logical accumulator types for PTO SIMD reducers. */
+inline bool IsSupportedPtoReducerDType(DataType dtype, ReducerV2OpType op) {
+  if (dtype == DataType::BFloat(16))
+    return op == ReducerV2OpType::kMax || op == ReducerV2OpType::kMin;
   return dtype == DataType::Float(16) || dtype == DataType::Float(32) ||
          (dtype.is_scalar() && (dtype.is_int() || dtype.is_uint()) &&
           (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32));

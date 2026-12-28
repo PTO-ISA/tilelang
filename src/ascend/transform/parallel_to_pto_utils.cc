@@ -42,10 +42,11 @@ int PtoVersionPrefix(const BufferRegion &region, arith::Analyzer *analyzer,
                      const Map<Var, int> &buffer_versions);
 } // namespace
 
-// Compact FP32 collective results can be published with a slot store.
+// Both FP32 and BF16 can publish compact results with a slot store.
 bool CanGroupPtoReducer(DataType dtype, int64_t lanes, int64_t width,
                         int64_t outputs) {
-  if (dtype != DataType::Float(32) || width <= 1 || lanes % width != 0)
+  if ((dtype != DataType::Float(32) && dtype != DataType::BFloat(16)) ||
+      width <= 1 || lanes % width != 0)
     return false;
   int64_t batch = lanes / width;
   return (batch == 2 || batch == 4 || batch == 8) && outputs % batch == 0;
@@ -148,7 +149,7 @@ int64_t AnalyzePtoFinalize(const PtoFinalizeReducerOp &op,
   ICHECK(full || grouped || (!single && op->plan_steps.empty()))
       << "PTO scalar reducer supports only plan_steps=[VL,1]; multi-output "
          "reducers may also have an empty plan";
-  ICHECK(IsSupportedPtoReducerDType(acc->dtype))
+  ICHECK(IsSupportedPtoReducerDType(acc->dtype, op->op))
       << "Unsupported PTO reducer accumulator dtype " << acc->dtype;
   auto check = [&](const BufferRegion &region, PrimExpr extent) {
     const Buffer &b = region->buffer;
